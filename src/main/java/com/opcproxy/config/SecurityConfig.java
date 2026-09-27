@@ -22,6 +22,9 @@ public class SecurityConfig {
                         .requestMatchers("/api/v1/**").authenticated()
                         .requestMatchers("/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**").permitAll()
                 )
+                // P0-фикс: REST-клиенты (curl/интеграции) не передают CSRF-токен —
+                // без этого все POST/PUT/DELETE возвращали 403
+                .csrf(csrf -> csrf.ignoringRequestMatchers("/api/v1/**"))
                 .httpBasic(Customizer.withDefaults())
                 .with(VaadinSecurityConfigurer.vaadin(),
                         vaadinSecurity -> vaadinSecurity.loginView(LoginView.class));

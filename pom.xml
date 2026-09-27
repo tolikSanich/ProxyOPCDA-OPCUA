@@ -30,17 +30,6 @@
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
-            <!-- КРИТИЧЕСКИ ВАЖНО: Фиксируем старую версию BC для j-Interop NTLMv2 -->
-<!--            <dependency>-->
-<!--                <groupId>org.bouncycastle</groupId>-->
-<!--                <artifactId>bcprov-jdk15on</artifactId>-->
-<!--                <version>1.50</version>-->
-<!--            </dependency>-->
-<!--            <dependency>-->
-<!--                <groupId>org.bouncycastle</groupId>-->
-<!--                <artifactId>bcpkix-jdk15on</artifactId>-->
-<!--                <version>1.50</version>-->
-<!--            </dependency>-->
             <dependency>
                 <groupId>org.bouncycastle</groupId>
                 <artifactId>bcprov-jdk18on</artifactId>
@@ -51,13 +40,14 @@
                 <artifactId>bcpkix-jdk18on</artifactId>
                 <version>1.78.1</version>
             </dependency>
-            <dependency>
-                <groupId>com.fasterxml.jackson</groupId>
-                <artifactId>jackson-bom</artifactId>
-                <version>2.18.2</version>
-                <type>pom</type>
-                <scope>import</scope>
-            </dependency>
+
+<!--            <dependency>-->
+<!--                <groupId>com.fasterxml.jackson</groupId>-->
+<!--                <artifactId>jackson-bom</artifactId>-->
+<!--                <version>2.18.2</version>-->
+<!--                <type>pom</type>-->
+<!--                <scope>import</scope>-->
+<!--            </dependency>-->
         </dependencies>
     </dependencyManagement>
 
@@ -72,10 +62,21 @@
             <groupId>com.vaadin</groupId>
             <artifactId>vaadin-spring-boot-starter</artifactId>
         </dependency>
+        <!-- Spring Boot Actuator для метрик и health checks -->
         <dependency>
-            <groupId>com.vaadin</groupId>
-            <artifactId>hilla-spring-boot-starter</artifactId>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+
+        <!-- Micrometer Prometheus Registry для экспорта метрик в Prometheus -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
+<!--        <dependency>-->
+<!--            <groupId>com.vaadin</groupId>-->
+<!--            <artifactId>hilla-spring-boot-starter</artifactId>-->
+<!--        </dependency>-->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-jpa</artifactId>
@@ -94,14 +95,14 @@
             <artifactId>postgresql</artifactId>
             <scope>runtime</scope>
         </dependency>
-        <dependency>
-            <groupId>org.flywaydb</groupId>
-            <artifactId>flyway-core</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.flywaydb</groupId>
-            <artifactId>flyway-database-postgresql</artifactId>
-        </dependency>
+<!--        <dependency>-->
+<!--            <groupId>org.flywaydb</groupId>-->
+<!--            <artifactId>flyway-core</artifactId>-->
+<!--        </dependency>-->
+<!--        <dependency>-->
+<!--            <groupId>org.flywaydb</groupId>-->
+<!--            <artifactId>flyway-database-postgresql</artifactId>-->
+<!--        </dependency>-->
 
         <!-- OPC UA (Eclipse Milo) -->
         <!-- Source: https://mvnrepository.com/artifact/org.eclipse.milo/sdk-server -->
@@ -165,12 +166,6 @@
                 </exclusion>
             </exclusions>
         </dependency>
-        <!-- Явно подключаем правильную версию BouncyCastle для j-Interop -->
-<!--        <dependency>-->
-<!--            <groupId>org.bouncycastle</groupId>-->
-<!--            <artifactId>bcprov-jdk15on</artifactId>-->
-<!--            <version>1.50</version>-->
-<!--        </dependency>-->
         <dependency>
             <groupId>org.bouncycastle</groupId>
             <artifactId>bcprov-jdk18on</artifactId>
@@ -203,11 +198,12 @@
         </dependency>
 
 
-        <!-- API Documentation -->
+        <!-- Source: https://mvnrepository.com/artifact/org.springdoc/springdoc-openapi-starter-webmvc-ui -->
         <dependency>
             <groupId>org.springdoc</groupId>
             <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
-            <version>2.6.0</version>
+            <version>3.1.1</version>
+            <scope>compile</scope>
         </dependency>
 
         <dependency>

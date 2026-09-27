@@ -1,5 +1,7 @@
 package com.opcproxy.opcda;
 
+import com.opcproxy.opcda.async.TagConfigChangedEvent;
+import com.opcproxy.opcda.credentials.ConnectionCredentialsResolver;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.persistence.repository.TagRepository;
@@ -10,9 +12,11 @@ import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.util.List;
 import java.util.Map;
@@ -33,8 +37,22 @@ public class OpcDaConnectionManager {
     private final TagRepository tagRepository;
     private final TagRegistry tagRegistry;
     private final PasswordCipher passwordCipher;
+    private final ConnectionCredentialsResolver credentialsResolver;
+
     private final Map<Long, OpcDaClient> clients = new ConcurrentHashMap<>();
     private final Map<Long, ConnectionPoller> pollers = new ConcurrentHashMap<>();
+
+    private final ApplicationEventPublisher eventPublisher;
+
+    /** ТЗ §11.5.1: защита от вызова DCOM из UI-потока Vaadin (T-33).
+     *  Рефлексия с кэшированием — слой opcda не зависит от Vaadin. */
+    private static final java.lang.reflect.Method UI_GET_CURRENT;
+    static {
+        java.lang.reflect.Method m = null;
+        try { m = Class.forName("com.vaadin.flow.component.UI").getMethod("getCurrent"); }
+        catch (ClassNotFoundException | NoSuchMethodException e) { /* Vaadin вне classpath — не UI */ }
+        UI_GET_CURRENT = m;
+    }
 
 
     private static final long RETRY_BASE_MS = 5_000;
@@ -68,6 +86,11 @@ public class OpcDaConnectionManager {
                     }
                 });
         log.info("OPC DA Connection Manager initialized. Active connections: {}", clients.size());
+    }
+    private static boolean isVaadinUiThread() {
+        if (UI_GET_CURRENT == null) return false;
+        try { return UI_GET_CURRENT.invoke(null) != null; }
+        catch (Exception e) { return false; }
     }
 
     @PreDestroy
@@ -104,15 +127,19 @@ public class OpcDaConnectionManager {
     // ------------------------------------------------------------------
 
     public boolean tryConnect(OpcDaConnection connection) {
+        if (isVaadinUiThread()) {
+            throw new IllegalStateException(
+                    "tryConnect() не должен вызываться из UI-потока. Используйте событие "
+                            + "ConnectionConfigChangedEvent -> ConnectionLifecycleService.");
+        }
         Long id = connection.getId();
         synchronized (lockFor(id)) {
             if (clients.containsKey(id)) {
                 return true;
             }
             try {
-                OpcDaClient client = new OpcDaClient(connection, passwordCipher, tagRegistry);
-
-                client.connect();
+                // publisher передаётся: OpcDaClient публикует CONNECTING/CONNECTED (ТЗ §11.5.3)
+                OpcDaClient client = new OpcDaClient(connection, tagRegistry, credentialsResolver, eventPublisher);                client.connect();
                 clients.put(id, client);
                 clearBackoff(id);
                 startPoller(id, client);
@@ -125,6 +152,22 @@ public class OpcDaConnectionManager {
             }
         }
     }
+    /**
+     * Этап 3-фикс B: агрегированное состояние с учётом backoff-реконнекта.
+     * CONNECTED — живой клиент; RECONNECTING — клиент мёртв, но retry запланирован;
+     * DISCONNECTED — клиента нет и retry не планируется (выключен/удалён).
+     */
+    public ConnectionState getReportedState(Long id) {
+        OpcDaClient client = clients.get(id);
+        if (client != null && client.isConnected()) {
+            return ConnectionState.CONNECTED;
+        }
+        if (attemptCount.containsKey(id)) {   // clearBackoff() снимает после успеха
+            return ConnectionState.RECONNECTING;
+        }
+        return ConnectionState.DISCONNECTED;
+    }
+
     public void disconnect(Long connectionId) {
         synchronized (lockFor(connectionId)) {
             stopPoller(connectionId);
@@ -231,6 +274,7 @@ public class OpcDaConnectionManager {
                 });
     }
 
+    /** ФИКС утечки: запись удалена из БД (DELETED) — клиент существовал, но не был отключён. */
     private void attemptReconnect(Long id) {
         if (!shouldTry(id)) return;
         synchronized (lockFor(id)) {
@@ -242,10 +286,14 @@ public class OpcDaConnectionManager {
 
                 OpcDaConnection conn = connectionRepository.findById(id).orElse(null);
                 if (conn == null || !Boolean.TRUE.equals(conn.getEnabled())) {
-                    if (client != null) clients.remove(id);
+                    if (client != null) {
+                        // раньше был только remove без disconnect — утечка DCOM-сессии
+                        client.disconnect();
+                        clients.remove(id);
+                    }
                     return;
                 }
-                OpcDaClient fresh = new OpcDaClient(conn, passwordCipher, tagRegistry);
+                OpcDaClient fresh = new OpcDaClient(conn, tagRegistry, credentialsResolver, eventPublisher);
                 fresh.connect();
                 clients.put(id, fresh);
                 clearBackoff(id);
@@ -254,10 +302,19 @@ public class OpcDaConnectionManager {
             } catch (Exception e) {
                 if (client != null) client.markConnectionLost();
                 scheduleRetry(id);
-                log.warn("Auto-reconnect failed for {}: {} (next in {} ms)", name, e.getMessage(),
-                        Math.max(0, nextAttemptAt.getOrDefault(id, 0L) - System.currentTimeMillis()));
+                log.warn("Auto-reconnect failed for {}: {}", name, e.getMessage());
             }
         }
+    }
+    /** ТЗ §11.7: поллеры просыпаются немедленно по TagConfigChangedEvent (AFTER_COMMIT —
+     *  иначе hash пересчитался бы по старым данным тега). */
+    @TransactionalEventListener(
+            phase = org.springframework.transaction.event.TransactionPhase.AFTER_COMMIT,
+            fallbackExecution = true)
+    public void onTagConfigChanged(TagConfigChangedEvent event) {
+        if (event.connectionId() == null) return;
+        ConnectionPoller poller = pollers.get(event.connectionId());
+        if (poller != null) poller.wakeUp();
     }
 
     // ------------------------------------------------------------------

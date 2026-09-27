@@ -1,0 +1,124 @@
+spring:
+  application:
+    name: OPC-DA-UA-Proxy
+
+
+  # Database Configuration (PostgreSQL 17)
+  datasource:
+    url: jdbc:postgresql://localhost:5432/opc_proxy_db
+    username: postgres
+    password: TestTest # В продакшене использовать Jasypt или переменные окружения
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 10
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+#        dialect: org.hibernate.dialect.PostgreSQLDialect
+        jdbc:
+          time_zone: UTC
+
+  flyway:
+    enabled: false
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+  # Security (Базовая настройка, будет доработана в SecurityConfig)
+  security:
+    user:
+      name: admin
+      password: admin # Заменить на хэш/шифрование
+
+# Custom Application Properties
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  metrics:
+    tags:
+      application: ${spring.application.name}
+  endpoint:
+    health:
+      show-details: always
+    prometheus:
+      enabled: true
+
+app:
+  os:
+    family: windows   # windows | linux (T-18: linux => пустой список + WARN)
+  opcua:
+    port: 4840
+    hostname: 192.168.56.1
+    enabled-policies:
+      - None
+      - Basic256Sha256
+    trust-all-clients: true      # для стенда; прод = false
+    pki-dir: pki
+    trust-store-dir: pki/trusted
+    rejected-store-dir: pki/rejected
+    application-name: "OPC DA-UA Proxy"
+    application-uri: "urn:opcproxy:ua:application"
+    namespace-uri: "urn:opcproxy:ua"
+    min-publishing-interval-ms: 100
+    default-sampling-interval-ms: 500
+    # НОВЫЕ НАСТРОЙКИ (по подобию arOPC)
+    allow-anonymous: true         # Разрешить анонимный доступ
+    username: ""                  # Логин (если анонимный отключён)
+    password: ""                  # Пароль (если анонимный отключён)
+    root-node-name: "Configuration"  # Название корневого узла
+    certificate-path: ""          # Путь к сертификату (опционально)
+    privateKey-path: ""           # Путь к приватному ключу (опционально)
+
+  mqtt:
+    enabled: ${MQTT_ENABLED:true}
+    broker: ${MQTT_BROKER:tcp://localhost:1883}
+    client-id: ${MQTT_CLIENT_ID:opc-da-ua-proxy}
+    username: ${MQTT_USERNAME:}
+    password: ${MQTT_PASSWORD:}
+    base-topic: ${MQTT_BASE_TOPIC:gateway/default}
+    qos: ${MQTT_QOS:1}
+    retain: ${MQTT_RETAIN:false}
+    # Batch-публикация (ТЗ §5.6)
+    batch-interval-ms: ${MQTT_BATCH_INTERVAL_MS:100}
+    batch-size: ${MQTT_BATCH_SIZE:50}
+    # Буферизация при обрыве связи
+    buffer-capacity: ${MQTT_BUFFER_CAPACITY:10000}
+    # Интервал проверки конфигурации
+    config-refresh-ms: ${MQTT_CONFIG_REFRESH_MS:5000}
+  csv:
+    separator: ";"
+    encoding: "UTF-8"
+  opcda:
+    default-refresh-period-ms: 1000
+    notfound-recheck-ms: 300000      # B5: период речеки Bad_NotFound
+    default-reconnect-interval-ms: 5000
+    max-connections: 10
+    connection-timeout-ms: 10000
+    enable-async-by-default: true
+    reconnect-check-interval-ms: 5000
+    operation-timeout-ms: 20000   # логический таймаут connect/test/reconnect (> rpc.socketTimeout)
+    polling-interval-ms: 1000 # <-- НОВЫЙ ПАРАМЕТР: базовый интервал опроса тегов
+    discovery:
+      method: auto                     # auto | opcenum | registry | wmi
+      prog-id-prefixes: "OPC.,InSAT.,arOPC.,opcserversim.,Matrikon.,Kepware."   # только для WMI
+      wmi-timeout-ms: 10000
+      registry-timeout-ms: 5000        # зарезервирован до подтверждения IJIWinReg
+
+server:
+  port: 8080
+
+logging:
+  level:
+    root: WARN
+    com.opcproxy.mqtt: WARN
+    com.opcproxy.opcda: DEBUG
+    com.opcproxy.opcua: WARN
+    org.eclipse.milo: WARN
+    org.jinterop: WARN      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
+    rpc: WARN              # низкоуровневый RPC-транспорт
+    org.jinterop.dcom.core.JISession: ERROR   # prepareForReleaseRef WARN-шум при destroy сессий
+    org.jinterop.dcom.core.PingObject: OFF

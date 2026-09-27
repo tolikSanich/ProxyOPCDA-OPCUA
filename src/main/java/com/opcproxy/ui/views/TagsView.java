@@ -5,6 +5,7 @@ import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.tags.TagRegistry;
+import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.services.TagService;
 import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.DetachEvent;
@@ -34,7 +35,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 @PageTitle("Tags Management")
-@Route(value = "tags", layout = com.opcproxy.ui.MainLayout.class)
+@Route(value = "tags", layout = MainLayout .class)
 @PermitAll
 //@Component // <-- КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: регистрирует класс как Spring Bean
 public class TagsView extends VerticalLayout {

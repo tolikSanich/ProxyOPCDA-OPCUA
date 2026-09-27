@@ -18,15 +18,14 @@ spring:
       ddl-auto: update
     properties:
       hibernate:
-        dialect: org.hibernate.dialect.PostgreSQLDialect
+#        dialect: org.hibernate.dialect.PostgreSQLDialect
         jdbc:
           time_zone: UTC
 
   flyway:
     enabled: false
     locations: classpath:db/migration
-    baseline-on-migrate: false`
-
+    baseline-on-migrate: false
   # Security (Базовая настройка, будет доработана в SecurityConfig)
   security:
     user:
@@ -34,10 +33,26 @@ spring:
       password: admin # Заменить на хэш/шифрование
 
 # Custom Application Properties
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  metrics:
+    tags:
+      application: ${spring.application.name}
+  endpoint:
+    health:
+      show-details: always
+    prometheus:
+      enabled: true
+
 app:
+  os:
+    family: windows   # windows | linux (T-18: linux => пустой список + WARN)
   opcua:
     port: 4840
-    hostname: localhost
+    hostname: 192.168.56.1
     enabled-policies:
       - None
       - Basic256Sha256
@@ -50,16 +65,30 @@ app:
     namespace-uri: "urn:opcproxy:ua"
     min-publishing-interval-ms: 100
     default-sampling-interval-ms: 500
+    # НОВЫЕ НАСТРОЙКИ (по подобию arOPC)
+    allow-anonymous: true         # Разрешить анонимный доступ
+    username: ""                  # Логин (если анонимный отключён)
+    password: ""                  # Пароль (если анонимный отключён)
+    root-node-name: "Configuration"  # Название корневого узла
+    certificate-path: ""          # Путь к сертификату (опционально)
+    privateKey-path: ""           # Путь к приватному ключу (опционально)
+
   mqtt:
-    enabled: true
-    broker: tcp://localhost:1883        # или ssl://...
-    client-id: opc-da-ua-gateway
-    base-topic: gateway/home-pc         # {base-topic}/tags/{tagName}
-    qos: 1                              # 0=at most once, 1=at least once
-    retain: false                       # true = брокер хранит последнее значение
-    config-refresh-ms: 5000
-    buffer-capacity: 10000           # A3: очередь при обрыве брокера
-    publish-interval-ms: 0           # A4: 0 = по изменению; >0 = heartbeat-режим# период обновления снапшота настроек тегов
+    enabled: ${MQTT_ENABLED:true}
+    broker: ${MQTT_BROKER:tcp://localhost:1883}
+    client-id: ${MQTT_CLIENT_ID:opc-da-ua-proxy}
+    username: ${MQTT_USERNAME:}
+    password: ${MQTT_PASSWORD:}
+    base-topic: ${MQTT_BASE_TOPIC:gateway/default}
+    qos: ${MQTT_QOS:1}
+    retain: ${MQTT_RETAIN:false}
+    # Batch-публикация (ТЗ §5.6)
+    batch-interval-ms: ${MQTT_BATCH_INTERVAL_MS:100}
+    batch-size: ${MQTT_BATCH_SIZE:50}
+    # Буферизация при обрыве связи
+    buffer-capacity: ${MQTT_BUFFER_CAPACITY:10000}
+    # Интервал проверки конфигурации
+    config-refresh-ms: ${MQTT_CONFIG_REFRESH_MS:5000}
   csv:
     separator: ";"
     encoding: "UTF-8"
@@ -71,17 +100,25 @@ app:
     connection-timeout-ms: 10000
     enable-async-by-default: true
     reconnect-check-interval-ms: 5000
+    operation-timeout-ms: 20000   # логический таймаут connect/test/reconnect (> rpc.socketTimeout)
     polling-interval-ms: 1000 # <-- НОВЫЙ ПАРАМЕТР: базовый интервал опроса тегов
+    discovery:
+      method: auto                     # auto | opcenum | registry | wmi
+      prog-id-prefixes: "OPC.,InSAT.,arOPC.,opcserversim.,Matrikon.,Kepware."   # только для WMI
+      wmi-timeout-ms: 10000
+      registry-timeout-ms: 5000        # зарезервирован до подтверждения IJIWinReg
 
 server:
   port: 8080
 
 logging:
   level:
-    root: INFO
-    com.opcproxy: DEBUG
-    com.opcproxy.mqtt: DEBUG
-    org.eclipse.milo: INFO
+    root: WARN
+    com.opcproxy.mqtt: WARN
+    com.opcproxy.opcda: DEBUG
+    com.opcproxy.opcua: WARN
+    org.eclipse.milo: WARN
     org.jinterop: WARN      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
-    rpc: ERROR              # низкоуровневый RPC-транспорт
+    rpc: WARN              # низкоуровневый RPC-транспорт
+    org.jinterop.dcom.core.JISession: ERROR   # prepareForReleaseRef WARN-шум при destroy сессий
     org.jinterop.dcom.core.PingObject: OFF

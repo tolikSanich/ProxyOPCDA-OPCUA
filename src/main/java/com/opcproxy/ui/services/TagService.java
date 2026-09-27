@@ -5,11 +5,13 @@ import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.repository.TagRepository;
 import com.opcproxy.tags.TagRegistry;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 @Service
@@ -18,7 +20,8 @@ public class TagService {
 
     private final TagRepository tagRepository;
     private final TagRegistry tagRegistry;
-    private final SpelCalcEngine calcEngine;   // новое поле (@RequiredArgsConstructor подхватит)
+    private final SpelCalcEngine calcEngine;
+    private final ApplicationEventPublisher eventPublisher;
 
     public List<Tag> findAll() {
         return tagRepository.findAll();
@@ -32,20 +35,46 @@ public class TagService {
         return tagRepository.existsByName(name);
     }
 
+    /** ТЗ §11.3.6: сохранение + событие для немедленного wakeUp поллера. */
     @Transactional
     public Tag save(Tag tag) {
         Tag saved = tagRepository.save(tag);
-        tagRegistry.registerTag(saved);   // тег появляется в реестре сразу
-        calcEngine.invalidate(tag.getId());   // сброс кэша при любом сохранении тега
+        tagRegistry.registerTag(saved);
+        calcEngine.invalidate(saved.getId());
+        eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
+                saved.getId(),
+                saved.getConnection() != null ? saved.getConnection().getId() : null));
+        return saved;
+    }
+    /** Массовое сохранение (копирование сервера, автоимпорт — Этапы 3/6):
+     *  ОДНА транзакция + ОДНО событие на подключение — без шторма wakeUp (Q-18). */
+    @Transactional
+    public List<Tag> saveAll(List<Tag> tags) {
+        List<Tag> saved = tagRepository.saveAll(tags);
+        saved.forEach(t -> {
+            tagRegistry.registerTag(t);
+            calcEngine.invalidate(t.getId());
+        });
+        saved.stream()
+                .map(t -> t.getConnection() != null ? t.getConnection().getId() : null)
+                .filter(Objects::nonNull).distinct()
+                .forEach(connId -> eventPublisher.publishEvent(
+                        new com.opcproxy.opcda.async.TagConfigChangedEvent(null, connId)));
         return saved;
     }
 
     @Transactional
     public void delete(Long id) {
+        Tag tag = tagRepository.findById(id).orElse(null);
         calcEngine.invalidate(id);
         tagRegistry.unregisterTag(id);
         tagRepository.deleteById(id);
+        if (tag != null) {
+            eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
+                    id, tag.getConnection() != null ? tag.getConnection().getId() : null));
+        }
     }
+
     @Transactional
     public void setEnabled(Long id, boolean enabled) {
         tagRepository.findById(id).ifPresent(tag -> applyEnabled(tag, enabled));
@@ -70,16 +99,20 @@ public class TagService {
         }
         return changed;
     }
-    /**
-     * П.2: выключенный тег ОБЯЗАН быть Bad в реестре — тогда событие дойдёт
-     * до AddressSpaceBuilder, и OPC UA-клиент увидит Bad вместо «застывшего»
-     * последнего значения. Включённый — регистрируется заново.
-     * @return true, если флаг изменился.
-     */
+    /** Этап 3 (ТЗ 4.2 §4.5, T-05): уникальное имя копии — base, base_1, base_2… */
+    public String uniqueTagName(String base) {
+        String name = base;
+        int i = 1;
+        while (tagRepository.existsByName(name)) {
+            name = base + "_" + i++;
+        }
+        return name;
+    }
+    /** П.1.2 + ТЗ §11.3.6: изменение enabled меняет набор подписки — событие поллеру. */
     private boolean applyEnabled(Tag tag, boolean enabled) {
         boolean cur = Boolean.TRUE.equals(tag.getEnabled());
         if (cur == enabled) {
-            if (!enabled) {   // идемпотентная страховка Bad-статуса
+            if (!enabled) {
                 tagRegistry.registerTag(tag);
                 tagRegistry.updateTagValue(tag.getId(), null, "Bad_Disabled", java.time.Instant.now());
             }
@@ -87,12 +120,51 @@ public class TagService {
         }
         tag.setEnabled(enabled);
         tagRepository.save(tag);
-        if (enabled) {
-            tagRegistry.registerTag(tag);
-        } else {
-            tagRegistry.registerTag(tag);   // гарантируем наличие записи в реестре
+        tagRegistry.registerTag(tag);
+        if (!enabled) {
             tagRegistry.updateTagValue(tag.getId(), null, "Bad_Disabled", java.time.Instant.now());
         }
+        eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
+                tag.getId(), tag.getConnection() != null ? tag.getConnection().getId() : null));
         return true;
+    }
+    /**
+     * A-п.1: имя копии тега — X_copy, X_copy1, X_copy2… (без "_1" через подчёркивание).
+     */
+    public String copyTagName(String base) {
+        String name = base + "_copy";
+        int i = 1;
+        while (tagRepository.existsByName(name)) {
+            name = base + "_copy" + i++;
+        }
+        return name;
+    }
+
+    /**
+     * A-п.1: копия тега на ТОМ ЖЕ сервере. Копируются все свойства источника;
+     * publishMqtt=false (безопасность: копия не публикуется, пока не включат),
+     * copiedFromId — трассировка происхождения (T-05-семантика). enabled=true —
+     * копия сразу живая, пользователь правит её в открытом диалоге.
+     */
+    @Transactional
+    public Tag copyTag(Long tagId) {
+        Tag src = tagRepository.findById(tagId)
+                .orElseThrow(() -> new IllegalArgumentException("Tag not found: " + tagId));
+        Tag copy = new Tag();
+        copy.setName(copyTagName(src.getName()));
+        copy.setSourceType(src.getSourceType());
+        copy.setConnection(src.getConnection());
+        copy.setSourceItemId(src.getSourceItemId());
+        copy.setExpression(src.getExpression());
+        copy.setDataType(src.getDataType());
+        copy.setReadMode(src.getReadMode());
+        copy.setRefreshPeriodMs(src.getRefreshPeriodMs());
+        copy.setUaSamplingIntervalMs(src.getUaSamplingIntervalMs());
+        copy.setIntervalProfile(src.getIntervalProfile());
+        copy.setPublishMqtt(false);
+        copy.setMqttDeadband(src.getMqttDeadband());
+        copy.setEnabled(true);
+        copy.setDescription("Копия " + src.getName());
+        return save(copy);   // событие TagConfigChangedEvent AFTER_COMMIT → поллер+UA (Этап 7)
     }
 }

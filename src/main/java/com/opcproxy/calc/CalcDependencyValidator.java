@@ -48,12 +48,14 @@ public class CalcDependencyValidator {
             errors.add("Формула длиннее 2000 символов");
         }
 
-        // Синтаксис — через движок (компиляция без вычисления)
+        // Синтаксис — через движок (компиляция без вычисления).
+        // P0-фикс: нормализуем как SpelCalcEngine.compile() — единые правила для
+        // валидатора/движка/CSV (раньше валидатор парсил сырой текст)
         try {
-            new SpelExpressionParser().parseExpression(expr);
+            new SpelExpressionParser().parseExpression(ExpressionNormalizer.normalize(expr));
         } catch (Exception e) {
             errors.add("Синтаксическая ошибка: " + e.getMessage());
-            return new ValidationResult(errors); // дальше разбирать нечего
+            return new ValidationResult(errors);
         }
 
         Map<String, Tag> byName = tagRepository.findAll().stream()

@@ -66,6 +66,9 @@ public class Tag implements Auditable {
     @Column(name = "mqtt_deadband")
     private Float mqttDeadband;
 
+    @Column(name = "mqtt_topic_override")
+    private String mqttTopicOverride;
+
     private String description;
 
     @Column(nullable = false)

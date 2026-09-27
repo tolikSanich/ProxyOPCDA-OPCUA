@@ -3,18 +3,33 @@ package com.opcproxy.ui.services;
 import com.opcproxy.opcda.ConnectionState;
 import com.opcproxy.opcda.OpcDaClient;
 import com.opcproxy.opcda.OpcDaConnectionManager;
+import com.opcproxy.opcda.async.ConnectionConfigChangedEvent;
+import com.opcproxy.opcda.async.ConnectionConfigChangedEvent.ChangeType;
 import com.opcproxy.persistence.entity.OpcDaConnection;
+import com.opcproxy.persistence.entity.OpcDaConnectionUserOpc;
+import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.entity.UserOpc;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
+import com.opcproxy.persistence.repository.OpcDaConnectionUserOpcRepository;
 import com.opcproxy.security.PasswordCipher;
-import com.opcproxy.tags.TagRegistry;
+import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.Optional;
 
+/**
+ * Сервис конфигурации подключений (ТЗ §11.3).
+ * <p>
+ * КЛЮЧЕВОЕ ИЗМЕНЕНИЕ Этапа 0: методы save/setEnabled/delete/reconnect выполняют
+ * ТОЛЬКО транзакцию БД (<50 мс) и публикуют событие. Никаких DCOM-вызовов —
+ * UI-поток не блокируется. Подключением управляет ConnectionLifecycleService.
+ * Синхронный testConnection() удалён → ConnectionTestService.
+ */
 @Slf4j
 @Service
 @RequiredArgsConstructor
@@ -22,9 +37,10 @@ public class ConnectionService {
 
     private final OpcDaConnectionRepository connectionRepository;
     private final OpcDaConnectionManager connectionManager;
-    private final PasswordCipher passwordCipher;   // <-- ДОБАВИТЬ (или import)
-    private final TagRegistry tagRegistry;
+    private final PasswordCipher passwordCipher;
+    private final ApplicationEventPublisher eventPublisher;
     private final TagService tagService;
+    private final OpcDaConnectionUserOpcRepository bindingRepository;
 
     public List<OpcDaConnection> findAll() {
         return connectionRepository.findAll();
@@ -38,70 +54,103 @@ public class ConnectionService {
         return connectionRepository.existsByName(name);
     }
 
+    /**
+     * ТЗ §11.3.1: сохранение + событие. Подключение — асинхронно (AFTER_COMMIT).
+     */
     @Transactional
     public OpcDaConnection save(OpcDaConnection connection) {
-        // Шифруем пароль, если пользователь ввёл новый (plaintext).
-        // Зашифрованное значение (ENC(...)) не трогаем — это read-back из БД.
         String pwd = connection.getPasswordEncrypted();
+        // 1) Маска из UI попала в entity — восстанавливаем старый пароль
         if (pwd != null && (pwd.contains("•") || pwd.contains("(установлен)"))) {
-            // Маска попала в entity — игнорируем, оставляем старый пароль
             connectionRepository.findById(connection.getId())
                     .ifPresent(old -> connection.setPasswordEncrypted(old.getPasswordEncrypted()));
         }
+        // 2) P0-фикс: пустой пароль = не менять (обязательство, которое раньше
+        //    выполнялось только комментарием; теперь реально подтягиваем старое из БД —
+        //    чинит стирание пароля в REST PUT /connections/{id})
+        if (connection.getPasswordEncrypted() == null && connection.getId() != null) {
+            connectionRepository.findById(connection.getId())
+                    .ifPresent(old ->
+                            connection.setPasswordEncrypted(old.getPasswordEncrypted()));
+        }
+        // 3) Plaintext → ENC(...)
         if (connection.getPasswordEncrypted() != null
                 && !passwordCipher.isEncrypted(connection.getPasswordEncrypted())) {
-            connection.setPasswordEncrypted(
-                    passwordCipher.encrypt(connection.getPasswordEncrypted()));
+            connection.setPasswordEncrypted(passwordCipher.encrypt(
+                    connection.getPasswordEncrypted()));
         }
+
+        boolean isNew = connection.getId() == null;
         OpcDaConnection saved = connectionRepository.save(connection);
 
-        if (Boolean.TRUE.equals(saved.getEnabled())) {
-            // Переподключаем с актуальной конфигурацией.
-            // disconnect старого клиента нужен, чтобы подхватить изменённые
-            // host/CLSID/учётные данные, а не переиспользовать старую сессию.
-            connectionManager.disconnect(saved.getId());
-            if (connectionManager.tryConnect(saved)) {
-                log.info("Connection '{}' (re)connected after save", saved.getName());
-            } else {
-                // Не блокируем сохранение: клиент попадёт в цикл реконнекта с backoff
-                // и подключится, как только сервер станет доступен
-                log.warn("Connection '{}' saved but not connected — background reconnect scheduled",
-                        saved.getName());
-            }
-        } else {
-            connectionManager.disconnect(saved.getId());
-        }
-
+        eventPublisher.publishEvent(new ConnectionConfigChangedEvent(
+                saved.getId(),
+                isNew ? ChangeType.CREATED : ChangeType.UPDATED,
+                Boolean.TRUE.equals(saved.getEnabled())));
         return saved;
     }
+    /**
+     * Этап 2 (ТЗ 4.2 §4.8): сохранение подключения с учёткой из справочника.
+     * 1) Легаси-поля СИНХРОНИЗИРУЮТСЯ копией кредов UserOpc (username/domain/ENC-пароль
+     *    переносятся как есть) — до финальной миграции rollback на legacy-путь безболезнен.
+     * 2) Привязка upsert'ится (UNIQUE по connection_id => ровно одна).
+     * @param userOpc выбранная учётка; null => чистый legacy-режим (старые подключения)
+     */
+    @Transactional
+    public OpcDaConnection saveWithBinding(OpcDaConnection connection, UserOpc userOpc) {
+        if (userOpc != null) {
+            connection.setUsername(userOpc.getUsername());
+            connection.setDomain(userOpc.getDomain() != null ? userOpc.getDomain() : "");
+            // ENC-строка справочника переносится без расшифровки: тот же PasswordCipher
+            connection.setPasswordEncrypted(userOpc.getPasswordEncrypted());
+        }
+        OpcDaConnection saved = save(connection);   // существующая логика + событие CREATED/UPDATED
+
+        if (userOpc != null) {
+            OpcDaConnectionUserOpc b = bindingRepository.findByConnectionId(saved.getId())
+                    .orElseGet(OpcDaConnectionUserOpc::new);
+            b.setConnection(saved);
+            b.setUserOpc(userOpc);
+            b.setLastVerifyStatus(OpcDaConnectionUserOpc.VerifyStatus.UNKNOWN);
+            bindingRepository.save(b);
+        }
+        return saved;
+    }
+    /**
+    /** ТЗ §11.3.2: каскад тегов в БД — синхронно (JPA), connect/disconnect — событием. */
     @Transactional
     public void setEnabled(Long id, boolean enabled) {
         connectionRepository.findById(id).ifPresent(conn -> {
             conn.setEnabled(enabled);
             connectionRepository.save(conn);
-            // П.1.2/п.2: теги сервера следуют за сервером; при выключении
-            // каждый получает Bad_ServerDisabled (в т.ч. в OPC UA)
-            tagService.setEnabledByConnection(id, enabled);
-            connectionManager.disconnect(id);
-            if (enabled) {
-                if (connectionManager.tryConnect(conn)) {
-                    log.info("Connection '{}' (re)connected after enable", conn.getName());
-                } else {
-                    log.warn("Connection '{}' enabled but not connected — background retry", conn.getName());
-                }
-            }
+            tagService.setEnabledByConnection(id, enabled);   // Bad_Disabled каскадом
+            eventPublisher.publishEvent(new ConnectionConfigChangedEvent(
+                    id, enabled ? ChangeType.ENABLED : ChangeType.DISABLED, enabled));
         });
     }
+
+    /** ТЗ 4.2 §2.5/§6.6: без Flyway FK создаётся БЕЗ ON DELETE CASCADE —
+     *  привязку удаляем явно, ДО подключения, иначе FK violation. */
     @Transactional
     public void delete(Long id) {
-        connectionManager.disconnect(id);
+        bindingRepository.findByConnectionId(id).ifPresent(bindingRepository::delete);
         connectionRepository.deleteById(id);
+        eventPublisher.publishEvent(new ConnectionConfigChangedEvent(
+                id, ChangeType.DELETED, false));
+    }
+
+    /**
+     * ТЗ §11.3.4: RECONNECT (не UPDATED!) — принудительный disconnect+connect.
+     */
+    public void reconnect(Long id) {
+        eventPublisher.publishEvent(new ConnectionConfigChangedEvent(
+                id, ChangeType.RECONNECT, true));
     }
 
     public ConnectionState getStatus(Long id) {
-        return connectionManager.getClient(id)
-                .map(OpcDaClient::getState)
-                .orElse(ConnectionState.DISCONNECTED);
+        // Этап 3-фикс B: раньше смотрели только client.getState() -> во время
+        // backoff-реконнекта показывали DISCONNECTED вместо RECONNECTING (T-03/T-17)
+        return connectionManager.getReportedState(id);
     }
 
     public int getErrorCount(Long id) {
@@ -110,32 +159,93 @@ public class ConnectionService {
                 .orElse(0);
     }
 
-    public String testConnection(OpcDaConnection connection) {
-        OpcDaClient testClient = new OpcDaClient(connection, passwordCipher, tagRegistry);
-        try {
-            testClient.connect();
-            testClient.disconnect();
-            return "Подключение успешно установлено";
-        } catch (Exception e) {
-            log.error("Test connection failed for: {}", connection.getName(), e);
-
-            String errorMsg = e.getMessage();
-            if (errorMsg != null && (errorMsg.contains("0xC0000001") || errorMsg.contains("SmbException"))) {
-                return "⚠️ Ошибка DCOM/SMB: Windows блокирует доступ к реестру.\n\n" +
-                        "Решение 1 (быстрое): Используйте CLSID (GUID) вместо ProgID.\n" +
-                        "Решение 2: Выполните в PowerShell (Admin):\n" +
-                        "New-ItemProperty -Path 'HKLM:\\...\\System' -Name 'LocalAccountTokenFilterPolicy' -Value 1 -Force\n" +
-                        "и перезагрузите ПК.";
-            } else if (errorMsg != null && errorMsg.contains("Class not registered")) {
-                return "❌ Ошибка: ProgID/CLSID не найден в реестре Windows.";
-            } else if (errorMsg != null && errorMsg.contains("Access is denied")) {
-                return "🔒 Ошибка доступа: Проверьте логин (формат '.\\User'), пароль и права DCOM (dcomcnfg).";
-            }
-
-            return "Ошибка подключения: " + e.getMessage();
-        }
+    /** Этап 2: привязка подключения (для предвыбора userOpcBox в диалоге). */
+    public java.util.Optional<OpcDaConnectionUserOpc> findUserBinding(Long connectionId) {
+        if (connectionId == null) return java.util.Optional.empty();
+        return bindingRepository.findByConnectionId(connectionId);
     }
-    public void reconnect(Long id) {
-        connectionManager.reconnect(id);
+    // НОВЫЙ импорт: java.util.Objects (если ещё нет)
+
+    /** Этап 3: уникальное имя подключения — base, base_1… (ТЗ 4.2 §4.5, T-04). */
+    public String uniqueConnectionName(String base) {
+        String name = base;
+        int i = 1;
+        while (connectionRepository.existsByName(name)) {
+            name = base + "_" + i++;
+        }
+        return name;
+    }
+
+    /**
+     * Копирование сервера (ТЗ 4.2 §4.5). Всё — в ОДНОЙ транзакции:
+     * подключение (enabled=false) + привязка UserOpc + при withTags — теги
+     * через tagService.saveAll (один батч, одно агрегированное событие — И-11).
+     *
+     * ConnectionConfigChangedEvent НЕ публикуем: копия выключена, подключать
+     * нечего; ENABLED-событие породит будущий include пользователя (T-32).
+     *
+     * Решение по MQTT: копии НЕ публикуются — publishMqtt=false,
+     * mqttTopicOverride не переносится (копия не публикует — топик не нужен).
+     */
+    @Transactional
+    public OpcDaConnection copyServer(Long sourceId, boolean withTags) {
+        OpcDaConnection source = connectionRepository.findById(sourceId)
+                .orElseThrow(() -> new IllegalArgumentException("Подключение не найдено: " + sourceId));
+
+        OpcDaConnection copy = new OpcDaConnection();
+        copy.setName(uniqueConnectionName("Copy of " + source.getName()));
+        copy.setHost(source.getHost());
+        copy.setProgIdOrClsid(source.getProgIdOrClsid());
+        copy.setDomain(source.getDomain());
+        copy.setUsername(source.getUsername());                 // legacy fallback
+        copy.setPasswordEncrypted(source.getPasswordEncrypted()); // ENC как есть
+        copy.setDefaultReadMode(source.getDefaultReadMode());
+        copy.setDefaultRefreshPeriodMs(source.getDefaultRefreshPeriodMs());
+        copy.setReconnectIntervalMs(source.getReconnectIntervalMs());
+        copy.setEnabled(false);                                 // копия выключена (T-04)
+        copy.setDescription("Копия " + source.getName());
+        OpcDaConnection saved = connectionRepository.save(copy);
+
+        // Привязка к UserOpc — вместе с override-полями
+        bindingRepository.findByConnectionId(sourceId).ifPresent(b -> {
+            OpcDaConnectionUserOpc nb = new OpcDaConnectionUserOpc();
+            nb.setConnection(saved);
+            nb.setUserOpc(b.getUserOpc());
+            nb.setDomainOverride(b.getDomainOverride());
+            nb.setUsernameOverride(b.getUsernameOverride());
+            nb.setPasswordOverrideEncrypted(b.getPasswordOverrideEncrypted());
+            nb.setNotes("Копия привязки от " + source.getName());
+            bindingRepository.save(nb);
+        });
+
+        if (withTags) {
+            List<Tag> sourceTags = tagService.findAll().stream()
+                    .filter(t -> t.getConnection() != null
+                            && sourceId.equals(t.getConnection().getId()))
+                    .toList();
+            List<Tag> copies = new java.util.ArrayList<>(sourceTags.size());
+            for (Tag t : sourceTags) {
+                Tag tc = new Tag();
+                tc.setName(tagService.uniqueTagName(t.getName() + "_copy"));
+                tc.setSourceType(t.getSourceType());
+                tc.setConnection(saved);
+                tc.setSourceItemId(t.getSourceItemId());
+                tc.setExpression(t.getExpression());
+                tc.setDataType(t.getDataType());
+                tc.setReadMode(t.getReadMode());
+                tc.setRefreshPeriodMs(t.getRefreshPeriodMs());
+                tc.setUaSamplingIntervalMs(t.getUaSamplingIntervalMs());
+                tc.setIntervalProfile(t.getIntervalProfile());
+                tc.setPublishMqtt(false);                       // копии не публикуем
+                tc.setMqttDeadband(t.getMqttDeadband());
+                tc.setEnabled(false);
+                tc.setDescription("Копия " + t.getName());
+                copies.add(tc);
+            }
+            tagService.saveAll(copies);   // одна транзакция + одно событие на подключение
+        }
+        log.info("Server copied: '{}' -> '{}' (withTags={})",
+                source.getName(), saved.getName(), withTags);
+        return saved;
     }
 }

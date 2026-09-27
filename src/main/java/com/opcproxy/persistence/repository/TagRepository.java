@@ -16,7 +16,12 @@ public interface TagRepository extends JpaRepository<Tag, Long> {
     @EntityGraph(attributePaths = {"connection", "intervalProfile"})
     List<Tag> findAll();
 
+    // ИСПРАВЛЕНО: Добавлен EntityGraph для предотвращения LazyInitializationException при редактировании
+    @EntityGraph(attributePaths = {"connection", "intervalProfile"})
+    Optional<Tag> findById(Long id);
+
     Optional<Tag> findByName(String name);
+
     boolean existsByName(String name);
 
     @EntityGraph(attributePaths = {"connection", "intervalProfile"})
@@ -29,11 +34,6 @@ public interface TagRepository extends JpaRepository<Tag, Long> {
     @Query("SELECT t FROM Tag t WHERE t.enabled = true")
     List<Tag> findAllEnabled();
 
-    /**
-     * Загружает включенные теги вместе с подключением (LEFT JOIN FETCH),
-     * чтобы обращение к tag.getConnection().getName() не вызывало
-     * LazyInitializationException вне транзакции.
-     */
     @EntityGraph(attributePaths = {"connection", "intervalProfile"})
     @Query("SELECT DISTINCT t FROM Tag t LEFT JOIN FETCH t.connection WHERE t.enabled = true")
     List<Tag> findAllEnabledWithConnection();

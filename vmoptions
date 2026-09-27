@@ -1,0 +1,19 @@
+-Xms1024m
+-Xmx4g
+-XX:+UseG1GC
+-XX:SoftRefLRUPolicyMSPerMB=50
+-XX:ErrorFile=$USER_HOME/java_error_in_idea_%p.log
+-XX:HeapDumpPath=$USER_HOME/java_error_in_idea.hprof
+-Dfile.encoding=UTF-8
+-Dsun.stdout.encoding=UTF-8
+-Dsun.stderr.encoding=UTF-8
+--add-opens=java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED
+--add-opens=java.base/jdk.internal.org.objectweb.asm.tree=ALL-UNNAMED
+-Dide.managed.by.toolbox=C:\Users\Анатолий\AppData\Local\JetBrains\Toolbox\bin\jetbrains-toolbox.exe
+-Dtoolbox.notification.token=24f66e6b-5cea-4cd5-b19b-f961ba7b0035
+-Dtoolbox.notification.portFile=C:\Users\Анатолий\AppData\Local\JetBrains\Toolbox\cache\ports\faa365c6-b13b-478e-9c64-0d29ee1ebb1f.port
+
+--add-opens java.base/java.lang=ALL-UNNAMED
+--add-opens java.base/java.io=ALL-UNNAMED
+--add-opens java.base/java.util=ALL-UNNAMED
+--add-opens java.base/java.net=ALL-UNNAMED

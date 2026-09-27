@@ -38,9 +38,11 @@ public class TagRegistry {
         initialized = true;
         log.info("Initializing Tag Registry");
 
-        // Загружаем все активные теги из БД
         tagRepository.findAllEnabled().forEach(tag -> {
-            tagValues.put(tag.getId(), new TagValue(tag.getName()));
+            TagValue tv = new TagValue(tag.getName());
+            tagValues.put(tag.getId(), tv);
+            // Публикуем событие, чтобы OPC UA получил начальный статус "Bad"
+            eventPublisher.publishEvent(new TagValueUpdatedEvent(this, tag.getId(), tv.getValue(), tv.getQuality(), tv.getTimestamp()));
         });
 
         log.info("Tag Registry initialized with {} tags", tagValues.size());

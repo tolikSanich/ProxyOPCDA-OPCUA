@@ -60,3 +60,10 @@ vaadin-grid::part(row-warning),
 vaadin-grid::part(row-warning-cell) {
     background-color: var(--lumo-warning-color-10pct);
 }
+/* ============================================================
+   Этап 3 (ТЗ 4.2 §4.2): подсветка строк Grid по part-именам.
+   Part выставляет Grid.setPartNameGenerator(...) -> ::part().
+   ============================================================ */
+/*vaadin-grid::part(row-warning) { background-color: var(--lumo-warning-color-10pct); }*/
+/*vaadin-grid::part(row-error)   { background-color: var(--lumo-error-color-10pct); }*/
+vaadin-grid::part(row-success) { background-color: var(--lumo-success-color-10pct); }

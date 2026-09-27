@@ -319,7 +319,6 @@ public class BrowseView extends VerticalLayout {
         newTag.setSourceItemId(selected.itemId());
         newTag.setDataType(DataType.STRING);
         newTag.setEnabled(true);
-
         tagDialog.edit(newTag);
     }
 

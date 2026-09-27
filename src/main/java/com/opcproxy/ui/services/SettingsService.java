@@ -80,15 +80,19 @@ public class SettingsService {
         Map<String, String> defaults = new HashMap<>();
         defaults.put("port", "4840");
         defaults.put("hostname", "localhost");
-        defaults.put("enabledPolicies", "None,Basic256Sha256");
+        defaults.put("enabledPolicies", "None");
         defaults.put("trustAllClients", "true");
         defaults.put("defaultSamplingIntervalMs", "500");
+        defaults.put("allowAnonymous", "true");
+        defaults.put("opcUaUsername", "");
+        defaults.put("opcUaPassword", "");
+        defaults.put("rootNodeName", "Configuration");
+        defaults.put("certificatePath", "");
 
         Map<String, String> stored = getSettings("opcua");
         defaults.putAll(stored);
         return defaults;
     }
-
     /**
      * Получить настройки MQTT.
      */

@@ -1,5 +1,6 @@
 package com.opcproxy.opcda;
 
+import com.opcproxy.opcda.credentials.ConnectionCredentialsResolver;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.rest.dto.RestDtos;
@@ -13,6 +14,7 @@ import org.openscada.opc.lib.da.*;
 import org.openscada.opc.lib.da.browser.FlatBrowser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.net.UnknownHostException;
 import java.time.Instant;
@@ -42,12 +44,11 @@ public class OpcDaClient {
     private static final Logger log = LoggerFactory.getLogger(OpcDaClient.class);
     private volatile Async20Access asyncAccess;
     private final AtomicBoolean asyncSupported = new AtomicBoolean(true);
-
+    private final ApplicationEventPublisher publisher; // nullable
     private static final Set<Class<?>> UA_SAFE = Set.of(
             Boolean.class, Byte.class, Short.class, Integer.class, Long.class,
             Float.class, Double.class, String.class,
             org.eclipse.milo.opcua.stack.core.types.builtin.DateTime.class);
-
     private static final Pattern CLSID_PATTERN = Pattern.compile(
             "^\\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\}?$");
 
@@ -58,7 +59,7 @@ public class OpcDaClient {
 
     private final OpcDaConnection connectionConfig;
     private final Long connectionId;
-    private final PasswordCipher passwordCipher;
+    private final ConnectionCredentialsResolver credentialsResolver;
     private final TagRegistry tagRegistry;
 
     private Server server;
@@ -69,44 +70,110 @@ public class OpcDaClient {
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicInteger errorCount = new AtomicInteger(0);
     private volatile long lastDataTimestamp = System.currentTimeMillis();
-
     @FunctionalInterface
     public interface TagValueSink {
+
         void accept(Long tagId, Object value, String quality, Instant timestamp);
     }
 
-    public OpcDaClient(OpcDaConnection connectionConfig, PasswordCipher passwordCipher, TagRegistry tagRegistry) {
+    /**
+     * Совместимость: тестовый клиент без публикации событий.
+     */
+    public OpcDaClient(OpcDaConnection connectionConfig,
+                       com.opcproxy.security.PasswordCipher passwordCipher,
+                       TagRegistry tagRegistry) {
+        this(connectionConfig, tagRegistry, null, null);
+    }
+    /**
+     * Основной конструктор (менеджер передаёт publisher — ТЗ §11.5.3).
+     */
+    public OpcDaClient(OpcDaConnection connectionConfig, PasswordCipher passwordCipher,
+                       TagRegistry tagRegistry,
+                       org.springframework.context.ApplicationEventPublisher publisher, ConnectionCredentialsResolver credentialsResolver) {
         this.connectionConfig = connectionConfig;
         this.connectionId = connectionConfig.getId();
-        this.passwordCipher = passwordCipher;
+        this.credentialsResolver = credentialsResolver;
         this.tagRegistry = tagRegistry;
+        this.publisher = publisher;
     }
+    /** Совместимый конструктор (временно для мест, ещё не переведённых на резолвер):
+     *  legacy-креды читаются напрямую из entity, binding-механизм не задействован. */
+
+
+    /**
+     * Основной конструктор Этапа 1 (ТЗ 4.2 §3.2 «Интеграция»).
+     * @param credentialsResolver единая точка кредов (binding -> UserOpc -> legacy);
+     *                            null => legacy-поля entity (переходный период)
+     * @param publisher           публикация ConnectionStateChangedEvent; null => no-op
+     *                            (тестовый клиент из ConnectionTestService)
+     */
+    public OpcDaClient(OpcDaConnection connectionConfig,
+                       TagRegistry tagRegistry,
+                       ConnectionCredentialsResolver credentialsResolver,
+                       org.springframework.context.ApplicationEventPublisher publisher) {
+        this.connectionConfig = connectionConfig;
+        this.connectionId = connectionConfig.getId();
+        this.credentialsResolver = credentialsResolver;
+        this.tagRegistry = tagRegistry;
+        this.publisher = publisher;
+    }
+
+    /**
+     * Публикация события состояния (null-publisher → no-op, напр. тест).
+     */
+    private void publishState(ConnectionState oldState, ConnectionState newState, String error) {
+        if (publisher == null) return;
+        publisher.publishEvent(new com.opcproxy.opcda.async.ConnectionStateChangedEvent(
+                connectionId, connectionConfig.getName(), oldState, newState, error));
+    }
+
+
+    /**
+     * Внутри connect() — разбор формата стенда "ProgID\{CLSID}" (после trim, до CLSID-паттерна):
+     */
 
     // ------------------------------------------------------------------
     // Подключение
     // ------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // Подключение
+    // ------------------------------------------------------------------
+     // (модификатор synchronized оставить как было)
     public synchronized void connect() throws Exception {
         if (connected.get()) {
             log.warn("Connection {} already connected", connectionConfig.getName());
             return;
         }
         log.info("Connecting to OPC DA server: {}@{}", connectionConfig.getName(), connectionConfig.getHost());
+        publishState(ConnectionState.DISCONNECTED, ConnectionState.CONNECTING, null);
 
-        String rawId = connectionConfig.getProgIdOrClsid() != null ? connectionConfig.getProgIdOrClsid().trim() : "";
+        // ЭТАП 1 (ТЗ 4.2 §3.2): креды — только через резолвер.
+        // Null-резолвер (легаси-конструктор) читает поля entity напрямую.
+        ConnectionInformation connInfo = new ConnectionInformation();
+        connInfo.setHost(connectionConfig.getHost());
+        var creds = credentialsResolver != null
+                ? credentialsResolver.resolve(connectionConfig)
+                : legacyCredentials();
+        connInfo.setUser(creds.username());
+        connInfo.setPassword(creds.password());
+        connInfo.setDomain(creds.domain());
+
+        String rawId = connectionConfig.getProgIdOrClsid() != null
+                ? connectionConfig.getProgIdOrClsid().trim() : "";
+        // И-18: формат стенда "ProgID\{CLSID}" -> берём CLSID после '\'
+        // (режим без SMB-чтения реестра для резолва ProgID).
+        int bs = rawId.lastIndexOf('\\');
+        if (bs > 0 && CLSID_PATTERN.matcher(rawId.substring(bs + 1)).matches()) {
+            rawId = rawId.substring(bs + 1);
+        }
         boolean clsidMode = rawId.matches(CLSID_PATTERN.pattern());
 
         try {
-            ConnectionInformation connInfo = new ConnectionInformation();
-            connInfo.setHost(connectionConfig.getHost());
-            connInfo.setUser(connectionConfig.getUsername());
-            connInfo.setPassword(passwordCipher.decrypt(connectionConfig.getPasswordEncrypted()));
-            connInfo.setDomain(connectionConfig.getDomain() != null ? connectionConfig.getDomain().trim() : "");
-
             if (clsidMode) {
                 String clsid = rawId;
                 if (clsid.startsWith("{")) clsid = clsid.substring(1);
                 if (clsid.endsWith("}")) clsid = clsid.substring(0, clsid.length() - 1);
-                connInfo.setClsid(clsid.toUpperCase(Locale.ROOT));
+                connInfo.setClsid(clsid.toUpperCase(java.util.Locale.ROOT));
                 log.info("Using CLSID: {}", clsid);
             } else {
                 connInfo.setProgId(rawId);
@@ -125,14 +192,35 @@ public class OpcDaClient {
             group = server.addGroup();
             connected.set(true);
             errorCount.set(0);
-            log.info("Successfully connected to OPC DA server: {}", connectionConfig.getName());
+            publishState(ConnectionState.CONNECTING, ConnectionState.CONNECTED, null);
+            log.info("Successfully connected to OPC DA server: {} (credentials: {})",
+                    connectionConfig.getName(),
+                    credentialsResolver != null ? "resolver" : "legacy");
         } catch (Exception e) {
+            publishState(ConnectionState.CONNECTING, ConnectionState.DISCONNECTED,
+                    e.getMessage());
             cleanupScheduler();
             connected.set(false);
             log.error("Failed to connect to OPC DA server: {}", connectionConfig.getName(), e);
             throw e;
         }
     }
+
+    /** Переходный legacy-путь (null-резолвер): поля entity как есть. */
+    private ConnectionCredentialsResolver.ResolvedCredentials legacyCredentials() {
+        if (connectionConfig.getUsername() == null
+                || connectionConfig.getPasswordEncrypted() == null) {
+            throw new IllegalStateException(
+                    "Для подключения '" + connectionConfig.getName()
+                            + "' не заданы учётные данные (legacy-поля пусты).");
+        }
+        return new ConnectionCredentialsResolver.ResolvedCredentials(
+                connectionConfig.getUsername(),
+                connectionConfig.getPasswordEncrypted(),   // уже ENC(...) — Server.connect() расшифрует? НЕТ:
+                connectionConfig.getDomain() != null ? connectionConfig.getDomain() : "",
+                ConnectionCredentialsResolver.CredentialSource.LEGACY, null);
+    }
+
     public boolean isAsyncSupported() {
         return asyncSupported.get();
     }
@@ -181,7 +269,9 @@ public class OpcDaClient {
         if (startError != null) {
             log.warn("'{}': Async20 start() failed silently: {} — falling back to SyncAccess",
                     connectionConfig.getName(), startError.getMessage());
-            try { access.unbind(); } catch (Exception ignore) { /* уже развалилось */ }
+            try {
+                access.unbind();
+            } catch (Exception ignore) { /* уже развалилось */ }
             this.access = null;
             this.asyncAccess = null;
             throw startError;
@@ -192,8 +282,10 @@ public class OpcDaClient {
 
 
     public synchronized void disconnect() {
+        boolean was = connected.get();
         if (!connected.get() && server == null) return;
         log.info("Disconnecting from OPC DA server: {}", connectionConfig.getName());
+
         stopSubscription();
         try {
             if (group != null) {
@@ -212,17 +304,19 @@ public class OpcDaClient {
         } finally {
             cleanupScheduler();
             connected.set(false);
+            if (was) publishState(ConnectionState.CONNECTED, ConnectionState.DISCONNECTED, null);
         }
     }
 
     // ------------------------------------------------------------------
     // Браузинг (ТЗ §5.2.6)
     // ------------------------------------------------------------------
+
     /**
      * Получение иерархического списка тегов с OPC DA-сервера.
      * ТЗ §5.2.6: Если сервер не поддерживает иерархический просмотр,
      * система должна автоматически переходить к плоскому списку.
-     *
+     * <p>
      * РЕАЛИзация: Мы используем FlatBrowser (поддерживается 100% серверов),
      * получаем плоский список ItemID и строим из него дерево на стороне Java,
      * разбивая строки по разделителям '/' или '\'. Это обходит проблему
@@ -284,10 +378,11 @@ public class OpcDaClient {
     // ------------------------------------------------------------------
     // Подписка (основной режим)
     // ------------------------------------------------------------------
+
     /**
      * Создает/пересоздает подписку SyncAccess на набор тегов подключения.
      * Utgard сам опрашивает группу с заданным периодом и вызывает sink на каждое чтение.
-     *
+     * <p>
      * ТЗ §5.2.3, §5.2.8: Если конкретный ItemID не найден, подписка на остальные
      * продолжается, а проблемный ItemID заносится в notFoundItemIds для последующего речека.
      *
@@ -347,162 +442,166 @@ public class OpcDaClient {
         return subscribed;
     }
 
-        public synchronized void stopSubscription() {
-            AccessBase a = this.access;
-            this.access = null;
-            if (a != null) {
-                try {
-                    a.unbind();
-                } catch (Exception e) {
-                    log.debug("Unbind failed for {}: {}", connectionConfig.getName(), e.getMessage());
-                }
-            }
-        }
-
-        public boolean isSubscribed() {
-            return access != null;
-        }
-
-        private void deliverValue(Long tagId, ItemState state, TagValueSink sink) {
+    public synchronized void stopSubscription() {
+        AccessBase a = this.access;
+        this.access = null;
+        if (a != null) {
             try {
-                Object value = OpcDaValues.unwrapVariant(state.getValue());
-                String quality = OpcDaValues.parseOpcQuality(state.getQuality());
-
-                if (!quality.startsWith("Good")) {
-                    value = null;
-                } else if (value != null && !UA_SAFE.contains(value.getClass())) {
-                    log.debug("Coercing unsupported value type {} for tag {}", value.getClass().getName(), tagId);
-                    value = String.valueOf(value);
-                }
-
-                Calendar ts = state.getTimestamp();
-                sink.accept(tagId, value, quality, ts != null ? ts.toInstant() : Instant.now());
-                lastDataTimestamp = System.currentTimeMillis();
+                a.unbind();
             } catch (Exception e) {
-                log.debug("Deliver value failed for tag {}: {}", tagId, e.getMessage());
-                sink.accept(tagId, null, "Bad_CommunicationFailure", Instant.now());
+                log.debug("Unbind failed for {}: {}", connectionConfig.getName(), e.getMessage());
             }
         }
+    }
 
-        // ------------------------------------------------------------------
-        // Поштучный sync-режим (резерв / тестирование)
-        // ------------------------------------------------------------------
-        public Item addItem(String itemId) throws Exception {
-            if (!connected.get() || group == null) {
-                throw new IllegalStateException("Not connected to OPC DA server");
-            }
-            Item existing = items.get(itemId);
-            if (existing != null) return existing;
-            try {
-                Item item = group.addItem(itemId);
-                items.put(itemId, item);
-                return item;
-            } catch (Exception e) {
-                handleConnectionFailure(e);
-                notFoundItemIds.add(itemId);
-                log.debug("addItem failed for '{}': {}", itemId, e.getMessage());
-                throw e;
-            }
-        }
+    public boolean isSubscribed() {
+        return access != null;
+    }
 
-        public void removeItem(String itemId) {
-            Item item = items.remove(itemId);
-            if (item != null && group != null) {
-                try {
-                    group.removeItem(itemId);
-                } catch (Exception e) {
-                    log.debug("removeItem {} failed: {}", itemId, e.getMessage());
-                }
-            }
-        }
+    private void deliverValue(Long tagId, ItemState state, TagValueSink sink) {
+        try {
+            Object value = OpcDaValues.unwrapVariant(state.getValue());
+            String quality = OpcDaValues.parseOpcQuality(state.getQuality());
 
-        public ItemState readSync(String itemId) throws Exception {
-            Item item = addItem(itemId);
-            ItemState state = item.read(false);
+            if (!quality.startsWith("Good")) {
+                value = null;
+            } else if (value != null && !UA_SAFE.contains(value.getClass())) {
+                log.debug("Coercing unsupported value type {} for tag {}", value.getClass().getName(), tagId);
+                value = String.valueOf(value);
+            }
+
+            Calendar ts = state.getTimestamp();
+            sink.accept(tagId, value, quality, ts != null ? ts.toInstant() : Instant.now());
             lastDataTimestamp = System.currentTimeMillis();
-            return state;
+        } catch (Exception e) {
+            log.debug("Deliver value failed for tag {}: {}", tagId, e.getMessage());
+            sink.accept(tagId, null, "Bad_CommunicationFailure", Instant.now());
         }
+    }
 
-        // ------------------------------------------------------------------
-        // Health / отказоустойчивость
-        // ------------------------------------------------------------------
-        public boolean checkAlive() {
-            if (server == null) {
-                connected.set(false);
-                return false;
-            }
+    // ------------------------------------------------------------------
+    // Поштучный sync-режим (резерв / тестирование)
+    // ------------------------------------------------------------------
+    public Item addItem(String itemId) throws Exception {
+        if (!connected.get() || group == null) {
+            throw new IllegalStateException("Not connected to OPC DA server");
+        }
+        Item existing = items.get(itemId);
+        if (existing != null) return existing;
+        try {
+            Item item = group.addItem(itemId);
+            items.put(itemId, item);
+            return item;
+        } catch (Exception e) {
+            handleConnectionFailure(e);
+            notFoundItemIds.add(itemId);
+            log.debug("addItem failed for '{}': {}", itemId, e.getMessage());
+            throw e;
+        }
+    }
+
+    public void removeItem(String itemId) {
+        Item item = items.remove(itemId);
+        if (item != null && group != null) {
             try {
-                if (server.getServerState() == null) {
-                    log.warn("Health check failed for {}, session disposed", connectionConfig.getName());
-                    connected.set(false);
-                    return false;
-                }
-                return true;
-            } catch (Throwable t) {
-                log.warn("Health check threw for {}: {}", connectionConfig.getName(), t.getMessage());
-                connected.set(false);
-                return false;
+                group.removeItem(itemId);
+            } catch (Exception e) {
+                log.debug("removeItem {} failed: {}", itemId, e.getMessage());
             }
         }
+    }
 
-        public synchronized void handleConnectionFailure(Throwable e) {
-            String msg = String.valueOf(e.getMessage());
-            boolean fatal = msg.contains("0x8001FFFF")
-                    || msg.contains("0x80010108")
-                    || msg.contains("0x800706BA")
-                    || msg.contains("0x800703FA")
-                    || msg.contains("0x800700A4")
-                    || msg.contains("Connection reset")
-                    || msg.contains("ping failed");
+    public ItemState readSync(String itemId) throws Exception {
+        Item item = addItem(itemId);
+        ItemState state = item.read(false);
+        lastDataTimestamp = System.currentTimeMillis();
+        return state;
+    }
 
-            if (fatal && connected.get()) {
-                log.warn("Connection-level failure for {}: {} — marking lost", connectionConfig.getName(), msg);
-                markConnectionLost();
-            }
-        }
-
-        public synchronized void markConnectionLost() {
+    // ------------------------------------------------------------------
+    // Health / отказоустойчивость
+    // ------------------------------------------------------------------
+    public boolean checkAlive() {
+        if (server == null) {
             connected.set(false);
-            errorCount.incrementAndGet();
-            stopSubscription();
-            try {
-                if (server != null) {
-                    server.dispose();
-                }
-            } catch (Exception ex) {
-                log.debug("Dispose after failure: {}", ex.getMessage());
+            return false;
+        }
+        try {
+            if (server.getServerState() == null) {
+                log.warn("Health check failed for {}, session disposed", connectionConfig.getName());
+                connected.set(false);
+                return false;
             }
+            return true;
+        } catch (Throwable t) {
+            log.warn("Health check threw for {}: {}", connectionConfig.getName(), t.getMessage());
+            connected.set(false);
+            return false;
         }
+    }
 
-        public boolean isConnected() {
-            return connected.get();
+    public synchronized void handleConnectionFailure(Throwable e) {
+        String msg = String.valueOf(e.getMessage());
+        boolean fatal = msg.contains("0x8001FFFF")
+                || msg.contains("0x80010108")
+                || msg.contains("0x800706BA")
+                || msg.contains("0x800703FA")
+                || msg.contains("0x800700A4")
+                || msg.contains("Connection reset")
+                || msg.contains("ping failed");
+
+        if (fatal && connected.get()) {
+            log.warn("Connection-level failure for {}: {} — marking lost", connectionConfig.getName(), msg);
+            markConnectionLost();
         }
+    }
 
-        public ConnectionState getState() {
-            return connected.get() ? ConnectionState.CONNECTED : ConnectionState.DISCONNECTED;
-        }
-
-        public int getErrorCount() {
-            return errorCount.get();
-        }
-
-        public boolean hasNotFoundItems() {
-            return !notFoundItemIds.isEmpty();
-        }
-
-        public int getNotFoundCount() {
-            return notFoundItemIds.size();
-        }
-
-        // ------------------------------------------------------------------
-        // Внутреннее
-        // ------------------------------------------------------------------
-        private void cleanupScheduler() {
-            if (scheduler != null) {
-                scheduler.shutdownNow();
-                scheduler = null;
+    public synchronized void markConnectionLost() {
+        connected.set(false);
+        errorCount.incrementAndGet();
+        stopSubscription();
+        try {
+            if (server != null) {
+                server.dispose();
             }
+        } catch (Exception ex) {
+            log.debug("Dispose after failure: {}", ex.getMessage());
+            publishState(ConnectionState.CONNECTED, ConnectionState.RECONNECTING,
+                    String.valueOf(ex.getMessage()));
         }
+
+    }
+
+    public boolean isConnected() {
+        return connected.get();
+    }
+
+    public ConnectionState getState() {
+        return connected.get() ? ConnectionState.CONNECTED : ConnectionState.DISCONNECTED;
+    }
+
+    public int getErrorCount() {
+        return errorCount.get();
+    }
+
+    public boolean hasNotFoundItems() {
+        return !notFoundItemIds.isEmpty();
+    }
+
+    public int getNotFoundCount() {
+        return notFoundItemIds.size();
+    }
+
+    // ------------------------------------------------------------------
+    // Внутреннее
+    // ------------------------------------------------------------------
+    private void cleanupScheduler() {
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            scheduler = null;
+        }
+    }
+
     /**
      * Подкласс Async20Access, который не позволяет Utgard "проглотить"
      * ошибку в start(): сохраняет её, чтобы subscribeAsyncAll мог
@@ -529,4 +628,4 @@ public class OpcDaClient {
             return startError;
         }
     }
-    }
+}

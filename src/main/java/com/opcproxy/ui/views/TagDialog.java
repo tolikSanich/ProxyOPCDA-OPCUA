@@ -9,7 +9,6 @@ import com.opcproxy.persistence.enums.ReadMode;
 import com.opcproxy.persistence.enums.SourceType;
 import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
-import com.opcproxy.ui.services.IntervalProfileService;
 import com.opcproxy.ui.services.TagService;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
@@ -21,6 +20,7 @@ import com.vaadin.flow.component.orderedlayout.FlexComponent;
 import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.textfield.IntegerField;
+import com.vaadin.flow.component.textfield.NumberField;
 import com.vaadin.flow.component.textfield.TextArea;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.data.binder.Binder;
@@ -29,13 +29,11 @@ import com.vaadin.flow.data.binder.ValidationResult;
 import com.vaadin.flow.data.validator.StringLengthValidator;
 import lombok.extern.slf4j.Slf4j;
 
-import java.util.List;
-
 /**
  * Диалог создания/редактирования тега.
  * Динамическая форма: поля зависят от sourceType.
  *   DA   -> connection + sourceItemId (+ readMode, периоды)
- *   CALC -> expression (формула SpEL) + валидация зависимостей
+ *   CALC -> expression (формула SpEL) + вaledация зависимостей
  */
 @Slf4j
 public class TagDialog extends Dialog {
@@ -44,7 +42,7 @@ public class TagDialog extends Dialog {
     private final OpcDaConnectionRepository connectionRepository;
     private final CalcDependencyValidator calcValidator;
     private final Runnable onSaveCallback;
-    private final TextField mqttDeadbandField = new TextField("MQTT Deadband");
+    private final IntervalProfileRepository profileRepository;
 
     private final TextField nameField = new TextField("Tag Name");
     private final ComboBox<SourceType> sourceTypeBox = new ComboBox<>("Source Type");
@@ -56,10 +54,13 @@ public class TagDialog extends Dialog {
     private final IntegerField refreshPeriodField = new IntegerField("Refresh Period (ms)");
     private final Checkbox enabledCheckbox = new Checkbox("Enabled");
     private final Checkbox publishMqttCheckbox = new Checkbox("Publish to MQTT");
+
+    // ИСПРАВЛЕНО: используем NumberField вместо TextField для корректной работы с числами
+    private final NumberField mqttDeadbandField = new NumberField("MQTT Deadband");
+
     private final TextArea descriptionArea = new TextArea("Description");
     private final ComboBox<IntervalProfile> profileBox = new ComboBox<>("UA Interval Profile");
 
-    private final IntervalProfileRepository profileRepository;
     private final Binder<Tag> binder = new Binder<>(Tag.class);
     private Tag currentTag;
 
@@ -90,7 +91,6 @@ public class TagDialog extends Dialog {
     }
 
     // ------------------------------------------------------------------
-
     private void configureFields() {
         nameField.setRequired(true);
         nameField.setPlaceholder("e.g. Tank1_Level");
@@ -98,6 +98,7 @@ public class TagDialog extends Dialog {
         sourceTypeBox.setItems(SourceType.values());
         sourceTypeBox.setItemLabelGenerator(Enum::name);
         sourceTypeBox.setRequired(true);
+
         // ГЛАВНОЕ: переключение видимости полей по типу источника
         sourceTypeBox.addValueChangeListener(e -> updateFieldVisibility(e.getValue()));
 
@@ -111,8 +112,7 @@ public class TagDialog extends Dialog {
         expressionArea.setPlaceholder("#Tank1_Level > 80 ? 'HIGH' : 'OK'");
         expressionArea.setMinHeight("90px");
         expressionArea.setWidthFull();
-        expressionArea.setHelperText(
-                "SpEL: #TagName — ссылки, T(java.lang.Math) — функции. Валидация при сохранении.");
+        expressionArea.setHelperText("SpEL: #TagName — ссылки, T(java.lang.Math) — функции. Валидация при сохранении.");
 
         dataTypeBox.setItems(DataType.values());
         dataTypeBox.setItemLabelGenerator(Enum::name);
@@ -127,12 +127,20 @@ public class TagDialog extends Dialog {
         refreshPeriodField.setMin(100);
         refreshPeriodField.setStep(100);
         refreshPeriodField.setValue(1000);
-        mqttDeadbandField.setPlaceholder("e.g. 0.5 (0 = публиковать все изменения)");
-        mqttDeadbandField.setHelperText("Опубликовать при изменении больше чем на значение");
+
+        // Настройка NumberField для deadband (работает с Double)
+        mqttDeadbandField.setPlaceholder("0.5");
+        mqttDeadbandField.setHelperText("Опубликовать при изменении больше чем на значение (0 = все изменения)");
+        mqttDeadbandField.setStep(0.01);
+        mqttDeadbandField.setMin(0.0);
+
         descriptionArea.setMaxLength(800);
         descriptionArea.setMinHeight("70px");
-        publishMqttCheckbox.addValueChangeListener(e ->
-                mqttDeadbandField.setVisible(Boolean.TRUE.equals(e.getValue())));
+
+        publishMqttCheckbox.addValueChangeListener(e -> {
+            boolean show = Boolean.TRUE.equals(e.getValue());
+            mqttDeadbandField.setVisible(show);
+        });
     }
 
     /** Динамическая видимость: DA -> connection+ItemID; CALC -> формула. */
@@ -182,18 +190,17 @@ public class TagDialog extends Dialog {
         binder.forField(refreshPeriodField)
                 .withConverter(v -> v == null ? 1000 : v, v -> v)
                 .bind(Tag::getRefreshPeriodMs, Tag::setRefreshPeriodMs);
+
+        // ИСПРАВЛЕНО: NumberField работает с Double, конвертируем в Float для сущности Tag
         binder.forField(mqttDeadbandField)
                 .withConverter(
-                        s -> (s == null || s.isBlank()) ? null : s.trim().replace(',', '.'),
-                        Object::toString)
-                .withValidator(s -> {
-                    if (s == null || s.isBlank()) return true;
-                    try { return Float.parseFloat(s) >= 0; }
-                    catch (NumberFormatException e) { return false; }
-                }, "Число >= 0 (например 0.5)")
-                .withConverter(
-                        s -> (s == null || s.isBlank()) ? null : Float.parseFloat(s),
-                        f -> f == null ? "" : String.valueOf(f))
+                        d -> d == null ? null : d.floatValue(),
+                        f -> f == null ? null : f.doubleValue()
+                )
+                .withValidator(
+                        d -> d == null || d >= 0.0,
+                        "Число должно быть >= 0"
+                )
                 .bind(Tag::getMqttDeadband, Tag::setMqttDeadband);
 
         binder.bind(enabledCheckbox, Tag::getEnabled, Tag::setEnabled);
@@ -201,8 +208,7 @@ public class TagDialog extends Dialog {
         binder.bind(descriptionArea, Tag::getDescription, Tag::setDescription);
     }
 
-    private ValidationResult validateConnectionForDA(OpcDaConnection conn,
-                                                     com.vaadin.flow.data.binder.ValueContext ctx) {
+    private ValidationResult validateConnectionForDA(OpcDaConnection conn, com.vaadin.flow.data.binder.ValueContext ctx) {
         SourceType st = sourceTypeBox.getValue();
         if (st == SourceType.DA && conn == null) {
             return ValidationResult.error("Для DA-тега обязательно подключение");
@@ -210,8 +216,7 @@ public class TagDialog extends Dialog {
         return ValidationResult.ok();
     }
 
-    private ValidationResult validateItemIdForDA(String itemId,
-                                                 com.vaadin.flow.data.binder.ValueContext ctx) {
+    private ValidationResult validateItemIdForDA(String itemId, com.vaadin.flow.data.binder.ValueContext ctx) {
         SourceType st = sourceTypeBox.getValue();
         if (st == SourceType.DA && (itemId == null || itemId.isBlank())) {
             return ValidationResult.error("Для DA-тега обязателен ItemID");
@@ -219,8 +224,7 @@ public class TagDialog extends Dialog {
         return ValidationResult.ok();
     }
 
-    private ValidationResult validateExpression(String expr,
-                                                com.vaadin.flow.data.binder.ValueContext ctx) {
+    private ValidationResult validateExpression(String expr, com.vaadin.flow.data.binder.ValueContext ctx) {
         SourceType st = sourceTypeBox.getValue();
         if (st != SourceType.CALC) {
             return ValidationResult.ok();   // для DA формула не нужна
@@ -260,14 +264,16 @@ public class TagDialog extends Dialog {
         row2.setWidthFull();
         row2.setFlexGrow(1, dataTypeBox, readModeBox, refreshPeriodField);
 
-        HorizontalLayout row3 = new HorizontalLayout(enabledCheckbox, publishMqttCheckbox, mqttDeadbandField);
+        HorizontalLayout row3 = new HorizontalLayout(enabledCheckbox, publishMqttCheckbox,
+                mqttDeadbandField);
         row3.setWidthFull();
         row3.setFlexGrow(1, enabledCheckbox, publishMqttCheckbox, mqttDeadbandField);
+        row3.setAlignItems(FlexComponent.Alignment.END);
+        row3.setSpacing(true);
 
         descriptionArea.setWidthFull();
 
-        layout.add(row1, connectionBox, sourceItemIdField, expressionArea,
-                row2, profileBox, row3, descriptionArea);
+        layout.add(row1, connectionBox, sourceItemIdField, expressionArea, row2, profileBox, row3, descriptionArea);
 
         Button saveButton = new Button("Save", e -> {
             try {
@@ -292,7 +298,7 @@ public class TagDialog extends Dialog {
     public void edit(Tag tag) {
         if (tag == null) {
             currentTag = new Tag();
-            currentTag.setSourceType(SourceType.DA);
+            currentTag.setSourceType(SourceType.DA);   // дефолт — DA
             currentTag.setReadMode(ReadMode.ASYNC);
             currentTag.setRefreshPeriodMs(1000);
             currentTag.setEnabled(true);
@@ -300,18 +306,40 @@ public class TagDialog extends Dialog {
         } else {
             currentTag = tag;
         }
+
         binder.setBean(currentTag);
+
+        // Видимость выставляем ЯВНО по фактическому типу
         updateFieldVisibility(currentTag.getSourceType());
         setHeaderTitle(tag == null || tag.getId() == null ? "Add Tag" : "Edit Tag");
         mqttDeadbandField.setVisible(Boolean.TRUE.equals(currentTag.getPublishMqtt()));
+
         open();
     }
-
+    /** П.4: предвыбор сервера при создании (пользователь может сменить — комбобокс активен). */
+    public void edit(Tag tag, OpcDaConnection presetConnection) {
+        edit(tag);
+        if (tag == null || tag.getId() == null) {           // только для НОВОГО тега
+            if (presetConnection != null
+                    && connectionBox.getListDataView().getItems()    // комбобокс уже наполнен в configureFields
+                    .anyMatch(c -> c.getId().equals(presetConnection.getId()))) {
+                connectionBox.setValue(presetConnection);
+            } else if (presetConnection != null) {
+                connectionBox.setItems(new java.util.ArrayList<>(
+                        connectionRepository.findAll()) {{
+                    // редкий случай: сервер вне текущего списка — обновляем и выбираем
+                }});
+                connectionRepository.findById(presetConnection.getId())
+                        .ifPresent(connectionBox::setValue);
+            }
+        }
+    }
     private void save() throws ValidationException {
         if (!binder.validate().isOk()) {
             Notification.show("Please fix validation errors", 3000, Notification.Position.MIDDLE);
             return;
         }
+
         binder.writeBean(currentTag);
 
         if (currentTag.getId() == null && tagService.existsByName(currentTag.getName())) {

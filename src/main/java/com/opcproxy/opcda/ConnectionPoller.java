@@ -9,6 +9,8 @@ import lombok.extern.slf4j.Slf4j;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Collectors;
 
 /**
@@ -29,6 +31,9 @@ public class ConnectionPoller implements Runnable {
     /** Сколько циклов (по 1 с) между проверками, что подписка вообще существует. */
     private static final int RESUBSCRIBE_CHECK_DIVIDER = 5;
     private static final long CYCLE_MS = 1000;
+    private volatile Thread self;
+    private volatile boolean stopped = false;
+    private volatile int n;
 
     private final OpcDaClient client;
     private final TagRepository tagRepository;
@@ -47,18 +52,29 @@ public class ConnectionPoller implements Runnable {
     }
 
     public void stop() {
+        stopped = true;
         running = false;
+    }
+
+    /** Немедленное пробуждение цикла (ТЗ §11.7). Permit у park не накапливается
+     *  (максимум один) — повторные unpark безопасны. */
+    public void wakeUp() {
+        Thread t = self;
+        if (t != null) java.util.concurrent.locks.LockSupport.unpark(t);
     }
 
     @Override
     public void run() {
         String name = client.getConnectionConfig().getName();
+        this.self = Thread.currentThread();
         log.info("Poller (virtual) started for '{}'", name);
 
         int cycle = 0;
+        boolean failed = false;                 // выход ИЗ-ЗА потери связи (не stop())
         while (running) {
             try {
                 if (!client.isConnected()) {
+                    failed = true;              // клиент помечен мёртвым ранее
                     break;
                 }
 
@@ -66,9 +82,6 @@ public class ConnectionPoller implements Runnable {
                 int desiredHash = desiredHash(tags);
                 boolean needResubscribe = desiredHash != subscribedHash;
 
-                // Периодически проверяем, что подписка реально жива.
-                // isSubscribed() == false после silent-failure Async20
-                // (см. OpcDaClient.subscribeAsyncAll) или после markConnectionLost().
                 boolean subscriptionMissing = (cycle % RESUBSCRIBE_CHECK_DIVIDER == 0)
                         && !tags.isEmpty()
                         && !client.isSubscribed();
@@ -79,11 +92,15 @@ public class ConnectionPoller implements Runnable {
                     if (ok) {
                         subscribedHash = desiredHash;
                     }
-                    // иначе subscribedHash не трогаем — повторим на следующем цикле
                 }
 
                 if (!client.checkAlive()) {
                     log.warn("'{}': health check failed, poller exits", name);
+                    failed = true;
+                    // ВАЖНО: checkAlive лишь сбрасывает флаг; markConnectionLost
+                    // останавливает подписку, высвобождает DCOM-сессию и публикует
+                    // ConnectionStateChangedEvent(RECONNECTING) для broadcaster/UA
+                    client.markConnectionLost();
                     break;
                 }
 
@@ -93,17 +110,35 @@ public class ConnectionPoller implements Runnable {
             }
 
             cycle++;
-            try {
-                Thread.sleep(CYCLE_MS);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                break;
-            }
+            // ТЗ 4.2 §6.6: parkNanos + unpark — мгновенная реакция на TagConfigChangedEvent
+            java.util.concurrent.locks.LockSupport.parkNanos(
+                    java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(CYCLE_MS));
+            if (Thread.currentThread().isInterrupted()) break;
         }
-        client.stopSubscription();
-        log.info("Poller (virtual) stopped for '{}'", name);
-    }
 
+        client.stopSubscription();
+
+        // === Этап 3-фикс B (T-26, E-12 для обрыва связи): при выходе из-за потери
+        // связи гасим ВСЕ теги подключения в Bad_NotConnected. updateTagValue
+        // публикует событие только при изменении -> UA/UI увидят Bad вместо
+        // «застывшего» Good. При stop() от менеджера (disable/delete/rebind)
+        // НЕ гасим: disable уже поставил Bad_Disabled, delete снимет реестр.
+        if (!stopped && failed) {
+            markTagsConnectionLost();
+        }
+        log.info("Poller (virtual) stopped for '{}' (failed={})", name, failed);
+    }
+    /** T-26: теги недоступного сервера -> Bad_NotConnected, значение null. */
+    private void markTagsConnectionLost() {
+        Instant now = Instant.now();
+        int n = 0;
+        for (Tag t : tagsOfThisConnection()) {
+            tagRegistry.updateTagValue(t.getId(), null, "Bad_NotConnected", now);
+            n++;
+        }
+        log.info("'{}': {} tag(s) marked Bad_NotConnected (connection lost)",
+                client.getConnectionConfig().getName(), n);
+    }
     // ------------------------------------------------------------------
     // Подписка: Async20 -> SyncAccess fallback
     // ------------------------------------------------------------------

@@ -1,5 +1,6 @@
 package com.opcproxy.ui.views;
 
+import com.opcproxy.csv.CsvConnectionService;
 import com.opcproxy.csv.CsvTagService;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.services.TagService;
@@ -7,6 +8,7 @@ import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.html.Anchor;
 import com.vaadin.flow.component.html.H2;
+import com.vaadin.flow.component.html.H3;
 import com.vaadin.flow.component.notification.Notification;
 import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
@@ -28,13 +30,16 @@ public class ImportExportView extends VerticalLayout {
 
     private final CsvTagService csvTagService;
     private final TagService tagService;
+    private final CsvConnectionService csvConnectionService;
 
     private final RadioButtonGroup<String> mode = new RadioButtonGroup<>();
     private String modeValue = "merge";
 
-    public ImportExportView(CsvTagService csvTagService, TagService tagService) {
+    public ImportExportView(CsvTagService csvTagService, TagService tagService, CsvConnectionService csvConnectionService) {
         this.csvTagService = csvTagService;
         this.tagService = tagService;
+        this.csvConnectionService = csvConnectionService;
+        // --- Этап 5: подключения (CSV) ---
 
         addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         add(new H2("CSV Import / Export"));
@@ -52,7 +57,22 @@ public class ImportExportView extends VerticalLayout {
         tpl.add(tplBtn);
 
         add(new HorizontalLayout(download, tpl));
+        add(new H3("Connections CSV"));
 
+        //=====================
+        Anchor connTpl = new Anchor(streamResource("connections-template.csv",
+                this::safeTemplate), "");
+        connTpl.getElement().setAttribute("download", true);
+        Button connTplBtn = new Button("Шаблон подключений");
+        connTplBtn.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
+        connTpl.add(connTplBtn);
+
+        Button openImport = new Button("Импорт подключений…");
+        openImport.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
+        openImport.addClickListener(e -> new ConnectionCsvImportDialog(csvConnectionService, () -> {})
+                .open());
+
+        add(new HorizontalLayout(connTpl, openImport));
         // --- Режим импорта ---
         mode.setItems("merge", "replace");
         mode.setValue("merge");
