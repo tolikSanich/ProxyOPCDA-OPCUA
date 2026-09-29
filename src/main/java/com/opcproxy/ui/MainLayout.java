@@ -36,11 +36,11 @@ public class MainLayout extends AppLayout implements RouterLayout {
         VerticalLayout drawerLayout = new VerticalLayout();
         drawerLayout.addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         SideNav nav = new SideNav();
-        nav.addItem(new SideNavItem("Dashboard", DashboardView.class));
-        nav.addItem(new SideNavItem("Connections", ConnectionsView.class));
-        nav.addItem(new SideNavItem("Tags", TagsView.class));
-        nav.addItem(new SideNavItem("Browse", BrowseView.class));
-        nav.addItem(new SideNavItem("Calculations", CalcView.class));
+//        nav.addItem(new SideNavItem("Dashboard", DashboardView.class));
+//        nav.addItem(new SideNavItem("Connections", ConnectionsView.class));
+//        nav.addItem(new SideNavItem("Tags", TagsView.class));
+//        nav.addItem(new SideNavItem("Browse", BrowseView.class));
+//        nav.addItem(new SideNavItem("Calculations", CalcView.class));
         nav.addItem(new SideNavItem("Servers & Tags", MasterDetailView.class));
         nav.addItem(new SideNavItem("Import/Export", ImportExportView.class));
         nav.addItem(new SideNavItem("MQTT Dashboard", MqttDashboardView.class));
@@ -48,6 +48,7 @@ public class MainLayout extends AppLayout implements RouterLayout {
         // Этап 2: ранее отсутствовавшие страницы пользователей
         nav.addItem(new SideNavItem("Users", UsersView.class));            // @RolesAllowed(ADMIN)
         nav.addItem(new SideNavItem("Users OPC", UsersOpcView.class));     // @RolesAllowed(ADMIN), ТЗ 4.2 §4.10
+        nav.addItem(new SideNavItem("Profile", ProfileView.class));   // личный кабинет — всем
         drawerLayout.add(nav);
         addToDrawer(drawerLayout);
     }

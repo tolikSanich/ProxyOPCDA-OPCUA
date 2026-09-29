@@ -1,7 +1,9 @@
 package com.opcproxy.ui.views;
 
+import com.opcproxy.config.AppRestartService;
 import com.opcproxy.config.OpcUaConfig;
 import com.opcproxy.config.UaCertificateManager;
+import com.opcproxy.csv.CsvFormatService;
 import com.opcproxy.mqtt.MqttPublisherService;
 import com.opcproxy.security.CertificateService;
 import com.opcproxy.ui.MainLayout;
@@ -10,6 +12,8 @@ import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.checkbox.Checkbox;
 import com.vaadin.flow.component.checkbox.CheckboxGroup;
+import com.vaadin.flow.component.combobox.ComboBox;
+import com.vaadin.flow.component.confirmdialog.ConfirmDialog;
 import com.vaadin.flow.component.formlayout.FormLayout;
 import com.vaadin.flow.component.html.H2;
 import com.vaadin.flow.component.html.H3;
@@ -31,10 +35,7 @@ import com.vaadin.flow.theme.lumo.LumoUtility;
 import jakarta.annotation.security.PermitAll;
 import lombok.extern.slf4j.Slf4j;
 
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Set;
+import java.util.*;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -76,17 +77,31 @@ public class SettingsView extends VerticalLayout {
     private final VerticalLayout certContent      = new VerticalLayout();
     private final VerticalLayout securityContent  = new VerticalLayout();
     private final VerticalLayout logsContent      = new VerticalLayout();
+    private final VerticalLayout restartContent   = new VerticalLayout();
+
+    private final VerticalLayout csvContent = new VerticalLayout();
+    private final ComboBox<String> csvDelimiterBox =
+            new ComboBox<>("Разделитель колонок");
+    private final ComboBox<String> csvCharsetWinBox =
+            new ComboBox<>("Кодировка (Windows)");
+    private final ComboBox<String> csvCharsetLinuxBox =
+            new ComboBox<>("Кодировка (Linux)");
+    private final CsvFormatService csvFormatService;   // + параметр конструктора
+
+    private final AppRestartService restartService;
 
     public SettingsView(SettingsService settingsService,
                         OpcUaConfig opcUaConfig,
                         UaCertificateManager uaCertificateManager,
                         MqttPublisherService mqttPublisherService,
-                        CertificateService certificateService) {
+                        CertificateService certificateService, CsvFormatService csvFormatService, AppRestartService restartService) {
         this.settingsService = settingsService;
         this.opcUaConfig = opcUaConfig;
         this.uaCertificateManager = uaCertificateManager;
         this.mqttPublisherService = mqttPublisherService;
         this.certificateService = certificateService;
+        this.csvFormatService = csvFormatService;
+        this.restartService = restartService;
 
         addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         setSizeFull();
@@ -106,39 +121,74 @@ public class SettingsView extends VerticalLayout {
         Tab opcUaTab       = new Tab("OPC UA");
         Tab mqttTab        = new Tab("MQTT");
         Tab opcDaTab       = new Tab("OPC DA");
+        Tab csvTab         = new Tab("CSV");
         Tab certificatesTab = new Tab("Сертификаты");
         Tab securityTab    = new Tab("Security");
         Tab logsTab        = new Tab("Logs");
-
-        tabs.add(opcUaTab, mqttTab, opcDaTab, certificatesTab, securityTab, logsTab);
+        Tab restartTab     = new Tab("Restart");
+        // ФИКС: restart НЕ был в tabs.add — вкладка была невидима; + новая csv
+        tabs.add(opcUaTab, mqttTab, opcDaTab, csvTab, certificatesTab, securityTab, logsTab, restartTab);
         tabs.addSelectedChangeListener(e -> {
             Tab selected = tabs.getSelectedTab();
             content.removeAll();
             if (selected == opcUaTab)             content.add(opcUaContent);
             else if (selected == mqttTab)         content.add(mqttContent);
             else if (selected == opcDaTab)        content.add(opcDaContent);
+            else if (selected == csvTab)          content.add(csvContent);
             else if (selected == certificatesTab) content.add(certContent);
             else if (selected == securityTab)     content.add(securityContent);
             else if (selected == logsTab)         content.add(logsContent);
+            else if (selected == restartTab)      content.add(restartContent);
         });
 
         add(tabs);
         content.setSizeFull();
         add(content);
 
-        // ---- Собираем контент каждой вкладки РОВНО ОДИН РАЗ ----
         buildOpcUaContent();
         buildMqttContent();
         buildOpcDaContent();
+        buildCsvContent();          // НОВОЕ
         buildCertificatesContent();
         buildSecurityContent();
         buildLogsContent();
+        buildRestartContext();
 
-        // Первая вкладка активна по умолчанию, но listener при добавлении
-        // слушателя не срабатывает, поэтому явно показываем OPC UA.
-        content.add(opcUaContent);
+        content.add(opcUaContent);  // первая вкладка явно
     }
+    private void buildCsvContent() {
+        csvContent.setPadding(false);
+        csvContent.setMaxWidth("800px");
 
+        csvDelimiterBox.setItems(";", ",", "TAB", "|");
+        csvDelimiterBox.setAllowCustomValue(false);
+        // "TAB" <-> "\t" при сохранении/загрузке
+        csvDelimiterBox.setItemLabelGenerator(s -> "TAB".equals(s) ? "TAB (табуляция)" : ("'|'".equals(s) ? s : "'" + s + "'"));
+
+        for (var box : List.of(csvCharsetWinBox, csvCharsetLinuxBox)) {
+            box.setItems("UTF-8", "windows-1251", "KOI8-R", "UTF-16");
+            box.setAllowCustomValue(true);          // продвинутый пользователь может вписать свою
+        }
+
+        Span info = new Span("Применяется к экспорту/шаблонам/импорту серверов и тегов. "
+                + "ОС шлюза (" + System.getProperty("os.name") + ") определяет активную кодировку.");
+        info.addClassNames(LumoUtility.FontSize.SMALL, LumoUtility.TextColor.SECONDARY);
+
+        Button saveBtn = new Button("Сохранить настройки CSV", new Icon(VaadinIcon.CHECK));
+        saveBtn.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
+        saveBtn.addClickListener(e -> {
+            String delim = "TAB".equals(csvDelimiterBox.getValue()) ? "\t" : csvDelimiterBox.getValue();
+            try {
+                csvFormatService.save(delim, csvCharsetWinBox.getValue(), csvCharsetLinuxBox.getValue());
+                Notification.show("Настройки CSV сохранены", 2500, Notification.Position.BOTTOM_END);
+            } catch (IllegalArgumentException ex) {
+                Notification.show(ex.getMessage(), 4000, Notification.Position.MIDDLE);
+            }
+        });
+
+        csvContent.add(new H3("CSV"), info,
+                csvDelimiterBox, csvCharsetWinBox, csvCharsetLinuxBox, saveBtn);
+    }
     // ==================================================================
     //  OPC UA
     // ==================================================================
@@ -238,6 +288,27 @@ public class SettingsView extends VerticalLayout {
     private void buildMqttContent() {
         mqttContent.setPadding(false);
         mqttContent.add(new MqttSettingsView(settingsService, mqttPublisherService));
+    }
+
+
+    private void buildRestartContext() {
+        restartContent.setPadding(false);
+        Button restartBtn = new Button("Перезагрузить приложение", new Icon(VaadinIcon.REFRESH));
+        restartBtn.addThemeVariants(ButtonVariant.LUMO_ERROR);
+        restartBtn.addClickListener(e -> {
+            ConfirmDialog d = new ConfirmDialog();
+            d.setHeader("Перезагрузка");
+            d.setText("Приложение будет завершено и перезапущено (при наличии сервис-менеджера). "
+                    + "Все подключения разорвутся. Продолжить?");
+            d.setConfirmText("Перезагрузить");
+            d.setConfirmButtonTheme("error primary");
+            d.addConfirmListener(ev -> {
+                restartService.restart();
+                Notification.show("Завершение работы…", 3000, Notification.Position.MIDDLE);
+            });
+            d.open();
+        });
+        restartContent.add(restartBtn);
     }
 
     // ==================================================================
@@ -341,5 +412,13 @@ public class SettingsView extends VerticalLayout {
         catch (Exception e) { opcDaMaxConnField.setValue(10); }
         try { opcDaTimeoutField.setValue(Integer.parseInt(opcDa.getOrDefault("connectionTimeoutMs", "10000"))); }
         catch (Exception e) { opcDaTimeoutField.setValue(10000); }
+        // CSV: из БД поверх дефолтов (сами дефолты — в CsvFormatService)
+        Map<String, String> csv = settingsService.getSettings(com.opcproxy.csv.CsvFormatService.SECTION);
+        String rawDelim = csv.getOrDefault("delimiter", com.opcproxy.csv.CsvFormatService.DEFAULT_DELIMITER);
+        csvDelimiterBox.setValue("\t".equals(rawDelim) ? "TAB" : rawDelim);
+        csvCharsetWinBox.setValue(csv.getOrDefault("charset.windows",
+                com.opcproxy.csv.CsvFormatService.DEFAULT_CHARSET_WIN));
+        csvCharsetLinuxBox.setValue(csv.getOrDefault("charset.linux",
+                com.opcproxy.csv.CsvFormatService.DEFAULT_CHARSET_LINUX));
     }
 }

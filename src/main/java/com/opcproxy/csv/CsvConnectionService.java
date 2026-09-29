@@ -19,10 +19,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
+import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
@@ -58,6 +55,7 @@ public class CsvConnectionService {
     private final PasswordCipher passwordCipher;
     private final ConnectionService connectionService;
     private final UserOpcService userOpcService;
+    private final CsvFormatService csvFormatService;
 
     @Value("${app.csv.connection-import.require-user-in-directory:true}")
     private boolean requireUserInDirectory;
@@ -81,12 +79,10 @@ public class CsvConnectionService {
                           String username, ReadMode readMode, Integer refreshMs,
                           Integer reconnectMs, boolean enabled, String description) {}
 
-    private CSVFormat format() {
+    private CSVFormat format(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) {
         return CSVFormat.DEFAULT.builder()
-                .setDelimiter(';')
-                .setHeader(HEADERS)
-                .setSkipHeaderRecord(true)
-                .setTrim(true)
+                .setDelimiter(fmt.delimiter())
+                .setHeader(HEADERS).setSkipHeaderRecord(true).setTrim(true)
                 .build();
     }
 
@@ -94,15 +90,15 @@ public class CsvConnectionService {
     // Экспорт / шаблон
     // ------------------------------------------------------------------
 
-    public byte[] exportAll() throws IOException {
+    public byte[] exportAll() throws IOException { return exportAll(csvFormatService.current()); }
+
+    public byte[] exportAll(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) throws IOException {
         List<OpcDaConnection> conns = connectionRepository.findAll();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(BOM);
-        try (var printer = new CSVPrinter(
-                new java.io.OutputStreamWriter(out, StandardCharsets.UTF_8), format())) {
+        if (fmt.bom()) out.write(BOM);
+        try (var printer = new CSVPrinter(new OutputStreamWriter(out, fmt.charset()), format(fmt))) {
             printer.printComment("OPC DA-UA Proxy — Connection Export v1");
             for (OpcDaConnection c : conns) {
-                // username/domain для импорта берём из ПРИВЯЗКИ (справочник), не из легаси
                 String username = bindingRepository.findByConnectionId(c.getId())
                         .map(b -> b.getUserOpc().getUsername()).orElse(c.getUsername());
                 String domain = bindingRepository.findByConnectionId(c.getId())
@@ -122,15 +118,15 @@ public class CsvConnectionService {
         return out.toByteArray();
     }
 
-    public byte[] template() throws IOException {
+    public byte[] template() throws IOException { return template(csvFormatService.current()); }
+
+    public byte[] template(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(BOM);
-        try (var printer = new CSVPrinter(
-                new java.io.OutputStreamWriter(out, StandardCharsets.UTF_8), format())) {
+        if (fmt.bom()) out.write(BOM);
+        try (var printer = new CSVPrinter(new OutputStreamWriter(out, fmt.charset()), format(fmt))) {
             printer.printComment("OPC DA-UA Proxy — Connection Import Template v1");
             printer.printComment("username ДОЛЖЕН существовать в справочнике UserOPC (username+domain).");
             printer.printComment("Пароль в CSV НЕ хранится: запросит UI один раз на пару username+domain.");
-            // Примеры со стенда заказчика (§7 ТЗ 4.2)
             printer.printRecord("InSAT_Master", "192.168.56.10",
                     "InSAT.Multi-ProtocolMasterOPCServer.DA\\{CFC40368-8797-4F8D-A939-067A1534A246}",
                     "", "opcuser", "OPC_DA", "ASYNC", 1000, 5000, true, "МастерOPCServer ИнСАТ");
@@ -165,7 +161,8 @@ public class CsvConnectionService {
         List<Parsed> parsed = new ArrayList<>();
 
         int line = 1; // заголовок
-        for (CSVRecord rec : format().parse(new InputStreamReader(csv, StandardCharsets.UTF_8))) {
+        String text = csvFormatService.decodeAuto(csv.readAllBytes());
+        for (CSVRecord rec : format(csvFormatService.current()).parse(new StringReader(text))) {
             line++;
             String name = rec.get("connectionName");
             try {

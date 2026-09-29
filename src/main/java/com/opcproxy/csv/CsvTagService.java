@@ -34,6 +34,7 @@ public class CsvTagService {
     private final TagRepository tagRepository;
     private final TagService tagService;
     private final OpcDaConnectionRepository connectionRepository;
+    private final CsvFormatService csvFormatService;
 
     /** Колонки строго по ТЗ §5.7.3. */
     private static final String[] HEADERS = {
@@ -50,27 +51,59 @@ public class CsvTagService {
                 .setTrim(true)
                 .build();
     }
+    private CSVFormat format(CsvFormatService.CsvFormat fmt) {
+        return CSVFormat.DEFAULT.builder()
+                .setDelimiter(fmt.delimiter())
+                .setHeader(HEADERS).setSkipHeaderRecord(true).setTrim(true)
+                .build();
+    }
 
     // ------------------------------------------------------------------
     // Экспорт
     // ------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // Экспорт (параметризованный формат; старые безаргументные — делегаты
+    // для совместимости с ImportExportView)
+    // ------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // Экспорт (параметризованный формат; старые безаргументные — делегаты
+    // для совместимости с ImportExportView)
+    // ------------------------------------------------------------------
 
+    public byte[] exportAll() throws IOException {
+        return exportAll(csvFormatService.current());
+    }
+
+    public byte[] exportAll(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) throws IOException {
+        return printTags(tagRepository.findAll(), fmt, "Tag Export");
+    }
 // В format() НИЧЕГО не меняем — заголовок колонок остаётся первой распознаваемой строкой.
 // Комментарии фильтруются ВРУЧНУЮ до парсинга, т.к. Commons CSV не умеет skip-комментарии
 // при произвольном первом символе (setCommentMarker требует фиксированный символ в начале записи).
+    /** Экспорт тегов ОДНОГО подключения (пункт меню MasterDetailView). */
+    public byte[] exportOfConnection(String connectionName,
+                                     com.opcproxy.csv.CsvFormatService.CsvFormat fmt)
+            throws IOException {
+        List<Tag> tags = tagRepository.findAll().stream()
+                .filter(t -> t.getConnection() != null
+                        && connectionName.equals(t.getConnection().getName()))
+                .toList();
+        return printTags(tags, fmt, "Tag Export [" + connectionName + "]");
+    }
 
-    public byte[] exportAll() throws IOException {
-        List<Tag> tags = tagRepository.findAll();
+
+    private byte[] printTags(List<Tag> tags, com.opcproxy.csv.CsvFormatService.CsvFormat fmt,
+                             String title) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(BOM);
-        try (var printer = new CSVPrinter(new OutputStreamWriter(out, StandardCharsets.UTF_8), format())) {
-            // ШАПКА (2 строки-комментария)
-            printer.printComment("OPC DA-UA Proxy — Tag Export v1");
+        if (fmt.bom()) out.write(BOM);
+        try (var printer = new CSVPrinter(new OutputStreamWriter(out, fmt.charset()), format(fmt))) {
+            printer.printComment("OPC DA-UA Proxy — " + title + " v1");
             printer.printComment("Generated: " + java.time.LocalDateTime.now()
-                    + "; tags: " + tags.size() + "; delimiter: ';'; encoding: UTF-8");
+                    + "; tags: " + tags.size()
+                    + "; delimiter: '" + fmt.delimiter() + "'; encoding: " + fmt.charset().name());
             for (Tag t : tags) {
                 printer.printRecord(
-                t.getName(),
+                        t.getName(),
                         t.getSourceType() != null ? t.getSourceType().name() : "",
                         t.getConnection() != null ? t.getConnection().getName() : "",
                         nvl(t.getSourceItemId()),
@@ -79,7 +112,7 @@ public class CsvTagService {
                         t.getReadMode() != null ? t.getReadMode().name() : "ASYNC",
                         nvl(t.getRefreshPeriodMs()),
                         nvl(t.getUaSamplingIntervalMs()),
-                        "",                                    // intervalProfileName (не резолвим тут)
+                        "",                                    // intervalProfileName
                         t.getPublishMqtt() != null ? t.getPublishMqtt() : false,
                         nvl(t.getMqttDeadband()),
                         nvl(t.getDescription()));
@@ -87,50 +120,45 @@ public class CsvTagService {
         }
         return out.toByteArray();
     }
-
     public byte[] template() throws IOException {
+        return template(csvFormatService.current());
+    }
+
+    public byte[] template(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(BOM);
-        try (var printer = new CSVPrinter(new OutputStreamWriter(out, StandardCharsets.UTF_8), format())) {
+        if (fmt.bom()) out.write(BOM);
+        try (var printer = new CSVPrinter(new OutputStreamWriter(out, fmt.charset()), format(fmt))) {
             printer.printComment("OPC DA-UA Proxy — Tag Import Template v1");
-            printer.printComment("Строки, начинающиеся с '#', игнорируются. Разделитель: ';'.");
-
-            // --- Базовые DA ---
-            printer.printRecord("Tank1_Level",   "DA", "OPC.OpcTestServer_x86.1", "Test/Float", "", "FLOAT",   "ASYNC", 1000, "", "", false, "", "Уровень в танке (сырой тег)");
-            printer.printRecord("Tank1_Temp",    "DA", "OPC.OpcTestServer_x86.1", "Test/Int32", "", "INT32",   "ASYNC", 1000, "", "", false, "", "Температура, °C");
-            printer.printRecord("Motor_Running", "DA", "opcserversim.Instance.1", "BooleanValue", "", "BOOLEAN", "ASYNC", 500, "", "", false, "", "Двигатель работает");
-
-            // --- Арифметика ---
-            printer.printRecord("Tank1_Volume",      "CALC", "", "", "#Tank1_Level * 2.5",                        "DOUBLE", "SYNC", 1000, "", "", false, "", "Объём = уровень * коэффициент");
-            printer.printRecord("Tank1_LevelPercent","CALC", "", "", "#Tank1_Level / 100 * 100",                  "DOUBLE", "SYNC", 1000, "", "", false, "", "Процент заполнения");
-            printer.printRecord("TempFahrenheit",    "CALC", "", "", "#Tank1_Temp * 1.8 + 32",                    "DOUBLE", "SYNC", 1000, "", "", false, "", "Конвертация в °F");
-            printer.printRecord("Sum2Tags",          "CALC", "", "", "#Tank1_Level + #Tank1_Temp",                "DOUBLE", "SYNC", 1000, "", "", false, "", "Сумма двух тегов");
-
-            // --- Сравнения / уставки (результат BOOLEAN) ---
-            printer.printRecord("Tank1_HighAlarm",   "CALC", "", "", "#Tank1_Level > 80",                         "BOOLEAN","SYNC", 1000, "", "", false, "", "Верхняя уставка");
-            printer.printRecord("Tank1_LowAlarm",    "CALC", "", "", "#Tank1_Level < 20",                         "BOOLEAN","SYNC", 1000, "", "", false, "", "Нижняя уставка");
-            printer.printRecord("TempNormalRange",   "CALC", "", "", "#Tank1_Temp >= 18 and #Tank1_Temp <= 25",   "BOOLEAN","SYNC", 1000, "", "", false, "", "В норме (диапазон)");
-
-            // --- Логика ---
-            printer.printRecord("AnyAlarm",          "CALC", "", "", "#Tank1_HighAlarm or #Tank1_LowAlarm",       "BOOLEAN","SYNC", 500, "", "", false, "", "Хотя бы одна тревога");
-            printer.printRecord("AllOk",             "CALC", "", "", "#TempNormalRange and #Motor_Running",       "BOOLEAN","SYNC", 1000, "", "", false, "", "Всё в норме");
-            printer.printRecord("NotRunning",        "CALC", "", "", "not #Motor_Running",                        "BOOLEAN","SYNC", 1000, "", "", false, "", "Инверсия");
-
-            // --- Условный выбор (ternary) ---
-            printer.printRecord("LevelStatus",       "CALC", "", "", "#Tank1_Level > 80 ? 'HIGH' : (#Tank1_Level < 20 ? 'LOW' : 'OK')", "STRING", "SYNC", 1000, "", "", false, "", "Текстовый статус");
-            printer.printRecord("AlarmCode",         "CALC", "", "", "#Tank1_HighAlarm ? 1 : (#Tank1_LowAlarm ? 2 : 0)", "INT32", "SYNC", 500, "", "", false, "", "Код тревоги");
-
-            // --- Строки и конкатенация ---
-            printer.printRecord("LevelText",         "CALC", "", "", "'Level=' + #Tank1_Level",                  "STRING", "SYNC", 2000, "", "", false, "", "Конкатенация для отображения");
-
-            // --- Функции (Math, строки, cast) ---
-            printer.printRecord("TempAbs",           "CALC", "", "", "T(java.lang.Math).abs(#Tank1_Temp)",        "INT32",  "SYNC", 1000, "", "", false, "", "Модуль значения");
-            printer.printRecord("LevelRounded",      "CALC", "", "", "T(java.lang.Math).round(#Tank1_Level)",     "INT32",  "SYNC", 1000, "", "", false, "", "Округление");
-            printer.printRecord("LevelRoot",         "CALC", "", "", "T(java.lang.Math).sqrt(#Tank1_Level)",      "DOUBLE", "SYNC", 2000, "", "", false, "", "Квадратный корень");
-            printer.printRecord("LevelIntCast",      "CALC", "", "", "#Tank1_Level.intValue()",                   "INT32",  "SYNC", 1000, "", "", false, "", "Cast Double->Int");
-            printer.printRecord("MotorText",         "CALC", "", "", "#Motor_Running.toString()",                 "STRING", "SYNC", 2000, "", "", false, "", "Boolean->String");
+            printer.printComment("Строки, начинающиеся с '#', игнорируются. Разделитель: '"
+                    + fmt.delimiter() + "'.");
+            printTemplateRecords(printer);      // все 20 примеров — прежние, без изменений
         }
         return out.toByteArray();
+    }
+
+    /** Примеры шаблона (перенесены из template() без правок). */
+    private void printTemplateRecords(CSVPrinter printer) throws IOException {
+        printer.printRecord("Tank1_Level",   "DA", "OPC.OpcTestServer_x86.1", "Test/Float", "", "FLOAT",   "ASYNC", 1000, "", "", false, "", "Уровень в танке (сырой тег)");
+        printer.printRecord("Tank1_Temp",    "DA", "OPC.OpcTestServer_x86.1", "Test/Int32", "", "INT32",   "ASYNC", 1000, "", "", false, "", "Температура, °C");
+        printer.printRecord("Motor_Running", "DA", "opcserversim.Instance.1", "BooleanValue", "", "BOOLEAN", "ASYNC", 500, "", "", false, "", "Двигатель работает");
+        printer.printRecord("Tank1_Volume",      "CALC", "", "", "#Tank1_Level * 2.5",                        "DOUBLE", "SYNC", 1000, "", "", false, "", "Объём = уровень * коэффициент");
+        printer.printRecord("Tank1_LevelPercent","CALC", "", "", "#Tank1_Level / 100 * 100",                  "DOUBLE", "SYNC", 1000, "", "", false, "", "Процент заполнения");
+        printer.printRecord("TempFahrenheit",    "CALC", "", "", "#Tank1_Temp * 1.8 + 32",                    "DOUBLE", "SYNC", 1000, "", "", false, "", "Конвертация в °F");
+        printer.printRecord("Sum2Tags",          "CALC", "", "", "#Tank1_Level + #Tank1_Temp",                "DOUBLE", "SYNC", 1000, "", "", false, "", "Сумма двух тегов");
+        printer.printRecord("Tank1_HighAlarm",   "CALC", "", "", "#Tank1_Level > 80",                         "BOOLEAN","SYNC", 1000, "", "", false, "", "Верхняя уставка");
+        printer.printRecord("Tank1_LowAlarm",    "CALC", "", "", "#Tank1_Level < 20",                         "BOOLEAN","SYNC", 1000, "", "", false, "", "Нижняя уставка");
+        printer.printRecord("TempNormalRange",   "CALC", "", "", "#Tank1_Temp >= 18 and #Tank1_Temp <= 25",   "BOOLEAN","SYNC", 1000, "", "", false, "", "В норме (диапазон)");
+        printer.printRecord("AnyAlarm",          "CALC", "", "", "#Tank1_HighAlarm or #Tank1_LowAlarm",       "BOOLEAN","SYNC", 500, "", "", false, "", "Хотя бы одна тревога");
+        printer.printRecord("AllOk",             "CALC", "", "", "#TempNormalRange and #Motor_Running",       "BOOLEAN","SYNC", 1000, "", "", false, "", "Всё в норме");
+        printer.printRecord("NotRunning",        "CALC", "", "", "not #Motor_Running",                        "BOOLEAN","SYNC", 1000, "", "", false, "", "Инверсия");
+        printer.printRecord("LevelStatus",       "CALC", "", "", "#Tank1_Level > 80 ? 'HIGH' : (#Tank1_Level < 20 ? 'LOW' : 'OK')", "STRING", "SYNC", 1000, "", "", false, "", "Текстовый статус");
+        printer.printRecord("AlarmCode",         "CALC", "", "", "#Tank1_HighAlarm ? 1 : (#Tank1_LowAlarm ? 2 : 0)", "INT32", "SYNC", 500, "", "", false, "", "Код тревоги");
+        printer.printRecord("LevelText",         "CALC", "", "", "'Level=' + #Tank1_Level",                  "STRING", "SYNC", 2000, "", "", false, "", "Конкатенация для отображения");
+        printer.printRecord("TempAbs",           "CALC", "", "", "T(java.lang.Math).abs(#Tank1_Temp)",        "INT32",  "SYNC", 1000, "", "", false, "", "Модуль значения");
+        printer.printRecord("LevelRounded",      "CALC", "", "", "T(java.lang.Math).round(#Tank1_Level)",     "INT32",  "SYNC", 1000, "", "", false, "", "Округление");
+        printer.printRecord("LevelRoot",         "CALC", "", "", "T(java.lang.Math).sqrt(#Tank1_Level)",      "DOUBLE", "SYNC", 2000, "", "", false, "", "Квадратный корень");
+        printer.printRecord("LevelIntCast",      "CALC", "", "", "#Tank1_Level.intValue()",                   "INT32",  "SYNC", 1000, "", "", false, "", "Cast Double->Int");
+        printer.printRecord("MotorText",         "CALC", "", "", "#Motor_Running.toString()",                 "STRING", "SYNC", 2000, "", "", false, "", "Boolean->String");
     }
     /** Пропускать строки-комментарии, начинающиеся с '#'. */
     private static boolean isComment(String firstCell) {
@@ -166,7 +194,8 @@ public class CsvTagService {
         connectionRepository.findAll().forEach(c -> connByName.put(c.getName(), c));
 
         int line = 1; // заголовок
-        for (CSVRecord rec : format().parse(new InputStreamReader(csv, StandardCharsets.UTF_8))) {
+        String text = csvFormatService.decodeAuto(csv.readAllBytes());
+        for (CSVRecord rec : format(csvFormatService.current()).parse(new StringReader(text))){
             line++;
             if (rec.size() > 0 && isComment(rec.get(0))) continue;   // шапка/комментарии
             String tag = rec.get("tagName");

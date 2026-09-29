@@ -2,6 +2,7 @@ package com.opcproxy.ui.views;
 
 import com.opcproxy.calc.CalcDependencyValidator;
 import com.opcproxy.csv.CsvConnectionService;
+import com.opcproxy.csv.CsvFormatService;
 import com.opcproxy.csv.CsvTagService;
 import com.opcproxy.opcda.ConnectionState;
 import com.opcproxy.opcda.OpcDaConnectionManager;
@@ -27,6 +28,7 @@ import com.vaadin.flow.component.checkbox.Checkbox;
 import com.vaadin.flow.component.confirmdialog.ConfirmDialog;
 import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.grid.contextmenu.GridContextMenu;
+import com.vaadin.flow.component.html.Anchor;
 import com.vaadin.flow.component.html.H2;
 import com.vaadin.flow.component.html.Span;
 import com.vaadin.flow.component.icon.Icon;
@@ -72,7 +74,8 @@ public class MasterDetailView extends VerticalLayout {
     private final OpcDaConnectionManager connectionManager;
     // --- Поле (вместо csvTagServic с опечаткой) + параметр конструктора ---
     private final CsvConnectionService csvConnectionService;
-
+    private final CsvTagService csvTagService;
+    private final CsvFormatService csvFormatService;
 
     private static final DateTimeFormatter TS_FMT = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss");
 
@@ -118,9 +121,11 @@ public class MasterDetailView extends VerticalLayout {
     private volatile int lastQualitySignature = 0;
 
     public MasterDetailView(OpcDaConnectionManager connectionManager,
-                            CsvConnectionService csvConnectionService, ConnectionService connectionService, TagService tagService, TagRegistry tagRegistry, OpcDaConnectionRepository connectionRepository, ConnectionStatusBroadcaster statusBroadcaster, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator, ConnectionTestService connectionTestService, UserOpcService userOpcService, OpcDaExecutorService executor, OpcDaDiscoveryService discoveryService, PasswordCipher passwordCipher) {
+                            CsvConnectionService csvConnectionService, CsvTagService csvTagService, CsvFormatService csvFormatService, ConnectionService connectionService, TagService tagService, TagRegistry tagRegistry, OpcDaConnectionRepository connectionRepository, ConnectionStatusBroadcaster statusBroadcaster, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator, ConnectionTestService connectionTestService, UserOpcService userOpcService, OpcDaExecutorService executor, OpcDaDiscoveryService discoveryService, PasswordCipher passwordCipher) {
         this.connectionManager = connectionManager;
         this.csvConnectionService = csvConnectionService;
+        this.csvTagService = csvTagService;
+        this.csvFormatService = csvFormatService;
         this.connectionService = connectionService;
         this.tagService = tagService;
         this.userOpcService = userOpcService;
@@ -211,14 +216,16 @@ public class MasterDetailView extends VerticalLayout {
                 ButtonVariant.LUMO_SUCCESS);
         enableServer.addClickListener(e -> withSelectedMaster(c -> {
             connectionService.setEnabled(c.getId(), true);
-            refreshMaster(); refreshDetail();
+            refreshMaster();
+            refreshDetail();
         }));
 
         Button disableServer = iconBtn(VaadinIcon.CLOSE_CIRCLE, "Disable selected server",
                 ButtonVariant.LUMO_ERROR);
         disableServer.addClickListener(e -> withSelectedMaster(c -> {
             connectionService.setEnabled(c.getId(), false);
-            refreshMaster(); refreshDetail();
+            refreshMaster();
+            refreshDetail();
         }));
 
         Button deleteServer = iconBtn(VaadinIcon.TRASH, "Delete selected server",
@@ -254,7 +261,7 @@ public class MasterDetailView extends VerticalLayout {
                 detailGrid.getSelectionModel().getFirstSelectedItem()
                         .ifPresent(t -> editTag(t.getId())));
 
-         Button enableTag = iconBtn(VaadinIcon.CHECK_CIRCLE, "Enable tag", ButtonVariant.LUMO_SUCCESS);
+        Button enableTag = iconBtn(VaadinIcon.CHECK_CIRCLE, "Enable tag", ButtonVariant.LUMO_SUCCESS);
         enableTag.addClickListener(e -> withSelectedTag(t -> toggleTag(t, true)));
         Button disableTag = iconBtn(VaadinIcon.CLOSE_CIRCLE, "Disable tag", ButtonVariant.LUMO_ERROR);
         disableTag.addClickListener(e -> withSelectedTag(t -> toggleTag(t, false)));
@@ -272,9 +279,10 @@ public class MasterDetailView extends VerticalLayout {
 
         Span detailSpacer = new Span();
         H2 tagsTitle = new H2("Tags");
+        // ФИКС: copyTagBtn создавался, но НЕ добавлялся в тулбар — кнопка была невидима
         HorizontalLayout detailToolbar = new HorizontalLayout(tagsTitle, addTag, editTagBtn,
-                enableTag, disableTag, deleteTag, detailSpacer, findTag,
-                detailEnableAll, detailDisableAll);
+                copyTagBtn, enableTag, disableTag, deleteTag,
+                detailSpacer, findTag, detailEnableAll, detailDisableAll);
         styleToolbar(detailToolbar, detailSpacer);
 
         VerticalLayout detailPanel = new VerticalLayout(detailToolbar, detailGrid);
@@ -287,7 +295,9 @@ public class MasterDetailView extends VerticalLayout {
         split.setSizeFull();
         split.setSplitterPosition(45);
         return split;
-    }/**
+    }
+
+    /**
      * П.1.2 + Этап 3: bulk-переключение всех серверов. Каскад на теги —
      * внутри ConnectionService.setEnabled (Bad_Disabled для каждого тега сервера).
      * Вызывается кнопками Enable All / Disable All Servers в master-тулбаре.
@@ -303,6 +313,7 @@ public class MasterDetailView extends VerticalLayout {
         refreshMaster();
         refreshDetail();
     }
+
     // ---------- хелперы тулбаров (дизайн п.8: small-иконки, tooltip, разделитель) ----------
     private Button iconBtn(VaadinIcon icon, String tooltip, ButtonVariant variant) {
         Button b = new Button(new Icon(icon));
@@ -333,45 +344,126 @@ public class MasterDetailView extends VerticalLayout {
     private void createMasterContextMenu() {
         GridContextMenu<OpcDaConnection> menu = masterGrid.addContextMenu();
 
-        menu.addItem("Edit", e -> e.getItem().ifPresent(c -> connectionsDialog.edit(connectionService.findById(c.getId()).orElse(null))));
-
-        // --- Копирование (ТЗ 4.2 §4.5, T-04/T-05) ---
+        menu.addItem("Edit", e -> e.getItem().ifPresent(c ->
+                connectionsDialog.edit(connectionService.findById(c.getId()).orElse(null))));
         menu.addItem("Copy server…", e -> e.getItem().ifPresent(this::copyServerDialog));
-
         menu.addItem("Delete server", e -> e.getItem().ifPresent(this::confirmDeleteServer));
 
+        // --- НОВОЕ: массовые удаления (обязательно через ConfirmDialog) ---
+        menu.addItem("Delete all tags of server",
+                e -> e.getItem().ifPresent(this::confirmDeleteAllTagsOfServer));
+        menu.addItem("Delete ALL servers", e -> confirmDeleteAllServers());
+        menu.addComponent(new com.vaadin.flow.component.html.Hr());
 
-        // --- Импорт: хуки Этапов 5/6 (структура меню готова, диалоги — дальше) ---
         menu.addItem("Import server from CSV…", e -> openServerImportDialog());
         menu.addItem("Import tags from CSV…", e ->
                 e.getItem().ifPresent(this::openTagImportForServer));
         menu.addItem("Auto-import tags…", e -> e.getItem().ifPresent(this::openAutoImportDialog));
 
+        // --- НОВОЕ: экспорт (серверов / тегов выбранного сервера или всех) ---
+        menu.addItem("Export servers to CSV…", e -> exportServersCsv());
+        menu.addItem("Export tags to CSV…", e -> e.getItem()
+                .ifPresentOrElse(this::exportTagsOfServerCsv, this::exportAllTagsCsv));
+        menu.addComponent(new com.vaadin.flow.component.html.Hr());
+
         menu.addItem("Enable server", e -> e.getItem().ifPresent(c -> {
             connectionService.setEnabled(c.getId(), true);
-            refreshMaster();
-            refreshDetail();
+            refreshMaster(); refreshDetail();
         }));
         menu.addItem("Disable server", e -> e.getItem().ifPresent(c -> {
             connectionService.setEnabled(c.getId(), false);
-            refreshMaster();
-            refreshDetail();
+            refreshMaster(); refreshDetail();
         }));
         menu.addItem("Enable all tags of server", e -> e.getItem().ifPresent(c -> {
             int n = tagService.setEnabledByConnection(c.getId(), true);
             Notification.show("Enabled tags: " + n, 2000, Notification.Position.BOTTOM_END);
-            refreshDetail();
-            refreshMaster();
+            refreshDetail(); refreshMaster();
         }));
         menu.addItem("Disable all tags of server", e -> e.getItem().ifPresent(c -> {
             int n = tagService.setEnabledByConnection(c.getId(), false);
             Notification.show("Disabled tags: " + n, 2000, Notification.Position.BOTTOM_END);
-            refreshDetail();
-            refreshMaster();
+            refreshDetail(); refreshMaster();
         }));
     }
-    // 3) метод:
-    /** A-п.1: копия на том же сервере + СРАЗУ открыть диалог правки копии. */
+    /** Отдача байтов пользователю как файла (Anchor + StreamResource, программный клик). */
+    private void downloadCsv(String filename, byte[] bytes) {
+        var res = new com.vaadin.flow.server.StreamResource(filename,
+                () -> new java.io.ByteArrayInputStream(bytes));
+        Anchor anchor = new Anchor(res, "");
+        anchor.getElement().setAttribute("download", true);
+        add(anchor);
+        anchor.getElement().executeJs("this.click()")
+                .then(r -> remove(anchor));   // убрать из DOM после клика
+    }
+
+    private void exportServersCsv() {
+        try {
+            downloadCsv("connections.csv",
+                    csvConnectionService.exportAll(csvFormatService.current()));
+        } catch (Exception e) {
+            Notification.show("Ошибка экспорта: " + e.getMessage(), 4000, Notification.Position.MIDDLE);
+        }
+    }
+
+    private void exportTagsOfServerCsv(OpcDaConnection c) { exportTagsCsv(c); }
+    private void exportAllTagsCsv() { exportTagsCsv(null); }
+
+    /** ТОЧКА ИНТЕГРАЦИИ: нужен листинг CsvTagService — см. §6. Сигнатура предполагается
+     *  exportAll(CsvFormat) по образцу CsvConnectionService. */
+    private void exportTagsCsv(OpcDaConnection server) {
+        try {
+            byte[] bytes = server != null
+                    ? csvTagService.exportOfConnection(server.getName(), csvFormatService.current())
+                    : csvTagService.exportAll(csvFormatService.current());
+            downloadCsv(server != null ? "tags-" + server.getName() + ".csv" : "tags.csv", bytes);
+        } catch (Exception e) {
+            Notification.show("Ошибка экспорта: " + e.getMessage(), 4000, Notification.Position.MIDDLE);
+        }
+    }
+    /** Удаление ВСЕХ тегов сервера (подтверждение с количеством). */
+    private void confirmDeleteAllTagsOfServer(OpcDaConnection c) {
+        List<Tag> tags = tagService.findAll().stream()
+                .filter(t -> t.getConnection() != null
+                        && c.getId().equals(t.getConnection().getId()))
+                .toList();
+        if (tags.isEmpty()) {
+            Notification.show("У сервера нет тегов", 2000, Notification.Position.BOTTOM_END);
+            return;
+        }
+        ConfirmDialog d = new ConfirmDialog();
+        d.setHeader("Delete tags");
+        d.setText("Удалить ВСЕ теги (" + tags.size() + ") сервера '" + c.getName() + "'? Отменить будет нельзя.");
+        d.setConfirmText("Delete " + tags.size());
+        d.setConfirmButtonTheme("error primary");
+        d.addConfirmListener(e -> {
+            // Гарантированные API: delete(id) чистит реестр/UA/события по одному тегу.
+            // Для сотен тегов можно добавить tagService.deleteByConnection (см. чек-лист).
+            tags.forEach(t -> tagService.delete(t.getId()));
+            refreshDetail(); refreshMaster();
+            Notification.show("Deleted tags: " + tags.size(), 2500, Notification.Position.BOTTOM_END);
+        });
+        d.open();
+    }
+
+    /** Удаление ВСЕХ серверов (теги и привязки каскадом внутри delete). */
+    private void confirmDeleteAllServers() {
+        var all = connectionService.findAll();
+        if (all.isEmpty()) return;
+        ConfirmDialog d = new ConfirmDialog();
+        d.setHeader("Delete ALL servers");
+        d.setText("Удалить ВСЕ подключения (" + all.size() + ")? Их теги и привязки учёток будут удалены.");
+        d.setConfirmText("Delete " + all.size() + " servers");
+        d.setConfirmButtonTheme("error primary");
+        d.addConfirmListener(e -> {
+            all.forEach(c -> connectionService.delete(c.getId()));
+            refreshDetail(); refreshMaster();
+            Notification.show("Deleted servers: " + all.size(), 2500, Notification.Position.BOTTOM_END);
+        });
+        d.open();
+    }
+    /**
+     * A-п.1: копия на том же сервере + СРАЗУ открыть диалог правки копии.
+     */
     private void copyTagAction(Tag source) {
         try {
             Tag copy = tagService.copyTag(source.getId());
@@ -385,6 +477,7 @@ public class MasterDetailView extends VerticalLayout {
                     Notification.Position.MIDDLE);
         }
     }
+
     /**
      * Диалог копирования: Confirm с третьей веткой — Cancel закрывает без действий.
      */
@@ -409,15 +502,18 @@ public class MasterDetailView extends VerticalLayout {
      */
     private void doCopyServer(OpcDaConnection source, boolean withTags) {
         Notification.show("Копирование запущено…", 2000, Notification.Position.BOTTOM_END);
-        executor.submitBackground(source.getId(), "copy-server", () -> connectionService.copyServer(source.getId(), withTags)).whenComplete((copy, ex) -> getUI().ifPresent(ui -> ui.access(() -> {
-            if (ex != null) {
-                Notification.show("Ошибка копирования: " + ex.getMessage(), 5000, Notification.Position.MIDDLE);
-            } else {
-                refreshMaster();
-                refreshDetail();
-                Notification.show("Сервер скопирован" + (withTags ? " с тегами" : "") + ": " + copy.getName(), 3000, Notification.Position.BOTTOM_END);
-            }
-        })));
+        executor.submitBackground(source.getId(), "copy-server", () ->
+                        connectionService.copyServer(source.getId(), withTags))
+                .whenComplete((copy, ex) -> getUI()
+                        .ifPresent(ui -> ui.access(() -> {
+                            if (ex != null) {
+                                Notification.show("Ошибка копирования: " + ex.getMessage(), 5000, Notification.Position.MIDDLE);
+                            } else {
+                                refreshMaster();
+                                refreshDetail();
+                                Notification.show("Сервер скопирован" + (withTags ? " с тегами" : "") + ": " + copy.getName(), 3000, Notification.Position.BOTTOM_END);
+                            }
+                        })));
     }
 
     private void confirmDeleteServer(OpcDaConnection connection) {
@@ -435,30 +531,44 @@ public class MasterDetailView extends VerticalLayout {
         dialog.open();
     }
 
-    /** Этап 5 (T-06/T-07): импорт подключений из CSV. */
+    /**
+     * Этап 5 (T-06/T-07): импорт подключений из CSV.
+     */
     private void openServerImportDialog() {
         new ConnectionCsvImportDialog(csvConnectionService, this::refreshMaster).open();
     }
 
-    /** Этап 6: импорт тегов из CSV — уводим на страницу Import/Export
-     *  (там уже работает теговый импорт; предвыбор сервера в CSV-файле). */
+    /**
+     * Этап 6: импорт тегов из CSV — уводим на страницу Import/Export
+     * (там уже работает теговый импорт; предвыбор сервера в CSV-файле).
+     */
     private void openTagImportForServer(OpcDaConnection c) {
         Notification.show("Импорт тегов: используйте вкладку Import/Export "
                 + "(connectionName = '" + c.getName() + "')", 4000, Notification.Position.MIDDLE);
         getUI().ifPresent(ui -> ui.navigate(ImportExportView.class));
     }
 
-    /** Этап 6 (T-13): автоимпорт тегов выбранного сервера. */
+    /**
+     * Этап 6 (T-13): автоимпорт тегов выбранного сервера.
+     */
     private void openAutoImportDialog(OpcDaConnection c) {
         new AutoImportDialog(connectionManager, executor, tagService, c,
-                () -> { refreshDetail(); refreshMaster(); }).open();
+                () -> {
+                    refreshDetail();
+                    refreshMaster();
+                }).open();
     }
 
-    /** Этап 6 (T-14): поиск тегов; предвыбор — выделенный в master сервер. */
+    /**
+     * Этап 6 (T-14): поиск тегов; предвыбор — выделенный в master сервер.
+     */
     private void openTagSearchDialog() {
         new TagSearchDialog(connectionService, connectionManager, executor, tagService,
                 selectedServer,
-                () -> { refreshDetail(); refreshMaster(); }).open();
+                () -> {
+                    refreshDetail();
+                    refreshMaster();
+                }).open();
     }
 
     private void setAllVisibleTags(boolean enabled) {
@@ -474,16 +584,23 @@ public class MasterDetailView extends VerticalLayout {
         masterGrid.setSizeFull();
         masterGrid.setSelectionMode(Grid.SelectionMode.SINGLE);
 
-        masterGrid.addColumn(OpcDaConnection::getName).setHeader("Name").setFlexGrow(2).setSortable(true).setResizable(true);
-        masterGrid.addColumn(OpcDaConnection::getHost).setHeader("Host").setFlexGrow(1).setResizable(true);
-        masterGrid.addColumn(OpcDaConnection::getProgIdOrClsid).setHeader("ProgID / CLSID").setFlexGrow(1).setResizable(true);
-        masterGrid.addComponentColumn(this::statusBadge).setHeader("Status").setFlexGrow(1);
-        masterGrid.addComponentColumn(this::tagCountBadge).setHeader("Tags Good/Total").setFlexGrow(1);
-        masterGrid.addComponentColumn(this::serverActions).setHeader("Actions").setFlexGrow(0).setWidth("170px");
+        masterGrid.addColumn(OpcDaConnection::getName)
+                .setHeader("Name").setFlexGrow(2).setSortable(true).setResizable(true);
+        masterGrid.addColumn(OpcDaConnection::getHost)
+                .setHeader("Host").setFlexGrow(1).setResizable(true);
+        masterGrid.addColumn(OpcDaConnection::getProgIdOrClsid)
+                .setHeader("ProgID / CLSID").setFlexGrow(1).setResizable(true);
+        masterGrid.addComponentColumn(this::statusBadge)
+                .setHeader("Status").setFlexGrow(1);
+        masterGrid.addComponentColumn(this::tagCountBadge)
+                .setHeader("Tags Good/Total").setFlexGrow(1);
+        masterGrid.addComponentColumn(this::serverActions)
+                .setHeader("Actions").setFlexGrow(0).setWidth("170px");
 
         masterGrid.setPartNameGenerator(this::masterRowClass);
 
-        masterGrid.addSelectionListener(e -> e.getFirstSelectedItem().ifPresentOrElse(this::selectServer, this::clearServerSelection));
+        masterGrid.addSelectionListener(e -> e.getFirstSelectedItem()
+                        .ifPresentOrElse(this::selectServer, this::clearServerSelection));
         masterProvider = new ListDataProvider<>(new java.util.ArrayList<>());
         masterGrid.setDataProvider(masterProvider);
     }
@@ -520,6 +637,7 @@ public class MasterDetailView extends VerticalLayout {
         }
         return null;
     }
+
     private void buildDetailGrid() {
         detailGrid.setSizeFull();
         detailGrid.addColumn(Tag::getName)
@@ -551,7 +669,9 @@ public class MasterDetailView extends VerticalLayout {
         detailGrid.setDataProvider(detailProvider);
     }
 
-    /** Правка по id — из БД, не устаревший detached из Grid (@Version). */
+    /**
+     * Правка по id — из БД, не устаревший detached из Grid (@Version).
+     */
     private void editTag(Long tagId) {
         tagService.findById(tagId).ifPresentOrElse(tagDialog::edit,
                 () -> Notification.show("Tag not found", 2000, Notification.Position.MIDDLE));
@@ -655,10 +775,6 @@ public class MasterDetailView extends VerticalLayout {
             masterGrid.deselectAll();
         }
     }
-
-
-
-
 
 
     private static boolean contains(String s, String lower) {

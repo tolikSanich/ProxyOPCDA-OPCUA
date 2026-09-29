@@ -341,14 +341,14 @@ public class AutoImportDialog extends Dialog {
         if (v instanceof Boolean) return DataType.BOOLEAN;
         if (v instanceof Byte || v instanceof Short) return DataType.INT16;
         if (v instanceof Integer) return DataType.INT32;
-        if (v instanceof Long) return DataType.UINT32;          // unsigned unwrap -> Long
+        if (v instanceof Long) return DataType.UINT32;
         if (v instanceof Float) return DataType.FLOAT;
         if (v instanceof Double) return DataType.DOUBLE;
         if (v instanceof String) return DataType.STRING;
-        if (v instanceof java.util.Date || v instanceof java.util.Calendar
-                || v instanceof org.eclipse.milo.opcua.stack.core.types.builtin.DateTime) {
-            return DataType.DATETIME;
-        }
+        // ФИКС DateTime: Utgard разворачивает VT_DATE в java.util.Date (иногда Calendar).
+        // Мёртвая ветка org.eclipse.milo...DateTime удалена — из ItemState она не приходит.
+        if (v instanceof java.util.Date) return DataType.DATETIME;
+        if (v instanceof java.util.Calendar) return DataType.DATETIME;
         return DataType.STRING;
     }
 
