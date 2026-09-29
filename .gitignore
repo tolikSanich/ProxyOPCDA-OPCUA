@@ -1,4 +1,4 @@
-/target/
+target/
 .idea/
 .vscode/
 .settings
@@ -14,3 +14,11 @@ merged_output1.txt
 node_modules/
 src/main/frontend/generated/
 vite.generated.ts
+./tree.txt
+./opc-da-ua-gateway-1.0.0-SNAPSHOT-exec.jar
+./merged_output.txt
+./logback-spring.xml
+./application.yml
+.gigacode/
+.mvn/
+./migration
