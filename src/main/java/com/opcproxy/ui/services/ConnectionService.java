@@ -129,14 +129,23 @@ public class ConnectionService {
         });
     }
 
-    /** ТЗ 4.2 §2.5/§6.6: без Flyway FK создаётся БЕЗ ON DELETE CASCADE —
-     *  привязку удаляем явно, ДО подключения, иначе FK violation. */
+    /**
+     * ТЗ 4.2 §2.5/§6.6: FK без ON DELETE CASCADE — привязку и теги удаляем ЯВНО,
+     * ДО удаления подключения. D1-фикс: раньше теги не удалялись => FK violation
+     * молча откатывал транзакцию при «успешном» уведомлении в UI, либо оставлял
+     * сирот. Теги — через tagService.deleteByConnection (одна транзакция,
+     * реестр + UA-узлы чистятся агрегированным событием, без шторма Q-18).
+     */
     @Transactional
     public void delete(Long id) {
         bindingRepository.findByConnectionId(id).ifPresent(bindingRepository::delete);
+        int tagsRemoved = tagService.deleteByConnection(id);
         connectionRepository.deleteById(id);
         eventPublisher.publishEvent(new ConnectionConfigChangedEvent(
                 id, ChangeType.DELETED, false));
+        if (tagsRemoved > 0) {
+            log.info("Connection {} deleted with {} tag(s)", id, tagsRemoved);
+        }
     }
 
     /**

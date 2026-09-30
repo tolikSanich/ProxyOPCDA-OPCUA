@@ -35,15 +35,13 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.KeyPair;
 import java.security.cert.X509Certificate;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Set;
+import java.util.*;
 
 @Slf4j
 @Component
 @RequiredArgsConstructor
-public class OpcUaServerManager implements DisposableBean {
-
+    public class OpcUaServerManager implements DisposableBean {
+    private final UaSettingsApplier uaSettingsApplier;
     private final OpcUaConfig config;
     private final AddressSpaceBuilder addressSpaceBuilder;
     private final UaCertificateManager uaCertificateManager;  // Lombok подхватит
@@ -53,10 +51,19 @@ public class OpcUaServerManager implements DisposableBean {
     private volatile boolean started = false;
 
     @EventListener(ApplicationReadyEvent.class)
-    public void start() throws Exception {
+    public void start() {
         if (started) return;
+        log.warn("OpcUaServerManager.start() entered on thread {}", Thread.currentThread().getName());
         started = true;
-        doStart();
+        try {
+            doStart();
+        } catch (Exception e) {
+            // D6-фикс + расширение: любая ошибка UA (Exception или Error —
+            // NoClassDefFoundError, LinkageError из BC/Milo) видна в логе
+            // и НЕ валит приложение (DA/Web/REST продолжают работать)
+            log.error("❌ OPC UA server start FAILED — приложение работает БЕЗ OPC UA. "
+                    + "Причина: {}", e.getMessage(), e);
+        }
     }
     public String getHostname() {
         return hostname();
@@ -68,79 +75,123 @@ public class OpcUaServerManager implements DisposableBean {
             return;
         }
 
-        // ТЗ §5.5.2: сертификат генерируется при первом запуске
-        uaCertificateManager.ensureCertificate();
-
-        // --- Сертификат сервера ---
-        var certificateStore = new MemoryCertificateStore();
-        var entry = new CertificateStore.Entry(
-                uaCertificateManager.getKeyPair().getPrivate(),
-                new X509Certificate[]{ uaCertificateManager.getCertificate() });
-        certificateStore.set(
-                NodeIds.RsaSha256ApplicationCertificateType,
-                entry);
-
-        var trustListManager = new MemoryTrustListManager();
-        var certificateValidator = new CertificateValidator.InsecureCertificateValidator();
-
-        // Загрузка доверенных сертификатов из pki/trusted/
-        loadTrustedCertificates(trustListManager);
-
-        CertificateFactory certificateFactory = new CertificateFactory() {
-            @Override public java.security.KeyPair createKeyPair(NodeId certificateTypeId) {
-                throw new UnsupportedOperationException("Certificate is pre-provisioned via keytool");
-            }
-            @Override public java.security.cert.X509Certificate[] createCertificateChain(
-                    NodeId certificateTypeId, KeyPair keyPair) {
-                throw new UnsupportedOperationException("Certificate is pre-provisioned via keytool");
-            }
-            @Override public ByteString createSigningRequest(NodeId certificateTypeId, KeyPair keyPair,
-                                                             X500Name subjectName, String sanUri, List<String> dnsNames, List<String> ipAddresses) {
-                throw new UnsupportedOperationException("CSR not supported");
-            }
-        };
-
-        var group = DefaultApplicationGroup.createAndInitialize(
-                trustListManager, certificateStore, certificateFactory, certificateValidator);
-        var certificateManager = new DefaultCertificateManager(
-                new MemoryCertificateQuarantine(), group);
-
-        UsernameIdentityValidator usernameValidator = new UsernameIdentityValidator(
-                auth -> "opcuser".equals(auth.getUsername()) && "opcpassword".equals(auth.getPassword()));
-
-        OpcUaServerConfig serverConfig = OpcUaServerConfig.builder()
-                .setApplicationName(LocalizedText.english(config.getApplicationName()))
-                .setApplicationUri(config.getApplicationUri())
-                .setProductUri(config.getApplicationUri())
-                .setIdentityValidator(new CompositeValidator(
-                        new AnonymousIdentityValidator(), usernameValidator))
-                .setCertificateManager(certificateManager)
-                .setEndpoints(createEndpointConfigs(certificateManager))
-                .build();
-
-        OpcServerTransportFactory transportFactory = transportProfile -> {
-            if (transportProfile == TransportProfile.TCP_UASC_UABINARY) {
-                return new OpcTcpServerTransport(OpcTcpServerTransportConfig.newBuilder().build());
-            }
-            throw new IllegalArgumentException("Unsupported transport: " + transportProfile);
-        };
-
-        server = new OpcUaServer(serverConfig, transportFactory);
-        addressSpaceBuilder.build(server);
+        // B.1: точка входа — единственная строка, доказывающая, что listener дошёл до doStart
+        log.info("Starting OPC UA server (hostname={}, port={}, config from yml)…",
+                hostname(), config.getPort());
 
         try {
-            server.startup().get();
-            log.info("OPC UA server started at opc.tcp://{}:{}", hostname(), config.getPort());
+            // P0-1 (вариант 1): БД поверх yml ДО построения конфига
+            uaSettingsApplier.applyFromDb(config);
+            log.info("OPC UA settings applied: port={}, policies={}, anonymous={}",
+                    config.getPort(), config.getEnabledPolicies(), config.isAllowAnonymous());
+
+            // ТЗ §5.5.2: сертификат
+            uaCertificateManager.ensureCertificate();
+            log.info("UA certificate ready: source={}, subject={}",
+                    uaCertificateManager.getActiveSource(),
+                    uaCertificateManager.getCertificate().getSubjectX500Principal().getName());
+
+            // --- Сертификат сервера ---
+            var certificateStore = new MemoryCertificateStore();
+            var entry = new CertificateStore.Entry(
+                    uaCertificateManager.getKeyPair().getPrivate(),
+                    new X509Certificate[]{ uaCertificateManager.getCertificate() });
+            certificateStore.set(NodeIds.RsaSha256ApplicationCertificateType, entry);
+
+            var trustListManager = new MemoryTrustListManager();
+            var certificateValidator = new CertificateValidator.InsecureCertificateValidator();
+
+            loadTrustedCertificates(trustListManager);
+            log.info("Trusted certificates loaded");
+
+            CertificateFactory certificateFactory = new CertificateFactory() {
+                @Override public java.security.KeyPair createKeyPair(NodeId certificateTypeId) {
+                    throw new UnsupportedOperationException("Certificate is pre-provisioned");
+                }
+                @Override public java.security.cert.X509Certificate[] createCertificateChain(
+                        NodeId certificateTypeId, KeyPair keyPair) {
+                    throw new UnsupportedOperationException("Certificate is pre-provisioned");
+                }
+                @Override public ByteString createSigningRequest(NodeId certificateTypeId,
+                                                                 KeyPair keyPair, X500Name subjectName, String sanUri,
+                                                                 List<String> dnsNames, List<String> ipAddresses) {
+                    throw new UnsupportedOperationException("CSR not supported");
+                }
+            };
+
+            var group = DefaultApplicationGroup.createAndInitialize(
+                    trustListManager, certificateStore, certificateFactory, certificateValidator);
+            var certificateManager = new DefaultCertificateManager(
+                    new MemoryCertificateQuarantine(), group);
+
+            java.util.List<org.eclipse.milo.opcua.sdk.server.identity.IdentityValidator> validators =
+                    new java.util.ArrayList<>();
+            if (config.isAllowAnonymous()) {
+                validators.add(new AnonymousIdentityValidator());
+            }
+            final String cfgUser = config.getUsername();
+            final String cfgPass = config.getPassword();
+            if (cfgUser != null && !cfgUser.isBlank() && cfgPass != null && !cfgPass.isBlank()) {
+                validators.add(new UsernameIdentityValidator(auth ->
+                        cfgUser.equals(auth.getUsername()) && cfgPass.equals(auth.getPassword())));
+            }
+            if (validators.isEmpty()) {
+                log.warn("OPC UA: allowAnonymous=false и логин/пароль не заданы — "
+                        + "сервер ОТКЛОНИТ всех клиентов (настройте Settings → OPC UA)");
+            }
+            var identityValidator = validators.size() == 1
+                    ? validators.get(0)
+                    : new CompositeValidator(validators.toArray(
+                    new org.eclipse.milo.opcua.sdk.server.identity.IdentityValidator[0]));
+
+            OpcUaServerConfig serverConfig = OpcUaServerConfig.builder()
+                    .setApplicationName(LocalizedText.english(config.getApplicationName()))
+                    .setApplicationUri(config.getApplicationUri())
+                    .setProductUri(config.getApplicationUri())
+                    .setIdentityValidator(identityValidator)
+                    .setCertificateManager(certificateManager)
+                    .setEndpoints(createEndpointConfigs(certificateManager))
+                    .build();
+
+            OpcServerTransportFactory transportFactory = transportProfile -> {
+                if (transportProfile == TransportProfile.TCP_UASC_UABINARY) {
+                    return new OpcTcpServerTransport(OpcTcpServerTransportConfig.newBuilder().build());
+                }
+                throw new IllegalArgumentException("Unsupported transport: " + transportProfile);
+            };
+
+            server = new OpcUaServer(serverConfig, transportFactory);
+            log.info("Milo OpcUaServer instance created — building AddressSpace…");
+
+            addressSpaceBuilder.build(server);
+            log.info("AddressSpace built — starting server (bind :{})…", config.getPort());
+
+            try {
+                server.startup().get();
+                log.info("✅ OPC UA server started at opc.tcp://{}:{}",
+                        hostname(), config.getPort());
+            } catch (Exception e) {
+                // B.2: полный stacktrace — диагноз «Address already in use»
+                // и другие bind-fail больше не теряются
+                OpcUaServer failed = server;
+                server = null;
+                try { if (failed != null) failed.shutdown().get(); } catch (Exception ignore) {}
+                log.error("❌ OPC UA server FAILED to start (bind :{}): {}",
+                        config.getPort(), e.getMessage(), e);
+                throw e;
+            }
         } catch (Exception e) {
-            server = null;
-            log.error("OPC UA server failed to start: {}", e.getMessage());
+            // B.3: если что-то отвалилось до внутреннего try (например, Milo не смог
+            // создать CertificateStore.Entry или loadTrustedCertificates)
+            log.error("❌ OPC UA doStart() aborted at pre-startup stage: {}", e.getMessage(), e);
+            throw e;
         }
     }
     /**
      * Загрузка доверенных сертификатов из pki/trusted/.
      */
     private void loadTrustedCertificates(MemoryTrustListManager trustListManager) {
-        Path trustedDir = Paths.get("pki", "trusted");
+        Path trustedDir = Paths.get(config.getTrustStoreDir());
         if (!Files.exists(trustedDir)) return;
 
         try {
@@ -188,14 +239,27 @@ public class OpcUaServerManager implements DisposableBean {
         stop();
     }
 
+    // + импорты: java.util.ArrayList, java.util.HashMap, java.util.Locale, java.util.Map
+
+    /**
+     * P0-фикс старта (лог 29.09 23:57:12): имена политик из БД/yml больше НЕ
+     * проходят через SecurityPolicy.valueOf() — неизвестное имя валило приложение.
+     * Теперь единственный источник истины — сам enum (SecurityPolicy.values()).
+     * Нормализация (lowercase, без '_') переживает переименования констант Milo
+     * к URI-виду и легаси-значения в БД (Aes256Sha256RsaPss <-> Aes256_Sha256_RsaPss).
+     */
     private Set<EndpointConfig> createEndpointConfigs(CertificateManager certificateManager) {
+        Map<String, SecurityPolicy> byName = new HashMap<>();
+        for (SecurityPolicy p : SecurityPolicy.values()) {
+            byName.put(normalizePolicy(p.name()), p);
+        }
+
         Set<EndpointConfig> endpoints = new LinkedHashSet<>();
-        // ИСПРАВЛЕНО: используем hostname из конфига, а не InetAddress.getLocalHost()
         String endpointHostname = config.getHostname();
         if (endpointHostname == null || endpointHostname.isBlank()) {
             endpointHostname = hostname(); // fallback
         }
-        // None — всегда
+        // None — всегда (базовый endpoint стенда, ТЗ §7)
         endpoints.add(EndpointConfig.newBuilder()
                 .setHostname(endpointHostname)
                 .setBindAddress("0.0.0.0")
@@ -204,11 +268,17 @@ public class OpcUaServerManager implements DisposableBean {
                 .setSecurityPolicy(SecurityPolicy.None)
                 .setSecurityMode(MessageSecurityMode.None)
                 .build());
-        // Защищённые — только если сертификат готов и политики включены
+
         if (uaCertificateManager.getCertificate() != null) {
-            for (String name : config.getEnabledPolicies()) {
-                SecurityPolicy policy = SecurityPolicy.valueOf(name.trim());
-                if (policy == SecurityPolicy.None) continue;
+            List<String> applied = new ArrayList<>();
+            for (String raw : config.getEnabledPolicies()) {
+                SecurityPolicy policy = byName.get(normalizePolicy(raw));
+                if (policy == null) {
+                    // отравленное имя из БД: WARN + пропуск, старт НЕ срывается
+                    log.warn("OPC UA: политика '{}' не поддерживается Milo — endpoint не создан", raw);
+                    continue;
+                }
+                if (policy == SecurityPolicy.None) continue;   // уже добавлен выше
                 endpoints.add(EndpointConfig.newBuilder()
                         .setHostname(endpointHostname)
                         .setBindAddress("0.0.0.0")
@@ -218,10 +288,16 @@ public class OpcUaServerManager implements DisposableBean {
                         .setSecurityMode(MessageSecurityMode.SignAndEncrypt)
                         .setCertificate(uaCertificateManager.getCertificate())
                         .build());
+                applied.add(policy.name());
             }
-            log.info("UA secure endpoints enabled: {}", config.getEnabledPolicies());
+            log.info("UA secure endpoints enabled: {}", applied);
         }
         return endpoints;
+    }
+
+    /** lowercase без '_' и пробелов — устойчивое сравнение имён политик. */
+    private static String normalizePolicy(String s) {
+        return s == null ? "" : s.replace("_", "").trim().toLowerCase(Locale.ROOT);
     }
 
     private static String hostname() {

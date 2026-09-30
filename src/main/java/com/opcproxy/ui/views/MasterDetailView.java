@@ -71,6 +71,8 @@ import java.util.stream.Collectors;
 @Route(value = "masterdetail", layout = com.opcproxy.ui.MainLayout.class)
 @PermitAll
 public class MasterDetailView extends VerticalLayout {
+    private volatile List<Tag> tagSnapshot = List.of();
+
     private final OpcDaConnectionManager connectionManager;
     // --- Поле (вместо csvTagServic с опечаткой) + параметр конструктора ---
     private final CsvConnectionService csvConnectionService;
@@ -149,7 +151,9 @@ public class MasterDetailView extends VerticalLayout {
         createMasterContextMenu();
         refreshMaster();
     }
-
+    private void refreshTagSnapshot() {
+        tagSnapshot = tagService.findAll();       // ОДНА загрузка на poll/refresh
+    }
     // ---------------- Header ----------------
 
     // ---------------- Header ----------------
@@ -420,32 +424,35 @@ public class MasterDetailView extends VerticalLayout {
             Notification.show("Ошибка экспорта: " + e.getMessage(), 4000, Notification.Position.MIDDLE);
         }
     }
-    /** Удаление ВСЕХ тегов сервера (подтверждение с количеством). */
+    /** Удаление ВСЕХ тегов сервера (подтверждение с количеством; D1: одна транзакция). */
     private void confirmDeleteAllTagsOfServer(OpcDaConnection c) {
-        List<Tag> tags = tagService.findAll().stream()
+        long count = tagService.findAll().stream()
                 .filter(t -> t.getConnection() != null
                         && c.getId().equals(t.getConnection().getId()))
-                .toList();
-        if (tags.isEmpty()) {
+                .count();
+        if (count == 0) {
             Notification.show("У сервера нет тегов", 2000, Notification.Position.BOTTOM_END);
             return;
         }
         ConfirmDialog d = new ConfirmDialog();
         d.setHeader("Delete tags");
-        d.setText("Удалить ВСЕ теги (" + tags.size() + ") сервера '" + c.getName() + "'? Отменить будет нельзя.");
-        d.setConfirmText("Delete " + tags.size());
+        d.setText("Удалить ВСЕ теги (" + count + ") сервера '" + c.getName() + "'? Отменить будет нельзя.");
+        d.setConfirmText("Delete " + count);
         d.setConfirmButtonTheme("error primary");
         d.addConfirmListener(e -> {
-            // Гарантированные API: delete(id) чистит реестр/UA/события по одному тегу.
-            // Для сотен тегов можно добавить tagService.deleteByConnection (см. чек-лист).
-            tags.forEach(t -> tagService.delete(t.getId()));
-            refreshDetail(); refreshMaster();
-            Notification.show("Deleted tags: " + tags.size(), 2500, Notification.Position.BOTTOM_END);
+            int n = tagService.deleteByConnection(c.getId());   // одна транзакция + одно событие
+            refreshDetail();
+            refreshMaster();
+            Notification.show("Deleted tags: " + n, 2500, Notification.Position.BOTTOM_END);
         });
         d.open();
     }
 
-    /** Удаление ВСЕХ серверов (теги и привязки каскадом внутри delete). */
+
+    /**
+     * Удаление ВСЕХ серверов (теги и привязки каскадом внутри delete — Fix 3).
+     * ФИКС битого мержа: тело удаляло selectedServer (один, с NPE без выделения).
+     */
     private void confirmDeleteAllServers() {
         var all = connectionService.findAll();
         if (all.isEmpty()) return;
@@ -455,9 +462,19 @@ public class MasterDetailView extends VerticalLayout {
         d.setConfirmText("Delete " + all.size() + " servers");
         d.setConfirmButtonTheme("error primary");
         d.addConfirmListener(e -> {
-            all.forEach(c -> connectionService.delete(c.getId()));
-            refreshDetail(); refreshMaster();
-            Notification.show("Deleted servers: " + all.size(), 2500, Notification.Position.BOTTOM_END);
+            int removed = 0;
+            for (OpcDaConnection c : all) {
+                try {
+                    connectionService.delete(c.getId());
+                    removed++;
+                } catch (Exception ex) {
+                    Notification.show("Не удалось удалить '" + c.getName() + "': " + ex.getMessage(),
+                            5000, Notification.Position.MIDDLE);
+                }
+            }
+            refreshMaster();
+            refreshDetail();
+            Notification.show("Deleted servers: " + removed, 2500, Notification.Position.BOTTOM_END);
         });
         d.open();
     }
@@ -718,6 +735,7 @@ public class MasterDetailView extends VerticalLayout {
         detailProvider.getItems().clear();
         detailProvider.getItems().addAll(visibleTags());
         detailProvider.refreshAll();
+        refreshTagSnapshot();
     }
 
     private List<Tag> currentTags() {
@@ -753,6 +771,7 @@ public class MasterDetailView extends VerticalLayout {
     // ---------------- Refresh ----------------
 
     private void refreshMaster() {
+        refreshTagSnapshot();
         List<OpcDaConnection> all = connectionService.findAll();
         boolean onlyActive = onlyActiveServers.getValue();
         String f = serverFilter.getValue() == null ? "" : serverFilter.getValue().toLowerCase();

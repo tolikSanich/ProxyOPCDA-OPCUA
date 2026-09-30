@@ -11,16 +11,12 @@ import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 /**
- *  асинхронный координатор
- * Единственная точка, асинхронно реагирующая на изменение конфигурации
- * подключений (ТЗ §11.2.3).
+ * Асинхронный координатор (ТЗ §11.2.3): единственная точка, реагирующая на
+ * изменение КОНФИГУРАЦИИ подключений. AFTER_COMMIT — данные уже в БД.
  *
- * ВАЖНО (исправление эскиза ТЗ): @TransactionalEventListener(AFTER_COMMIT) вместо
- * @EventListener — событие публикуется ВНУТРИ транзакции save()/delete(), без
- * AFTER_COMMIT lifecycle прочитал бы устаревшие данные (для DELETED — живую запись).
- * fallbackExecution=true — событие работает и вне транзакции.
- * @Async НЕ нужен: слушатель лишь диспетчеризует в executor (быстро, <1 мс) —
- * двойная асинхронность эскиза ТЗ убрана.
+ * РЕСТАВРАЦИЯ после битого мержа: сюда попал метод delete() с несуществующими
+ * полями BindingRepository/tagService (не компилировалось). Удаление подключения
+ * живёт в ConnectionService.delete — D1-фикс (каскад тегов) применён ТАМ (Fix 3).
  */
 @Slf4j
 @Service
@@ -37,12 +33,10 @@ public class ConnectionLifecycleService {
         Long id = event.connectionId();
         log.info("Lifecycle: {} для подключения {}", event.type(), id);
         switch (event.type()) {
-            // UPDATED требует rebind: tryConnect() при живом клиенте — no-op,
-            // поэтому сначала disconnect — подхватится НОВЫЙ host/CLSID/учётка.
-            case CREATED, ENABLED   -> scheduleConnect(id, false);
-            case UPDATED            -> scheduleConnect(id, true);
-            case RECONNECT          -> scheduleConnect(id, true);
-            case DISABLED, DELETED  -> scheduleDisconnect(id);
+            // UPDATED требует rebind: tryConnect() при живом клиенте — no-op
+            case CREATED, ENABLED -> scheduleConnect(id, false);
+            case UPDATED, RECONNECT -> scheduleConnect(id, true);
+            case DISABLED, DELETED -> scheduleDisconnect(id);
         }
     }
 
@@ -55,13 +49,13 @@ public class ConnectionLifecycleService {
                 connectionManager.disconnect(id);   // сброс старой сессии/подписки
             }
             boolean ok = connectionManager.tryConnect(conn);
-            // События CONNECTING/CONNECTED публикует сам OpcDaClient.
-            // Здесь — только результат неудачи (для UI-уведомления).
             if (!ok) {
+                // T-17: честный RECONNECTING (не затирает событие из tryConnect)
                 eventPublisher.publishEvent(new ConnectionStateChangedEvent(
                         id, conn.getName(),
-                        ConnectionState.CONNECTING, ConnectionState.DISCONNECTED,
-                        "Не удалось подключиться к " + conn.getHost()));
+                        ConnectionState.CONNECTING, ConnectionState.RECONNECTING,
+                        "Не удалось подключиться к " + conn.getHost()
+                                + " — повтор по расписанию (backoff)"));
             }
             return ok;
         });
@@ -70,7 +64,6 @@ public class ConnectionLifecycleService {
     private void scheduleDisconnect(Long id) {
         executor.submitBackground(id, "disconnect", () -> {
             connectionManager.disconnect(id);
-            // DISCONNECTED публикует OpcDaClient (если клиент существовал).
             return null;
         });
     }

@@ -71,12 +71,15 @@ public final class OpcDaValues {
         return raw;
     }
 
-    /** Старшие 2 бита кода качества OPC DA: 192=Good, 64=Bad, 80=Uncertain. */
+    /**
+     * Старшие 2 бита кода качества OPC DA (спецификация DA 2.05a, биты 6–7):
+     * 11 = 0xC0 -> Good; 01 = 0x40 -> Uncertain; 00 = 0x00 -> Bad; 10 = 0x80 -> reserved.
+     * БАГ-РЕВИЗИЯ: раньше 0x40 ошибочно давал "Bad", а 0x80 — "Uncertain".
+     */
     public static String parseOpcQuality(int q) {
         int status = q & 0xC0;
         if (status == 0xC0) return "Good";
-        if (status == 0x40) return "Bad";
-        if (status == 0x80) return "Uncertain";
-        return "Bad_Unknown";
+        if (status == 0x40) return "Uncertain";
+        return "Bad";   // 0x00 и зарезервированный 0x80
     }
 }

@@ -28,7 +28,6 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class SpelCalcEngine {
     /** Компилированное выражение + текст формулы, по которой оно получено. */
-    private record CompiledExpression(String sourceText, Expression expression) {}
 
 
     /** Классы, доступные из формул через T(...). */

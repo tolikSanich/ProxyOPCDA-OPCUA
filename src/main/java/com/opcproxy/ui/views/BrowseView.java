@@ -2,6 +2,7 @@ package com.opcproxy.ui.views;
 
 import com.opcproxy.calc.CalcDependencyValidator;
 import com.opcproxy.opcda.OpcDaConnectionManager;
+import com.opcproxy.opcda.async.OpcDaExecutorService;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
@@ -52,6 +53,8 @@ public class BrowseView extends VerticalLayout {
     private final OpcDaConnectionManager connectionManager;
     private final TagService tagService;
     private final TagDialog tagDialog;
+    private final OpcDaExecutorService executor;
+    private boolean browseInFlight = false;
 
     private final ComboBox<OpcDaConnection> connectionBox = new ComboBox<>("OPC DA Connection");
     private final TextField searchField = new TextField("Search");
@@ -69,10 +72,12 @@ public class BrowseView extends VerticalLayout {
                       TagService tagService,
                       OpcDaConnectionRepository connectionRepository,
                       IntervalProfileRepository profileRepository,
-                      CalcDependencyValidator calcValidator) {
+                      CalcDependencyValidator calcValidator,
+                      com.opcproxy.opcda.async.OpcDaExecutorService executor) {
         this.connectionService = connectionService;
         this.connectionManager = connectionManager;
         this.tagService = tagService;
+        this.executor = executor;
 
         // Инициализируем TagDialog вручную (не как Spring @Bean), чтобы избежать проблем с областью видимости (scope)
         this.tagDialog = new TagDialog(
@@ -185,27 +190,51 @@ public class BrowseView extends VerticalLayout {
         connectionBox.setItems(connectionService.findAll());
     }
 
+    /**
+     * P0-3 (T-33): браузинг — блокирующий DCOM (FlatBrowser; до rpc.socketTimeout
+     * = 15 c на «молчащем» файрволе) — ТОЛЬКО через OpcDaExecutorService в фоновом
+     * ВТ. UI-поток Vaadin не блокируется; результат/ошибки — через ui.access
+     * (фоновый поток не владеет Vaadin-сессией). Паттерн — как в AutoImportDialog.
+     */
     private void loadBrowseData() {
-        if (selectedConnection == null) return;
+        OpcDaConnection conn = selectedConnection;
+        if (conn == null || browseInFlight) return;
 
-        try {
-            Notification.show("Loading browse data...", 2000, Notification.Position.MIDDLE);
-            currentBrowseResult = connectionManager.browse(selectedConnection.getId());
-            buildTreeData(currentBrowseResult);
+        browseInFlight = true;
+        treeGrid.setEnabled(false);
+        connectionBox.setEnabled(false);
+        refreshButton.setEnabled(false);
+        Notification.show("Загрузка пространства имён…", 2000, Notification.Position.MIDDLE);
+
+        executor.submitBackground(conn.getId(), "browse", () -> {
+            try {
+                return connectionManager.browse(conn.getId());
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        }).whenComplete((result, ex) -> getUI().ifPresent(ui -> ui.access(() -> {
+            browseInFlight = false;
+            treeGrid.setEnabled(true);
+            connectionBox.setEnabled(true);
             refreshButton.setEnabled(true);
-            Notification.show("Loaded " + countLeaves(currentBrowseResult) + " tags",
+            if (ex != null) {
+                Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                log.error("Failed to browse connection {}: {}", conn.getName(), cause.getMessage());
+                Notification.show("Ошибка: " + cause.getMessage(), 5000, Notification.Position.MIDDLE);
+                clearTree();
+                return;
+            }
+            currentBrowseResult = result;
+            buildTreeData(currentBrowseResult);
+            Notification.show("Загружено тегов (листьев): " + countLeaves(currentBrowseResult),
                     2000, Notification.Position.BOTTOM_END);
-        } catch (Exception e) {
-            log.error("Failed to browse connection {}: {}", selectedConnection.getName(), e.getMessage());
-            Notification.show("Error: " + e.getMessage(), 5000, Notification.Position.MIDDLE);
-            clearTree();
-        }
+        })));
     }
-
     private void refreshBrowse() {
         if (selectedConnection == null) return;
+        // Сброс кеша — операция над in-memory Map (неблокирующая): допустима в UI-потоке
         connectionManager.invalidateBrowseCache(selectedConnection.getId());
-        loadBrowseData();
+        loadBrowseData();   // сама загрузка — в фоновом ВТ
     }
 
     private void buildTreeData(List<BrowseNodeDto> roots) {

@@ -60,7 +60,7 @@ public class Server
 
     private ErrorMessageResolver errorMessageResolver;
 
-    private final Map<Integer, Group> groups = new HashMap<Integer, Group> ();
+    private final Map<Integer, Group> groups = new HashMap<> ();
 
     private final List<ServerConnectionStateListener> stateListeners = new CopyOnWriteArrayList<ServerConnectionStateListener> ();
 
@@ -97,7 +97,7 @@ public class Server
         }
 
         final int socketTimeout = Integer.getInteger ( "rpc.socketTimeout", 0 );
-        logger.info ( String.format ( "Socket timeout: %s ", socketTimeout ) );
+        logger.debug ( String.format ( "Socket timeout: %s ", socketTimeout ) );
 
         try
         {
@@ -116,13 +116,9 @@ public class Server
                 this.session.useNTLMv2(true);
                 this.session.setGlobalSocketTimeout ( socketTimeout );
                 this.comServer = new JIComServer ( JIProgId.valueOf ( this.connectionInformation.getProgId () ), this.connectionInformation.getHost (), this.session );
-                System.out.println(
-                        "j-Interop DCOM security: "
-                                + "sessionSecurity="
-                                + this.session.isSessionSecurityEnabled()
-                                + ", ntlmV2="
-                                + this.session.isNTLMv2Enabled()
-                );
+                logger.debug("j-Interop DCOM security: sessionSecurity={}, ntlmV2={}",
+                        this.session.isSessionSecurityEnabled(), this.session.isNTLMv2Enabled());
+
             }
             else
             {
@@ -140,7 +136,7 @@ public class Server
         }
         catch ( final JIException e )
         {
-            logger.info ( "Failed to connect to server", e );
+            logger.debug ( "Failed to connect to server", e );
             cleanup ();
             throw e;
         }
@@ -159,7 +155,7 @@ public class Server
      */
     protected void cleanup ()
     {
-        logger.info ( "Destroying DCOM session..." );
+        logger.debug ( "Destroying DCOM session..." );
         final JISession destructSession = this.session;
         final Thread destructor = new Thread ( new Runnable () {
 
@@ -179,14 +175,14 @@ public class Server
                 }
                 finally
                 {
-                    logger.info ( String.format ( "Session destruction took %s ms", System.currentTimeMillis () - ts ) );
+                    logger.debug ( String.format ( "Session destruction took %s ms", System.currentTimeMillis () - ts ) );
                 }
             }
         }, "UtgardSessionDestructor" );
         destructor.setName ( "OPCSessionDestructor" );
         destructor.setDaemon ( true );
         destructor.start ();
-        logger.info ( "Destroying DCOM session... forked" );
+        logger.debug ( "Destroying DCOM session... forked" );
 
         this.errorMessageResolver = null;
         this.session = null;
@@ -465,7 +461,7 @@ public class Server
         }
         catch ( final Throwable e )
         {
-            logger.info ( "Server connection failed", e );
+            logger.debug ( "Server connection failed: {}", e.getMessage() );
             dispose ();
             return null;
         }

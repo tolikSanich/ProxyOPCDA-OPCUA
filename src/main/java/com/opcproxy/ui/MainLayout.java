@@ -1,5 +1,6 @@
 package com.opcproxy.ui;
 
+import com.opcproxy.ui.services.UserService;
 import com.opcproxy.ui.views.*;
 import com.vaadin.flow.component.applayout.AppLayout;
 import com.vaadin.flow.component.html.H1;
@@ -8,16 +9,37 @@ import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.sidenav.SideNav;
 import com.vaadin.flow.component.sidenav.SideNavItem;
+import com.vaadin.flow.router.BeforeEnterEvent;
+import com.vaadin.flow.router.BeforeEnterObserver;
 import com.vaadin.flow.router.Layout;
 import com.vaadin.flow.router.RouterLayout;
+import com.vaadin.flow.spring.security.VaadinAwareSecurityContextHolderStrategy;
 import com.vaadin.flow.theme.lumo.LumoUtility;
 import jakarta.annotation.security.PermitAll;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContext;
 
+/**
+ * P1-2 (ТЗ §5.10): forcePasswordChange=true => единственная доступная
+ * страница — смена пароля. Флаг снимает UserService.changePassword().
+ *
+ * Доработка после инцидента «не могу зайти / нет форварда»:
+ *  - SecurityContext читается через VaadinAwareSecurityContextHolderStrategy
+ *    (тот же класс, что использует ChangePasswordView): голый thread-local
+ *    SecurityContextHolder пуст в push/ui.access-потоках, и проверка
+ *    молча пропускалась;
+ *  - решения логируются — при следующем инциденте причина видна в логе сразу.
+ */
 @Layout
 @PermitAll
-public class MainLayout extends AppLayout implements RouterLayout {
+@Slf4j
+public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterObserver {
 
-    public MainLayout() {
+    private final UserService userService;
+
+    public MainLayout(UserService userService) {
+        this.userService = userService;
         createHeader();
         createDrawer();
     }
@@ -36,20 +58,37 @@ public class MainLayout extends AppLayout implements RouterLayout {
         VerticalLayout drawerLayout = new VerticalLayout();
         drawerLayout.addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         SideNav nav = new SideNav();
-//        nav.addItem(new SideNavItem("Dashboard", DashboardView.class));
-//        nav.addItem(new SideNavItem("Connections", ConnectionsView.class));
-//        nav.addItem(new SideNavItem("Tags", TagsView.class));
-//        nav.addItem(new SideNavItem("Browse", BrowseView.class));
-//        nav.addItem(new SideNavItem("Calculations", CalcView.class));
         nav.addItem(new SideNavItem("Servers & Tags", MasterDetailView.class));
         nav.addItem(new SideNavItem("Import/Export", ImportExportView.class));
         nav.addItem(new SideNavItem("MQTT Dashboard", MqttDashboardView.class));
         nav.addItem(new SideNavItem("Settings", SettingsView.class));
-        // Этап 2: ранее отсутствовавшие страницы пользователей
-        nav.addItem(new SideNavItem("Users", UsersView.class));            // @RolesAllowed(ADMIN)
-        nav.addItem(new SideNavItem("Users OPC", UsersOpcView.class));     // @RolesAllowed(ADMIN), ТЗ 4.2 §4.10
-        nav.addItem(new SideNavItem("Profile", ProfileView.class));   // личный кабинет — всем
+        nav.addItem(new SideNavItem("Users", UsersView.class));          // ADMIN
+        nav.addItem(new SideNavItem("Users OPC", UsersOpcView.class));   // ADMIN
+        nav.addItem(new SideNavItem("Profile", ProfileView.class));
         drawerLayout.add(nav);
         addToDrawer(drawerLayout);
+    }
+
+    @Override
+    public void beforeEnter(BeforeEnterEvent event) {
+        // Vaadin-aware чтение контекста: работает и в servlet-потоке,
+        // и в push/access-потоках (см. javadoc класса).
+        SecurityContext ctx = new VaadinAwareSecurityContextHolderStrategy().getContext();
+        Authentication auth = ctx.getAuthentication();
+        boolean authed = auth != null && auth.isAuthenticated()
+                && !"anonymousUser".equals(auth.getName());
+        if (!authed) {
+            // Аноним сам уйдёт на /login силами Vaadin Security — не трогаем
+            log.debug("forcePasswordChange: проверка пропущена (нет аутентификации)");
+            return;
+        }
+        boolean need = userService.needsPasswordChange(auth.getName());
+        log.debug("forcePasswordChange[{}] = {} (target={})",
+                auth.getName(), need, event.getNavigationTarget().getSimpleName());
+        if (need && !ChangePasswordView.class.equals(event.getNavigationTarget())) {
+            log.info("P1-2: пользователь '{}' не сменил пароль — форвард на смену пароля",
+                    auth.getName());
+            event.forwardTo(ChangePasswordView.class);
+        }
     }
 }

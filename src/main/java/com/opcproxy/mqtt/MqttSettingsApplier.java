@@ -1,0 +1,70 @@
+package com.opcproxy.mqtt;
+
+import com.opcproxy.security.PasswordCipher;
+import com.opcproxy.ui.services.SettingsService;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+
+import java.util.Map;
+
+/**
+ * Применение настроек MQTT из БД (system_setting, секция "mqtt") к живому бину
+ * MqttProperties (ТЗ §5.8: «настройки в Settings; переподключение брокера»).
+ *
+ * Приоритет источника (P0-1, вариант 1):
+ *   system_setting (БД) > application.yml (@ConfigurationProperties) > дефолты кода.
+ * Поэтому читаем ТОЛЬКО фактически сохранённые ключи через getSettings("mqtt") —
+ * БЕЗ дефолтов getMqttSettings(): иначе кодовые дефолты затирали бы значения yml.
+ *
+ * Пароль хранится в БД как ENC(...) (PasswordCipher, ТЗ §5.10) и расшифровывается
+ * ТОЛЬКО в память MqttProperties для Paho-клиента; в логи/REST не попадает.
+ *
+ * Зависимость mqtt -> ui.services допустима: прецедент — CsvFormatService
+ * (вынос SettingsService в core-пакет — бэклог рефакторинга, см. ТЗ §8).
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class MqttSettingsApplier {
+
+    private static final String SECTION = "mqtt";
+
+    private final SettingsService settingsService;
+    private final PasswordCipher passwordCipher;
+    private final MqttProperties props;
+
+    /** Мерж БД поверх текущих значений MqttProperties. Отсутствующий ключ = не трогаем. */
+    public void loadFromDb() {
+        Map<String, String> s = settingsService.getSettings(SECTION);
+        if (s.isEmpty()) {
+            log.debug("MQTT: настроек в БД нет — действуют значения application.yml");
+            return;
+        }
+        ifPresent(s, "enabled",         v -> props.setEnabled(Boolean.parseBoolean(v)));
+        ifPresent(s, "broker",          props::setBroker);
+        ifPresent(s, "clientId",        props::setClientId);
+        ifPresent(s, "username",        props::setUsername);
+        ifPresent(s, "password",        v -> props.setPassword(passwordCipher.decrypt(v)));
+        ifPresent(s, "baseTopic",       props::setBaseTopic);
+        ifPresent(s, "qos",             v -> props.setQos(parseInt(v, props.getQos())));
+        ifPresent(s, "retain",          v -> props.setRetain(Boolean.parseBoolean(v)));
+        ifPresent(s, "batchSize",       v -> props.setBatchSize(parseInt(v, props.getBatchSize())));
+        ifPresent(s, "bufferCapacity",  v -> props.setBufferCapacity(parseInt(v, props.getBufferCapacity())));
+        ifPresent(s, "configRefreshMs", v -> props.setConfigRefreshMs(parseInt(v, props.getConfigRefreshMs())));
+        // ОГРАНИЧЕНИЕ: batchIntervalMs читается @Scheduled(fixedDelayString) при старте
+        // контекста — смена в рантайме подхватится только после рестарта приложения.
+        ifPresent(s, "batchIntervalMs", v -> props.setBatchIntervalMs(parseInt(v, props.getBatchIntervalMs())));
+        log.info("MQTT: настройки из БД применены (enabled={}, broker={}, qos={})",
+                props.isEnabled(), props.getBroker(), props.getQos());
+    }
+
+    private void ifPresent(Map<String, String> s, String key, java.util.function.Consumer<String> setter) {
+        String v = s.get(key);
+        if (v != null && !v.isBlank()) setter.accept(v.trim());
+    }
+
+    private int parseInt(String v, int fallback) {
+        try { return Integer.parseInt(v); } catch (NumberFormatException e) { return fallback; }
+    }
+}

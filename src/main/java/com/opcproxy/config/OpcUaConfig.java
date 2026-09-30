@@ -5,6 +5,12 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
 import java.util.List;
 
+/**
+ * Конфигурация OPC UA-сервера (ТЗ §5.6).
+ * P1-5: поля username/password переименованы из opcUaUsername/opcUaPassword —
+ * теперь ключи yml app.opcua.username / app.opcua.password реально биндятся.
+ * Поверх yml при старте мержится system_setting/opcua (UaSettingsApplier).
+ */
 @Data
 @Configuration
 @ConfigurationProperties(prefix = "app.opcua")
@@ -16,31 +22,30 @@ public class OpcUaConfig {
     private String namespaceUri = "urn:opcproxy:ua";
     private int minPublishingIntervalMs = 100;
 
-    /** true = «Доверять всем» — принимать любые клиентские сертификаты (небезопасно, для стенда). */
+    /** true = «Доверять всем» (небезопасно, для стенда). */
     private boolean trustAllClients = true;
 
     private int defaultSamplingIntervalMs = 1000;
 
-    /** Политики безопасности защищённых endpoint'ов (аналог чек-боксов arOPC). */
+    /** Политики защищённых endpoint'ов (None добавляется всегда в менеджере). */
     private List<String> enabledPolicies = List.of("None");
 
     private String trustStoreDir = "pki/trusted";
     private String rejectedStoreDir = "pki/rejected";
 
-    // НОВЫЕ ПОЛЯ: Аутентификация (по подобию arOPC)
-    /** Разрешить анонимный доступ (аналог чекбокса "Анонимный" в arOPC). */
+    /** Разрешить анонимный доступ. */
     private boolean allowAnonymous = true;
 
-    /** Имя пользователя для аутентификации (если анонимный доступ отключён). */
-    private String opcUaUsername;
+    /** Логин UA-аутентификации (когда анонимный доступ отключён). */
+    private String username;
 
-    /** Пароль для аутентификации (если анонимный доступ отключён). */
-    private String opcUaPassword;
+    /** Пароль UA-аутентификации; источник — env/yml или ENC из БД (applier). */
+    private String password;
 
     /** Название корневого узла (аналог "Configuration" в arOPC). */
     private String rootNodeName = "Configuration";
 
-    /** Путь к файлу сертификата (опционально, аналог поля "Сертификаты"). */
+    /** Путь к файлу сертификата (опционально). */
     private String certificatePath;
 
     /** Путь к приватному ключу (опционально). */

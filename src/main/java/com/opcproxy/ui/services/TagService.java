@@ -167,4 +167,25 @@ public class TagService {
         copy.setDescription("Копия " + src.getName());
         return save(copy);   // событие TagConfigChangedEvent AFTER_COMMIT → поллер+UA (Этап 7)
     }
+    /**
+     * D1-фикс (ТЗ §5.1 «удаление всех тегов сервера»): удаление всех тегов
+     * подключения ОДНОЙ транзакцией. Раньше ConnectionService.delete оставлял
+     * теги-сироты (FK violation -> тихий откат при «Server deleted» в UI).
+     * Реестр чистим явно; ОДНО агрегированное событие (null tagId) =>
+     * AddressSpaceBuilder.syncAll() снимет UA-узлы после коммита (без шторма, Q-18).
+     */
+    @Transactional
+    public int deleteByConnection(Long connectionId) {
+        List<Tag> tags = tagRepository.findByConnectionId(connectionId);
+        tags.forEach(t -> {
+            calcEngine.invalidate(t.getId());
+            tagRegistry.unregisterTag(t.getId());
+            tagRepository.delete(t);
+        });
+        if (!tags.isEmpty()) {
+            eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
+                    null, connectionId));
+        }
+        return tags.size();
+    }
 }

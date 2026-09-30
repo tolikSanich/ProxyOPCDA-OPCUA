@@ -77,7 +77,6 @@ public class OpcDaDiscoveryService {
             "pwsh"
     };
 
-    private volatile String resolvedPowershell;
     private volatile boolean powershellMissingWarned;
 
     private volatile PowershellInfo powershellInfo;

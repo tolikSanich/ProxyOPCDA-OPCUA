@@ -5,7 +5,9 @@ import com.opcproxy.config.OpcUaConfig;
 import com.opcproxy.config.UaCertificateManager;
 import com.opcproxy.csv.CsvFormatService;
 import com.opcproxy.mqtt.MqttPublisherService;
+import com.opcproxy.mqtt.MqttSettingsApplier;
 import com.opcproxy.security.CertificateService;
+import com.opcproxy.security.PasswordCipher;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.services.SettingsService;
 import com.vaadin.flow.component.button.Button;
@@ -34,6 +36,7 @@ import com.vaadin.flow.router.Route;
 import com.vaadin.flow.theme.lumo.LumoUtility;
 import jakarta.annotation.security.PermitAll;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.milo.opcua.stack.core.security.SecurityPolicy;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -49,6 +52,8 @@ public class SettingsView extends VerticalLayout {
     private final UaCertificateManager uaCertificateManager;
     private final MqttPublisherService mqttPublisherService;
     private final CertificateService certificateService;
+    private final  PasswordCipher passwordCipher;
+    private final MqttSettingsApplier mqttSettingsApplier;
 
     private final Tabs tabs = new Tabs();
     private final VerticalLayout content = new VerticalLayout();
@@ -94,12 +99,14 @@ public class SettingsView extends VerticalLayout {
                         OpcUaConfig opcUaConfig,
                         UaCertificateManager uaCertificateManager,
                         MqttPublisherService mqttPublisherService,
-                        CertificateService certificateService, CsvFormatService csvFormatService, AppRestartService restartService) {
+                        CertificateService certificateService, PasswordCipher passwordCipher, MqttSettingsApplier mqttSettingsApplier, CsvFormatService csvFormatService, AppRestartService restartService) {
         this.settingsService = settingsService;
         this.opcUaConfig = opcUaConfig;
         this.uaCertificateManager = uaCertificateManager;
         this.mqttPublisherService = mqttPublisherService;
         this.certificateService = certificateService;
+        this.passwordCipher = passwordCipher;
+        this.mqttSettingsApplier = mqttSettingsApplier;
         this.csvFormatService = csvFormatService;
         this.restartService = restartService;
 
@@ -215,7 +222,7 @@ public class SettingsView extends VerticalLayout {
             }
         });
 
-        HorizontalLayout portRow = new HorizontalLayout(opcUaPortField, createCertButton);
+        HorizontalLayout portRow = new HorizontalLayout(opcUaPortField);
         portRow.setWidthFull();
         portRow.setAlignItems(FlexComponent.Alignment.END);
         portForm.add(portRow);
@@ -229,8 +236,7 @@ public class SettingsView extends VerticalLayout {
         // Политики безопасности
         FormLayout securityForm = new FormLayout();
         securityForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 1));
-        opcUaPoliciesGroup.setItems("None", "Basic128Rsa15", "Basic256",
-                "Basic256Sha256", "Aes128Sha256RsaOaep", "Aes256Sha256RsaPss");
+        opcUaPoliciesGroup.setItems(availablePolicies());   // P0-фикс: только то, что реально есть в Milo
         opcUaPoliciesGroup.setWidthFull();
         securityForm.add(opcUaPoliciesGroup, opcUaTrustAllCheckbox);
 
@@ -252,15 +258,15 @@ public class SettingsView extends VerticalLayout {
             settings.put("hostname", opcUaConfig.getHostname());
             settings.put("enabledPolicies", String.join(",", opcUaPoliciesGroup.getValue()));
             settings.put("trustAllClients", String.valueOf(opcUaTrustAllCheckbox.getValue()));
-            settings.put("defaultSamplingIntervalMs", String.valueOf(opcUaConfig.getDefaultSamplingIntervalMs()));
             settings.put("allowAnonymous", String.valueOf(opcUaAnonymousCheckbox.getValue()));
-            settings.put("opcUaUsername", opcUaUsernameField.getValue());
-            settings.put("opcUaPassword", opcUaPasswordField.getValue());
             settings.put("rootNodeName", opcUaRootNodeField.getValue());
-            settings.put("certificatePath", opcUaCertPathField.getValue());
+            // Пароль: пусто = не менять; введённое — ENC (ТЗ §5.10, P0-4)
+            if (opcUaPasswordField.getValue() != null && !opcUaPasswordField.getValue().isBlank()) {
+                settings.put("opcUaPassword", passwordCipher.encrypt(opcUaPasswordField.getValue()));
+            }
             settingsService.saveSettings("opcua", settings);
-            Notification.show("Настройки OPC UA сохранены. Требуется перезапуск.",
-                    4000, Notification.Position.BOTTOM_END);
+            Notification.show("Настройки OPC UA сохранены. Применяются при перезапуске приложения "
+                    + "(Settings → Restart).", 4000, Notification.Position.BOTTOM_END);
         });
 
         opcUaContent.setPadding(false);
@@ -287,24 +293,29 @@ public class SettingsView extends VerticalLayout {
 
     private void buildMqttContent() {
         mqttContent.setPadding(false);
-        mqttContent.add(new MqttSettingsView(settingsService, mqttPublisherService));
+        mqttContent.add(new MqttSettingsView(settingsService, mqttPublisherService,
+                passwordCipher, mqttSettingsApplier));
     }
-
 
     private void buildRestartContext() {
         restartContent.setPadding(false);
         Button restartBtn = new Button("Перезагрузить приложение", new Icon(VaadinIcon.REFRESH));
         restartBtn.addThemeVariants(ButtonVariant.LUMO_ERROR);
         restartBtn.addClickListener(e -> {
+            boolean inproc = "inproc".equalsIgnoreCase(restartService.getMode());
             ConfirmDialog d = new ConfirmDialog();
             d.setHeader("Перезагрузка");
-            d.setText("Приложение будет завершено и перезапущено (при наличии сервис-менеджера). "
-                    + "Все подключения разорвутся. Продолжить?");
+            d.setText(inproc
+                    ? "Приложение перезапустится внутри текущего процесса (режим inproc, ~10–20 c): "
+                    + "подключения OPC DA будут переподняты, настройки OPC UA из БД применятся. Продолжить?"
+                    : "Приложение завершится с кодом 100. Автоподъём возможен ТОЛЬКО под сервис-менеджером "
+                    + "(NSSM/служба). При запуске из IDE или java -jar процесс просто завершится. Продолжить?");
             d.setConfirmText("Перезагрузить");
             d.setConfirmButtonTheme("error primary");
             d.addConfirmListener(ev -> {
                 restartService.restart();
-                Notification.show("Завершение работы…", 3000, Notification.Position.MIDDLE);
+                Notification.show(inproc ? "Перезапуск (inproc)…" : "Завершение работы (код 100)…",
+                        3000, Notification.Position.MIDDLE);
             });
             d.open();
         });
@@ -375,7 +386,13 @@ public class SettingsView extends VerticalLayout {
         logsContent.setPadding(false);
         logsContent.add(title, info);
     }
-
+    /** Только реально поддерживаемые Milo политики; None не выбирается — его endpoint создаётся всегда. */
+    private static List<String> availablePolicies() {
+        return Arrays.stream(SecurityPolicy.values())
+                .filter(p -> p != SecurityPolicy.None)
+                .map(Enum::name)
+                .toList();
+    }
     // ==================================================================
     //  Загрузка сохранённых настроек в поля (один раз при создании View)
     // ==================================================================
@@ -389,15 +406,16 @@ public class SettingsView extends VerticalLayout {
         }
         opcUaAnonymousCheckbox.setValue(Boolean.parseBoolean(opcUa.getOrDefault("allowAnonymous", "true")));
         opcUaUsernameField.setValue(opcUa.getOrDefault("opcUaUsername", ""));
-        opcUaPasswordField.setValue(opcUa.getOrDefault("opcUaPassword", ""));
-        opcUaCertPathField.setValue(opcUa.getOrDefault("certificatePath", ""));
+        opcUaPasswordField.setValue("");
         opcUaTrustAllCheckbox.setValue(Boolean.parseBoolean(opcUa.getOrDefault("trustAllClients", "true")));
         opcUaRootNodeField.setValue(opcUa.getOrDefault("rootNodeName", "Configuration"));
 
         String policiesStr = opcUa.getOrDefault("enabledPolicies", "None");
+        Set<String> selectable = new HashSet<>(availablePolicies());
         Set<String> policies = Arrays.stream(policiesStr.split(","))
                 .map(String::trim)
-                .filter(s -> !s.isEmpty())
+                .filter(p -> !p.isEmpty())
+                .filter(selectable::contains)
                 .collect(Collectors.toSet());
         opcUaPoliciesGroup.setValue(policies);
 

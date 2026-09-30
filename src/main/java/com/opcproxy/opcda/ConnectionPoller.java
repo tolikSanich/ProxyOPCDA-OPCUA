@@ -33,7 +33,6 @@ public class ConnectionPoller implements Runnable {
     private static final long CYCLE_MS = 1000;
     private volatile Thread self;
     private volatile boolean stopped = false;
-    private volatile int n;
 
     private final OpcDaClient client;
     private final TagRepository tagRepository;
@@ -72,8 +71,12 @@ public class ConnectionPoller implements Runnable {
         int cycle = 0;
         boolean failed = false;                 // выход ИЗ-ЗА потери связи (не stop())
         while (running) {
+            // Fix C: stop() мог прийти, пока мы были в parkNanos — выходим сразу
+            if (stopped) break;
+
             try {
                 if (!client.isConnected()) {
+                    if (stopped) break;         // Fix E: клиент разбирает менеджер — тихо
                     failed = true;              // клиент помечен мёртвым ранее
                     break;
                 }
@@ -95,11 +98,18 @@ public class ConnectionPoller implements Runnable {
                 }
 
                 if (!client.checkAlive()) {
+                    // Fix E (прогон 30.09 01:34:38): при НАМЕРЕННОМ останове
+                    // (disable/delete/rebind) канал параллельно рвёт
+                    // manager.disconnect() — это НЕ потеря связи: без WARN,
+                    // без markConnectionLost (RECONNECTING не затрёт DISABLED),
+                    // без failed=true (Bad_NotConnected не затрёт Bad_Disabled).
+                    if (stopped) {
+                        log.debug("'{}': останов менеджером во время health-check (disable/rebind/реконнект)", name);
+                        break;
+                    }
                     log.warn("'{}': health check failed, poller exits", name);
                     failed = true;
-                    // ВАЖНО: checkAlive лишь сбрасывает флаг; markConnectionLost
-                    // останавливает подписку, высвобождает DCOM-сессию и публикует
-                    // ConnectionStateChangedEvent(RECONNECTING) для broadcaster/UA
+                    // T-17: единая точка «канал умер» — публикация RECONNECTING
                     client.markConnectionLost();
                     break;
                 }
@@ -118,11 +128,8 @@ public class ConnectionPoller implements Runnable {
 
         client.stopSubscription();
 
-        // === Этап 3-фикс B (T-26, E-12 для обрыва связи): при выходе из-за потери
-        // связи гасим ВСЕ теги подключения в Bad_NotConnected. updateTagValue
-        // публикует событие только при изменении -> UA/UI увидят Bad вместо
-        // «застывшего» Good. При stop() от менеджера (disable/delete/rebind)
-        // НЕ гасим: disable уже поставил Bad_Disabled, delete снимет реестр.
+        // Этап 3-фикс B (T-26): гасим теги только при потере связи,
+        // не при stop() от менеджера (disable уже поставил Bad_Disabled).
         if (!stopped && failed) {
             markTagsConnectionLost();
         }

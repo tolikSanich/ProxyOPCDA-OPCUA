@@ -1,5 +1,6 @@
 package com.opcproxy.opcua;
 
+import com.opcproxy.opcda.ConnectionState;
 import com.opcproxy.opcda.OpcDaConnectionManager;
 import com.opcproxy.opcda.async.ConnectionConfigChangedEvent;
 import com.opcproxy.opcda.async.ConnectionStateChangedEvent;
@@ -21,15 +22,18 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-
 /**
- * Публикация статусов DA-подключений в OPC UA (ТЗ 4.2 §3.5/§5, И-13, Q-13).
+ * Публикация статусов DA-подключений в OPC UA (ТЗ 4.2 §3.5/§5, И-13; T-16/T-17).
  *
- *  NodeId = ns;"ServerStatus/" + connectionId (стабилен при переименовании),
- *  DisplayName = имя подключения (обновляется при CREATED-событиях).
- *  Значение (String): CONNECTED|CONNECTING|RECONNECTING|DISCONNECTED|FAILED|DISABLED
- *  (словарь шире enum — И-03). Качество: Good/Uncertain/Bad.
- *  Единственная точка обновления — события (никаких точечных вызовов из сервисов).
+ * РЕСТАВРАЦИЯ после битого мержа: в класс попали фрагменты MqttPublisherService
+ * (TagConf/tagConfigs/onTagValueUpdated — см. Fix 8) и OpcUaServerManager
+ * (started/doStart) — код не компилировался. Восстановлена консолидированная
+ * версия: Fix D (гейт DISABLED) + Fix F (дедуп + INFO-лог для отчёта приёмки)
+ * + D3 (очистка дедупа при удалении узла).
+ *
+ *  NodeId = ns;"ServerStatus/" + connectionId (стабилен), DisplayName = имя.
+ *  Значение (String): CONNECTED|CONNECTING|RECONNECTING|DISCONNECTED|FAILED|DISABLED.
+ *  Конфигурационная воля (enabled=false в БД) главнее транспортных событий.
  */
 @Slf4j
 @Component
@@ -37,10 +41,12 @@ import java.util.concurrent.ConcurrentHashMap;
 public class ServerStatusOpcUaService {
 
     private final OpcDaConnectionRepository connectionRepository;
-    // НОВОЕ поле (+ в @RequiredArgsConstructor-конструктор):
     private final OpcDaConnectionManager connectionManager;
 
     private final Map<Long, NodeId> statusNodeIds = new ConcurrentHashMap<>();
+    /** Fix F: последний опубликованный статус (дедуп: DISABLED приходит дважды — config + гейт). */
+    private final Map<Long, String> lastPublished = new ConcurrentHashMap<>();
+
     private volatile CustomNamespace namespace;
     private volatile UaFolderNode statusFolder;
 
@@ -75,29 +81,33 @@ public class ServerStatusOpcUaService {
                 .setDataType(NodeIds.String)
                 .setTypeDefinition(NodeIds.BaseDataVariableType)
                 .build();
-        // Фикс C-1: Description — был пустой ("", "")
         node.setDescription(LocalizedText.english(
                 "Статус DA-подключения: CONNECTED|CONNECTING|RECONNECTING|DISCONNECTED|FAILED|DISABLED"));
-        // Фикс C-2: MinimumSamplingInterval — было -1 (не задан); статус событийный,
-        // разрешаем клиенту опрашивать хоть каждые 1000 мс
         node.setMinimumSamplingInterval(1000.0);
         namespace.getNodeManager().addNode(node);
         statusFolder.addOrganizes(node);
         statusNodeIds.put(c.getId(), id);
-        // ФИКС: было зашито publish(c.getId(), "DISCONNECTED") — при живой связи
-        // узел залипал в DISCONNECTED до следующего события (гл. причина дефекта)
+        // Начальное значение — фактическое состояние менеджера (не константа)
         publish(c.getId(), currentStateOf(c));
         log.debug("ServerStatus node created for '{}' (id={}, state={})",
                 c.getName(), c.getId(), currentStateOf(c));
     }
 
-    /** Источник №1: события жизненного цикла (CONNECTED/CONNECTING/RECONNECTING/DISCONNECTED/FAILED). */
+    /**
+     * Источник №1: события жизненного цикла.
+     * Fix D: отключено конфигурацией => DISABLED независимо от newState
+     * (поздний DISCONNECTED/RECONNECTING от умирающего клиента не затирает DISABLED).
+     */
     @EventListener
     public void onStateChanged(ConnectionStateChangedEvent e) {
+        if (isDisabledByConfig(e.connectionId())) {
+            publish(e.connectionId(), "DISABLED");
+            return;
+        }
         publish(e.connectionId(), e.newState().name());
     }
 
-    /** Источник №2: config-события — DISABLED (нет в enum), CREATED (+узел), DELETED (−узел). */
+    /** Источник №2: config-события — DISABLED/создание/удаление узлов. */
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onConfigChanged(ConnectionConfigChangedEvent e) {
         switch (e.type()) {
@@ -107,17 +117,22 @@ public class ServerStatusOpcUaService {
                 publish(e.connectionId(), "CONNECTING");
             }
             case DELETED -> removeStatusNode(e.connectionId());
-            default -> { }
+            default -> { }   // UPDATED/RECONNECT — состояние скажут события подключения
         }
     }
-    /** Фактическое состояние подключения на момент опроса.
-     *  Гонка старта: события CONNECTED прилетают ДО init() UA-сервера и теряются,
-     *  поэтому начальное значение берём не константой, а из менеджера (getReportedState
-     *  агрегирует connected + backoff-реконнект — Этап 3-фикс B). */
-    private String currentStateOf(com.opcproxy.persistence.entity.OpcDaConnection c) {
+
+    /** Fix D: истина — БД (config-слушатели работают после коммита). */
+    private boolean isDisabledByConfig(Long id) {
+        return connectionRepository.findById(id)
+                .map(c -> !Boolean.TRUE.equals(c.getEnabled()))
+                .orElse(true);
+    }
+
+    private String currentStateOf(OpcDaConnection c) {
         if (!Boolean.TRUE.equals(c.getEnabled())) return "DISABLED";
         return connectionManager.getReportedState(c.getId()).name();
     }
+
     /** Прямой вызов (резерв для UI/REST). */
     public void publishStatus(Long connectionId, String statusText) { publish(connectionId, statusText); }
 
@@ -126,16 +141,24 @@ public class ServerStatusOpcUaService {
         if (id == null || namespace == null) return;
         var node = (UaVariableNode) namespace.getNodeManager().getNode(id).orElse(null);
         if (node == null) return;
+        // Fix F: дедуп подряд идущих одинаковых статусов
+        if (status.equals(lastPublished.get(connectionId))) return;
+        lastPublished.put(connectionId, status);
         StatusCode sc = switch (status) {
             case "CONNECTED" -> StatusCode.GOOD;
             case "CONNECTING", "RECONNECTING" -> new StatusCode(0x4000_0000L);
             default -> new StatusCode(0x8000_0000L);
         };
         node.setValue(new DataValue(new Variant(status), sc, new DateTime(Instant.now())));
+        // Доказательство T-16/T-17 прямо в логе — артефакт отчёта приёмки (§9)
+        log.info("OPC UA ServerStatus[{}] = {}", connectionId, status);
     }
 
     private void removeStatusNode(Long connectionId) {
         NodeId id = statusNodeIds.remove(connectionId);
+        // D3: без очистки дедуп заглушит начальное значение ПЕРЕСОЗДАННОГО узла
+        // (удалили id=5 -> создали новый id=5 -> publish(DISCONNECTED) был бы пропущен)
+        lastPublished.remove(connectionId);
         if (id == null || namespace == null) return;
         var node = namespace.getNodeManager().getNode(id).orElse(null);
         if (node == null) return;

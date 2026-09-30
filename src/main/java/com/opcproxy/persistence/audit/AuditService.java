@@ -32,7 +32,7 @@ public class AuditService {
         try {
             AuditLog auditLog = new AuditLog();
             auditLog.setTimestamp(LocalDateTime.now());
-            auditLog.setActor(getCurrentUsername());
+            auditLog.setActor(event.actor() != null ? event.actor() : getCurrentUsername());
             auditLog.setAction(event.action());
             auditLog.setEntityType(event.entityType());
             auditLog.setEntityId(event.entityId());

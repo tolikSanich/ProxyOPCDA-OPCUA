@@ -46,7 +46,8 @@ public class CertificateService {
     private final SystemSettingRepository settingRepository;
     private final AuditService auditService;
     private final UaCertificateManager uaCertificateManager;
-
+    /** Дефолт: сертификат в корне pki/. Кастомные — с префиксом "own/". */
+    public static final String DEFAULT_ACTIVE = "server.der";
     @Getter
     @Value("${app.opcua.pki-dir:pki}")
     private String pkiDir;
@@ -267,10 +268,17 @@ public class CertificateService {
                 "UPLOAD",
                 null,
                 folder + ":" + fileName + " (CN: " + info.cn() + ")"
-        ));
+        , currentActor()));
         log.info("Certificate uploaded: {} -> {}/{}", fileName, folder, info.cn());
 
         return info;
+    }
+    // AuditInterceptor — во все три publishEvent добавить пятым аргументом currentActor():
+    private String currentActor() {
+        var auth = org.springframework.security.core.context.SecurityContextHolder
+                .getContext().getAuthentication();
+        return (auth != null && auth.isAuthenticated()
+                && !"anonymousUser".equals(auth.getName())) ? auth.getName() : "system";
     }
 
     /**
@@ -285,17 +293,65 @@ public class CertificateService {
 
         // Нельзя удалить активный сертификат сервера
         String activeCert = getActiveCertificateFileName();
-        if ("own".equals(folder) && fileName.equals(activeCert)) {
-            throw new IllegalArgumentException("Нельзя удалить активный сертификат сервера");
+        if ("own".equals(folder) && fileName.equals(getActiveOwnFileName().orElse(""))) {
+            throw new IllegalArgumentException(
+                    "Нельзя удалить активный сертификат сервера (сначала сбросьте активный)");
         }
 
         Files.delete(file);
         auditService.handleAuditEvent(new AuditEvent(
                 null, "Certificate", "DELETE", null, folder + ":" + fileName
-        ));
+        ,currentActor()));
         log.info("Certificate deleted: {}/{}", folder, fileName);
     }
+    /**
+     * P1-4: активный сертификат (относительный путь от pki/): "" -> дефолт,
+     * "own/<file>" -> из хранилища вкладки «Сертификаты». Читает UaCertificateManager.
+     */
+    public String getActiveCertificateFileName() {
+        return settingRepository.findById(UaCertificateManager.ACTIVE_CERT_SETTING)
+                .map(SystemSetting::getValue)
+                .filter(v -> v != null && !v.isBlank())
+                .orElse(DEFAULT_ACTIVE);
+    }
 
+    /** Имя файла в pki/own/, если активный именно оттуда (подсветка в комбобоксе UI). */
+    public java.util.Optional<String> getActiveOwnFileName() {
+        String active = getActiveCertificateFileName();
+        return active.startsWith("own/")
+                ? java.util.Optional.of(active.substring("own/".length()))
+                : java.util.Optional.empty();
+    }
+
+    /** Сделать активным сертификат из pki/own/ (применяется при перезапуске приложения). */
+    @Transactional
+    public void setActiveOwnCertificate(String fileNameInOwn) {
+        saveActivePath("own/" + fileNameInOwn,
+                "own/" + fileNameInOwn + " (после рестарта)");
+    }
+
+    /** Сбросить активный на дефолт pki/server.der. */
+    @Transactional
+    public void resetActiveToDefault() {
+        saveActivePath("", DEFAULT_ACTIVE + " (по умолчанию)");
+    }
+
+    private void saveActivePath(String relPath, String humanReadable) {
+        SystemSetting setting = settingRepository
+                .findById(UaCertificateManager.ACTIVE_CERT_SETTING)
+                .orElseGet(() -> {
+                    SystemSetting s = new SystemSetting();
+                    s.setKey(UaCertificateManager.ACTIVE_CERT_SETTING);
+                    return s;
+                });
+        setting.setValue(relPath);
+        settingRepository.save(setting);
+
+        auditService.handleAuditEvent(new AuditEvent(
+                null, "Certificate", "UPDATE", null,
+                "Активный сертификат: " + humanReadable,currentActor()));
+        log.info("Активный сертификат -> {} (применится при перезапуске приложения)", humanReadable);
+    }
     /**
      * Переместить сертификат из rejected в trusted (принять).
      */
@@ -313,7 +369,7 @@ public class CertificateService {
 
         auditService.handleAuditEvent(new AuditEvent(
                 null, "Certificate", "ACCEPT", "rejected", "trusted:" + fileName
-        ));
+        ,currentActor()));
         log.info("Certificate accepted: {} -> trusted", fileName);
     }
 
@@ -344,55 +400,32 @@ public class CertificateService {
         );
 
         // Сохранение в DER (для Milo CertificateStore)
-        CertificateGenerator.saveCertificateDer(result.certificate(), ownDir.resolve("server.der").toFile());
+            CertificateGenerator.saveCertificateDer(result.certificate(), ownDir.resolve("server.der").toFile());
 
         // Сохранение в PKCS12 (для CertificateStore.Entry)
         CertificateGenerator.saveKeyStorePfx(
                 result.keyPair(),
                 result.certificate(),
                 ownDir.resolve("server.pfx").toFile(),
-                keystorePassword
-        );
+                keystorePassword);
+        // P1-4: новый сертификат СРАЗУ становится активным в конфигурации —
+        // UaCertificateManager подхватит его при следующем (ре)старте приложения
+        // (Settings -> Restart, режим inproc). Раньше ключ никто не читал.
+        setActiveOwnCertificate("server.der");
 
         // Перезагрузить сертификат в UaCertificateManager
-        uaCertificateManager.ensureCertificate();
-
         CertificateInfo info = parseCertificate(ownDir.resolve("server.der"));
-
         auditService.handleAuditEvent(new AuditEvent(
-                null, "Certificate", "CREATE", null, "self-signed:" + info.cn()
-        ));
+                null, "Certificate",
+                "CREATE",
+                null,
+                "self-signed:" +
+                info.cn(),currentActor()));
 
-        log.info("Self-signed certificate created successfully: {}", info.cn());
+        log.info("Self-signed certificate created and ACTIVATED (pending restart): {}", info.cn());
         return info;
     }
 
-    /**
-     * Получить имя активного сертификата сервера из БД.
-     */
-    public String getActiveCertificateFileName() {
-        return settingRepository.findById("opcua.certificatePath")
-                .map(SystemSetting::getValue)
-                .orElse("server.der");
-    }
 
-    /**
-     * Установить активный сертификат сервера.
-     */
-    @Transactional
-    public void setActiveCertificate(String fileName) {
-        SystemSetting setting = settingRepository.findById("opcua.certificatePath")
-                .orElseGet(() -> {
-                    SystemSetting s = new SystemSetting();
-                    s.setKey("opcua.certificatePath");
-                    return s;
-                });
-        setting.setValue(fileName);
-        settingRepository.save(setting);
 
-        auditService.handleAuditEvent(new AuditEvent(
-                null, "Certificate", "UPDATE", null, "Active certificate set to: " + fileName
-        ));
-        log.info("Active certificate set to: {}", fileName);
-    }
 }

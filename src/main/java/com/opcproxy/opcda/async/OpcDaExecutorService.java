@@ -74,16 +74,18 @@ public class OpcDaExecutorService {
             log.debug("[async:{}] finished for connection {}", opName, connectionId);
         });
 
-        // Логический таймаут: развязывает вызывающего; физический — rpc.socketTimeout.
-        ScheduledFuture<?> timeout = timeoutScheduler.schedule(() -> {
-            self.get().completeExceptionally(new TimeoutException(
-                    "Операция '" + opName + "' превысила " + operationTimeoutMs + " мс"));
-        }, operationTimeoutMs, TimeUnit.MILLISECONDS);
-        future.whenComplete((r, t) -> timeout.cancel(false));
+        // БАГ-РЕВИЗИЯ: таймаут обрывал browse/автоимпорт на 20-й секунде.
+        // Теперь — ТОЛЬКО для эксклюзивных connect/test/reconnect (ТЗ §11.9).
+        if (exclusive) {
+            ScheduledFuture<?> timeout = timeoutScheduler.schedule(() ->
+                            self.get().completeExceptionally(new TimeoutException(
+                                    "Операция '" + opName + "' превысила " + operationTimeoutMs + " мс")),
+                    operationTimeoutMs, TimeUnit.MILLISECONDS);
+            future.whenComplete((r, t) -> timeout.cancel(false));
+        }
 
         executor.execute(() -> {
             long start = System.currentTimeMillis();
-//            long start = 1;
             log.debug("[async:{}] started for connection {}", opName, connectionId);
             try {
                 self.get().complete(task.get());

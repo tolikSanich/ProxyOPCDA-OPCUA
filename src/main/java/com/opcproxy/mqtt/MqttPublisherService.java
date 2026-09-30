@@ -42,6 +42,12 @@ public class MqttPublisherService implements MqttCallbackExtended {
     private final MqttProperties props;
     private final TagRepository tagRepository;
     private final MqttMetrics metrics;
+    // --- новые поля класса ---
+    private final MqttSettingsApplier settingsApplier;
+    /** Монополия на жизненный цикл Paho-клиента: connect/restart/watchdog/shutdown. */
+    private final Object clientMutex = new Object();
+    /** Защита от параллельных попыток коннекта (кнопка Save + watchdog). */
+    private volatile boolean connecting = false;
 
     private record BufferedMessage(String topic, byte[] payload, int qos, boolean retained) {}
 
@@ -53,7 +59,11 @@ public class MqttPublisherService implements MqttCallbackExtended {
 
     /** Снапшот настроек публикации: tagId -> TagConf. */
     private record TagConf(String name, boolean publish, Double deadband, boolean enabled, String mqttTopicOverride) {}
-    private final Map<Long, TagConf> tagConfigs = new ConcurrentHashMap<>();
+    /** Снапшот настроек публикации: tagId -> TagConf.
+     *  D4-фикс: volatile-ссылка, подменяемая ЦЕЛИКОМ. Раньше clear()+putAll()
+     *  оставляли окно, в котором onTagValueUpdated видел пустую карту и молча
+     *  терял сообщения (фрагмент этого фикса ошибочно попал в ServerStatusOpcUaService). */
+    private volatile Map<Long, TagConf> tagConfigs = new ConcurrentHashMap<>();
 
     /** Последнее опубликованное числовое значение (для deadband). */
     private final Map<Long, Double> lastPublishedNumeric = new ConcurrentHashMap<>();
@@ -62,64 +72,141 @@ public class MqttPublisherService implements MqttCallbackExtended {
     private MqttClient client;
 
     public MqttPublisherService(MqttProperties props, TagRepository tagRepository,
-                                TagRegistry tagRegistry, MqttMetrics metrics) {
+                                TagRegistry tagRegistry, MqttMetrics metrics,
+                                MqttSettingsApplier settingsApplier) {
         this.props = props;
         this.tagRepository = tagRepository;
         this.metrics = metrics;
+        this.settingsApplier = settingsApplier;
+        // Ёмкость outbox фиксируется на время жизни бина: переконфигурация
+        // bufferCapacity меняет метрику/поведение новых сообщений, но не
+        // пересоздаёт очередь (документированное ограничение варианта 1).
         this.outbox = new ArrayBlockingQueue<>(props.getBufferCapacity());
     }
 
-    @PreDestroy
-    public void shutdown() {
-        running = false;
-        if (client != null && client.isConnected()) {
-            try {
-                client.disconnect();
-                client.close();
-                log.info("MQTT client disconnected on shutdown");
-            } catch (MqttException e) {
-                log.warn("Error disconnecting MQTT on shutdown: {}", e.getMessage());
-            }
-        }
-    }
 
     // ------------------------------------------------------------------
     // Жизненный цикл
     // ------------------------------------------------------------------
     @EventListener(ApplicationReadyEvent.class)
     public void start() {
+        // P0-1: БД поверх yml ДО решения о запуске
+        settingsApplier.loadFromDb();
         if (!props.isEnabled()) {
             log.info("MQTT publisher disabled (mqtt.enabled=false)");
             return;
         }
-
         metrics.updateBufferCapacity(props.getBufferCapacity());
+        // Первый коннект — в фоновом ВТ (возвращаем закомментированный вызов,
+        // но без блокировки): слушатели ApplicationReady идут последовательно в main,
+        // блокировка на connect (до 10 с при лежащем брокере) тормозила старт OPC UA.
+        // Watchdog ensureConnected() остаётся страховкой (первый тик — сразу после старта).
+        Thread.ofVirtual().name("mqtt-initial-connect").start(this::connectClient);
+    }
+    /**
+     * Единица подключения: создать Paho-клиент по ТЕКУЩИМ props и подключиться.
+     * Ошибка первичного коннекта не пробрасывается: клиент закрывается,
+     * this.client остаётся null — watchdog ensureConnected() будет ретраить.
+     */
+    private void connectClient() {
+        synchronized (clientMutex) {
+            if (client != null && client.isConnected()) return;
+            connecting = true;
+            MqttClient newClient = null;
+            try {
+                newClient = new MqttClient(props.getBroker(), props.getClientId(),
+                        new MemoryPersistence());
+                newClient.setCallback(this);
 
-        try {
-            client = new MqttClient(props.getBroker(), props.getClientId(), new MemoryPersistence());
-            client.setCallback(this);
-
-            MqttConnectOptions opts = new MqttConnectOptions();
-            opts.setAutomaticReconnect(true);
-            opts.setCleanSession(true);
-            opts.setConnectionTimeout(10);
-            opts.setKeepAliveInterval(60);
-
-            if (props.getUsername() != null && !props.getUsername().isBlank()) {
-                opts.setUserName(props.getUsername());
-                opts.setPassword(props.getPassword() != null
-                        ? props.getPassword().toCharArray() : new char[0]);
+                MqttConnectOptions opts = new MqttConnectOptions();
+                opts.setAutomaticReconnect(true);   // ретраи ПОСЛЕ первого успеха
+                opts.setCleanSession(true);
+                opts.setConnectionTimeout(10);
+                opts.setKeepAliveInterval(60);
+                if (props.getUsername() != null && !props.getUsername().isBlank()) {
+                    opts.setUserName(props.getUsername());
+                    opts.setPassword(props.getPassword() != null
+                            ? props.getPassword().toCharArray() : new char[0]);
+                }
+                newClient.connect(opts);
+                this.client = newClient;
+                log.info("MQTT publisher connected to {} as '{}', base topic '{}'",
+                        props.getBroker(), props.getClientId(), props.getBaseTopic());
+            } catch (Exception e) {
+                log.warn("MQTT broker {} недоступен ({}), повторит watchdog",
+                        props.getBroker(), e.getMessage());
+                closeQuietly(newClient);
+                this.client = null;
+            } finally {
+                connecting = false;
             }
-
-            client.connect(opts);
-            log.info("MQTT publisher connected to {} as '{}', base topic '{}'",
-                    props.getBroker(), props.getClientId(), props.getBaseTopic());
-        } catch (Exception e) {
-            log.warn("MQTT broker {} unavailable ({}), automatic reconnect will retry",
-                    props.getBroker(), e.getMessage());
         }
+    }
 
-        refreshTagConfigs();
+    /**
+     * ТЗ §5.8 «переподключение брокера»: применить новые настройки НЕМЕДЛЕННО.
+     * Paho после ручного disconnect() НЕ возобновляет automaticReconnect —
+     * поэтому клиент пересоздаётся целиком (подхватятся и broker, и clientId).
+     * Пакет в batchBuffer переживает рестарт; недоставленное уходит в outbox.
+     */
+    public void restartClient() {
+        Thread.ofVirtual().name("mqtt-restart").start(() -> {
+            synchronized (clientMutex) {
+                stopClientLocked();
+            }
+            if (props.isEnabled()) {
+                metrics.updateBufferCapacity(props.getBufferCapacity());
+                connectClient();
+            }
+        });
+    }
+
+    /** Сторож первичного коннекта (P0-1, дефект №2): Paho auto-reconnect не
+     *  работает, если НЕ БЫЛО ни одного успешного connect(). Без этого тика
+     *  брокер, лежавший при старте приложения, означал бы мёртвую публикацию
+     *  до рестарта. Заодно корректно гасит клиент при enabled=false из UI. */
+    @Scheduled(fixedDelayString = "${app.mqtt.watchdog-interval-ms:10000}")
+    public void ensureConnected() {
+        if (!props.isEnabled()) {
+            if (client != null) {
+                synchronized (clientMutex) { stopClientLocked(); }
+            }
+            return;
+        }
+        if (connecting) return;
+        if (client == null || !client.isConnected()) {
+            // P1-6: connectClient() блокируется до 10 c — уводим в ВТ,
+            // scheduling-поток (пул = 1) не должен стоять в connect()
+            Thread.ofVirtual().name("mqtt-watchdog-connect").start(this::connectClient);
+        }
+    }
+
+    /** Полный останов клиента под clientMutex (disconnect + close + null). */
+    private void stopClientLocked() {
+        MqttClient c = this.client;
+        this.client = null;
+        if (c != null) {
+            try {
+                if (c.isConnected()) c.disconnect();
+            } catch (MqttException e) {
+                log.debug("MQTT disconnect на остановке: {}", e.getMessage());
+            }
+            closeQuietly(c);
+        }
+    }
+
+    private void closeQuietly(MqttClient c) {
+        if (c == null) return;
+        try { c.close(); } catch (Exception ignore) { /* уже закрыт */ }
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        running = false;
+        synchronized (clientMutex) {
+            stopClientLocked();
+        }
+        log.info("MQTT publisher остановлен");
     }
 
     // ------------------------------------------------------------------
@@ -127,13 +214,11 @@ public class MqttPublisherService implements MqttCallbackExtended {
     // ------------------------------------------------------------------
     @EventListener
     public void onTagValueUpdated(TagValueUpdatedEvent event) {
-        if (!props.isEnabled()) {
-            return;
-        }
-
+        if (!props.isEnabled()) return;
         try {
             Long tagId = event.getTagId();
-            TagConf conf = tagConfigs.get(tagId);
+            Map<Long, TagConf> confs = this.tagConfigs;      // D4: один согласованный снимок
+            TagConf conf = confs.get(tagId);
             if (conf == null || !conf.publish() || !conf.enabled()) return;
 
             Object value = event.getValue();
@@ -179,56 +264,38 @@ public class MqttPublisherService implements MqttCallbackExtended {
     public boolean isConnected() {
         return client != null && client.isConnected();
     }
+
     // ------------------------------------------------------------------
     // Batch-публикация (ТЗ §5.6, оптимизация Этапа 1)
     // ------------------------------------------------------------------
     @Scheduled(fixedDelayString = "${app.mqtt.batch-interval-ms:100}")
     public void publishBatch() {
-        if (!props.isEnabled() || batchBuffer.isEmpty()) {
-            return;
-        }
-
-        // Если нет соединения — не пытаемся публиковать, ждём реконнекта
-        if (client == null || !client.isConnected()) {
-            return;
-        }
+        if (!props.isEnabled() || batchBuffer.isEmpty()) return;
+        MqttClient c = this.client;                    // рестарт может занулить поле
+        if (c == null || !c.isConnected()) return;     // между проверкой и publish
 
         List<BufferedMessage> batch = new ArrayList<>();
         batchBuffer.drainTo(batch, props.getBatchSize());
-
-        if (batch.isEmpty()) {
-            return;
-        }
+        if (batch.isEmpty()) return;
 
         long startTime = System.currentTimeMillis();
-        int successCount = 0;
-        int errorCount = 0;
-
+        int successCount = 0, errorCount = 0;
         for (BufferedMessage msg : batch) {
             try {
-                client.publish(msg.topic(), toMqtt(msg));
+                c.publish(msg.topic(), toMqtt(msg));
                 successCount++;
                 metrics.recordPublishSuccess();
             } catch (Exception e) {
                 errorCount++;
                 metrics.recordPublishError();
-                // Возвращаем в outbox для повторной отправки после реконнекта
-                if (!outbox.offer(msg)) {
-                    outbox.poll();   // discard oldest при переполнении outbox
-                    outbox.offer(msg);
-                }
+                if (!outbox.offer(msg)) { outbox.poll(); outbox.offer(msg); }
                 log.debug("MQTT publish failed for topic {}: {}", msg.topic(), e.getMessage());
             }
         }
-
-        long duration = System.currentTimeMillis() - startTime;
         if (successCount > 0 || errorCount > 0) {
-            metrics.recordPublishLatency(duration);
+            metrics.recordPublishLatency(System.currentTimeMillis() - startTime);
             metrics.updateLastPublishTimestamp();
-            log.debug("MQTT batch: published {} messages in {} ms (errors: {})",
-                    successCount, duration, errorCount);
         }
-
         metrics.updateBufferSize(batchBuffer.size());
     }
 
@@ -253,8 +320,7 @@ public class MqttPublisherService implements MqttCallbackExtended {
                         t.getMqttTopicOverride() // <-- ДОБАВИТЬ
                 ));
             }
-            tagConfigs.clear();
-            tagConfigs.putAll(newConfigs);
+            this.tagConfigs = newConfigs;   // D4: атомарная подмена ссылки
             log.debug("MQTT tag-configs refreshed: {} tags", newConfigs.size());
         } catch (Exception e) {
             log.debug("MQTT tag-config refresh failed: {}", e.getMessage());
@@ -273,21 +339,19 @@ public class MqttPublisherService implements MqttCallbackExtended {
     @Override
     public void connectComplete(boolean reconnect, String serverURI) {
         log.info("MQTT connectComplete (reconnect={}) to {}", reconnect, serverURI);
-        if (!reconnect) {
-            return;   // при первом старте outbox пуст
-        }
-        // Дренаж outbox'а после восстановления связи
+        if (!reconnect) return;               // при первом старте outbox пуст
+        MqttClient c = this.client;           // ФИКС: рестарт клиента может занулить поле
+        if (c == null) return;
         int drained = 0;
         BufferedMessage msg;
         while ((msg = outbox.poll()) != null) {
             try {
-                if (client != null && client.isConnected()) {
-                    client.publish(msg.topic(), toMqtt(msg));
+                if (c.isConnected()) {
+                    c.publish(msg.topic(), toMqtt(msg));
                     drained++;
                     metrics.recordPublishSuccess();
                 } else {
-                    // Соединение снова порвалось — возвращаем в outbox и выходим
-                    outbox.offer(msg);
+                    outbox.offer(msg);        // связь снова порвалась — вернуть и выйти
                     break;
                 }
             } catch (Exception e) {
@@ -296,9 +360,7 @@ public class MqttPublisherService implements MqttCallbackExtended {
                 break;
             }
         }
-        if (drained > 0) {
-            log.info("MQTT outbox drained: {} messages after reconnect", drained);
-        }
+        if (drained > 0) log.info("MQTT outbox drained: {} messages after reconnect", drained);
         metrics.updateBufferSize(batchBuffer.size() + outbox.size());
     }
 

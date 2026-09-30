@@ -1,7 +1,9 @@
 spring:
   application:
     name: OPC-DA-UA-Proxy
-
+  threads:
+    virtual:
+      enabled: true   # Tomcat/@Async/@Scheduled на ВТ; scheduling-потоки больше не блокируют друг друга
 
   # Database Configuration (PostgreSQL 17)
   datasource:
@@ -67,13 +69,15 @@ app:
     default-sampling-interval-ms: 500
     # НОВЫЕ НАСТРОЙКИ (по подобию arOPC)
     allow-anonymous: true         # Разрешить анонимный доступ
-    username: ""                  # Логин (если анонимный отключён)
-    password: ""                  # Пароль (если анонимный отключён)
+    # P1-5: имена ключей приведены к полям OpcUaConfig (username/password)
+    username: ${OPCUA_USERNAME:}     # логин UA-аутентификации (прод — через env)
+    password: ${OPCUA_PASSWORD:}     # НЕ хранить пароль в yml в проде
     root-node-name: "Configuration"  # Название корневого узла
     certificate-path: ""          # Путь к сертификату (опционально)
     privateKey-path: ""           # Путь к приватному ключу (опционально)
 
   mqtt:
+    watchdog-interval-ms: ${MQTT_WATCHDOG_INTERVAL_MS:10000}  # P0-1: ретрай первичного коннекта
     enabled: ${MQTT_ENABLED:true}
     broker: ${MQTT_BROKER:tcp://localhost:1883}
     client-id: ${MQTT_CLIENT_ID:opc-da-ua-proxy}
@@ -107,7 +111,8 @@ app:
       prog-id-prefixes: "OPC.,InSAT.,arOPC.,opcserversim.,Matrikon.,Kepware."   # только для WMI
       wmi-timeout-ms: 10000
       registry-timeout-ms: 5000        # зарезервирован до подтверждения IJIWinReg
-
+  restart:
+    mode: inproc    # DEV/IDE. inproc ПРОД-шаблон: exit + NSSM (см. §10.3 ТЗ)
 server:
   port: 8080
 
@@ -115,10 +120,16 @@ logging:
   level:
     root: WARN
     com.opcproxy.mqtt: WARN
-    com.opcproxy.opcda: DEBUG
-    com.opcproxy.opcua: WARN
+    com.opcproxy.opcda: INFO
+    com.opcproxy.opcua: INFO
     org.eclipse.milo: WARN
     org.jinterop: WARN      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
     rpc: WARN              # низкоуровневый RPC-транспорт
     org.jinterop.dcom.core.JISession: ERROR   # prepareForReleaseRef WARN-шум при destroy сессий
     org.jinterop.dcom.core.PingObject: OFF
+    org.openscada.opc.lib.da.AccessBase: ERROR
+    # ===== ВРЕМЕННО: шум недоступных DCOM/брокера. Удалить блок после стабилизации стенда =====
+    com.opcproxy.opcda.OpcDaClient: OFF            # WARN «Failed to connect» на каждом backoff-ретрае
+    org.openscada.opc.lib.da.Server: ERROR         # INFO «Socket timeout/Failed to connect/Destroying session»
+    org.openscada: ERROR
+    com.opcproxy.mqtt.MqttPublisherService: ERROR  # WARN «брокер недоступен» каждые 10 c (если брокера нет)

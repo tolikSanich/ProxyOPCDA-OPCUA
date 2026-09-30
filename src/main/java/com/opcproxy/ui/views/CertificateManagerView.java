@@ -43,6 +43,8 @@ public class CertificateManagerView extends VerticalLayout {
     private final Tabs tabs = new Tabs();
     private final VerticalLayout content = new VerticalLayout();
 
+    private boolean suppressActiveChange = false;
+
     // Own certificates
     private final ComboBox<CertificateInfo> ownCertBox = new ComboBox<>("Активный сертификат сервера");
     private final Button createCertButton = new Button("Создать сертификат", new Icon(VaadinIcon.PLUS));
@@ -103,9 +105,11 @@ public class CertificateManagerView extends VerticalLayout {
         ownCertBox.setWidth("400px");
         ownCertBox.addValueChangeListener(e -> {
             if (e.getValue() != null) {
-                certificateService.setActiveCertificate(e.getValue().fileName());
-                Notification.show("Активный сертификат изменён: " + e.getValue().cn(),
-                        3000, Notification.Position.BOTTOM_END);
+                certificateService.setActiveOwnCertificate(e.getValue().fileName());
+                Notification.show("Активный: " + e.getValue().cn()
+                                + " — применится после перезапуска приложения",
+                        4000, Notification.Position.BOTTOM_END);
+                refreshActiveInfo();   // подпись ниже обновится при следующем открытии вкладки
             }
         });
 
@@ -115,45 +119,71 @@ public class CertificateManagerView extends VerticalLayout {
         refreshOwnButton.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
         refreshOwnButton.addClickListener(e -> loadOwnCertificates());
 
-        HorizontalLayout controls = new HorizontalLayout(ownCertBox, createCertButton, refreshOwnButton);
+        // P1-4: сброс на дефолт — активный по умолчанию лежит в корне pki/,
+        // в own/ его нет, поэтому отдельная кнопка, а не пункт комбобокса
+        Button resetActive = new Button("Сбросить на pki/server.der", new Icon(VaadinIcon.UNLINK));
+        resetActive.addThemeVariants(ButtonVariant.LUMO_TERTIARY, ButtonVariant.LUMO_SMALL);
+        resetActive.addClickListener(e -> {
+            certificateService.resetActiveToDefault();
+            loadOwnCertificates();
+            Notification.show("Активный сертификат сброшен на pki/server.der "
+                            + "— применится после перезапуска приложения",
+                    4000, Notification.Position.BOTTOM_END);
+        });
+
+        HorizontalLayout controls = new HorizontalLayout(ownCertBox, createCertButton,
+                refreshOwnButton, resetActive);
         controls.setAlignItems(FlexComponent.Alignment.END);
         controls.setWidthFull();
 
+        content.add(title, controls);
+        content.add(activeInfoDiv());   // P1-4: честная сводка «кто сейчас активный»
+    }
+
+    /** Сводка активного сертификата (значение читает и UaCertificateManager при старте). */
+    private Div activeInfoDiv() {
         Div currentInfo = new Div();
         currentInfo.addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Background.CONTRAST_5,
                 LumoUtility.BorderRadius.MEDIUM, LumoUtility.Margin.Top.MEDIUM);
-
         Span labelText = new Span("Текущий активный сертификат: ");
         labelText.addClassNames(LumoUtility.FontWeight.BOLD);
-        Span valueText = new Span(certificateService.getActiveCertificateFileName());
-        currentInfo.add(labelText, valueText);
+        Span valueText = new Span("pki/" + certificateService.getActiveCertificateFileName());
+        Span note = new Span("  (изменения применяются при перезапуске приложения — Settings → Restart)");
+        note.addClassNames(LumoUtility.FontSize.SMALL, LumoUtility.TextColor.SECONDARY);
+        currentInfo.add(labelText, valueText, note);
+        return currentInfo;
+    }
 
-        content.add(title, controls, currentInfo);
+    private void refreshActiveInfo() {
+        // Контент вкладки пересобирается при переключении — обновление происходит
+        // автоматически в showOwnCertificates(); метод оставлен как точка расширения.
     }
 
     private void loadOwnCertificates() {
         List<CertificateInfo> certs = certificateService.getOwnCertificates();
         ownCertBox.setItems(certs);
-
-        String active = certificateService.getActiveCertificateFileName();
-        certs.stream()
-                .filter(c -> c.fileName().equals(active))
-                .findFirst()
+        certificateService.getActiveOwnFileName()
+                .flatMap(active -> certs.stream()
+                        .filter(c -> c.fileName().equals(active)).findFirst())
                 .ifPresent(ownCertBox::setValue);
     }
 
     private void createCertificate() {
         ConfirmDialog dialog = new ConfirmDialog();
         dialog.setHeader("Создать self-signed сертификат");
-        dialog.setText("Будет создан новый self-signed сертификат для OPC UA-сервера. " +
-                "Старый сертификат будет заменён. Требуется перезапуск OPC UA-сервера.");
+        dialog.setText("Будет создан новый self-signed сертификат в pki/own/ и назначен АКТИВНЫМ. "
+                + "Применяется при перезапуске приложения (Settings → Restart). "
+                + "Клиенты (UaExpert) должны будут заново доверять новому сертификату.");
         dialog.setConfirmText("Создать");
         dialog.setCancelable(true);
         dialog.addConfirmListener(e -> {
             try {
                 CertificateInfo cert = certificateService.createSelfSignedCertificate();
-                Notification.show("Сертификат создан: " + cert.cn(), 3000, Notification.Position.BOTTOM_END);
+                Notification.show("Сертификат создан и активирован (после рестарта): " + cert.cn(),
+                        4000, Notification.Position.BOTTOM_END);
                 loadOwnCertificates();
+                content.removeAll();
+                showOwnCertificates();   // перерисовать сводку активного
             } catch (Exception ex) {
                 Notification.show("Ошибка создания сертификата: " + ex.getMessage(),
                         5000, Notification.Position.MIDDLE);
@@ -162,6 +192,9 @@ public class CertificateManagerView extends VerticalLayout {
         });
         dialog.open();
     }
+
+
+
 
     // ==================== TRUSTED CERTIFICATES ====================
     private void showTrustedCertificates() {

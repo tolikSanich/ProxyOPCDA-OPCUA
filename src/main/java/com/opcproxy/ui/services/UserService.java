@@ -64,7 +64,12 @@ public class UserService {
         log.info("User saved: {} (role={})", saved.getUsername(), saved.getRole());
         return saved;
     }
-
+    /** P1-2: нужна ли принудительная смена пароля (UserSeeder ставит флаг admin'у). */
+    public boolean needsPasswordChange(String username) {
+        return userRepository.findByUsername(username)
+                .map(u -> Boolean.TRUE.equals(u.getForcePasswordChange()))
+                .orElse(false);
+    }
     @Transactional
     public void delete(Long id) {
         UserAccount user = userRepository.findById(id)

@@ -30,6 +30,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @RequiredArgsConstructor
 public class CalcEngineService {
 
+    private static final long CACHE_TTL_MS = 5_000;
+    private volatile List<Tag> calcCache = List.of();
+    private volatile long cacheAt = 0;
+
     private final TagRepository tagRepository;
     private final TagRegistry tagRegistry;
     private final SpelCalcEngine engine;
@@ -42,6 +46,26 @@ public class CalcEngineService {
         Thread.ofVirtual().name("calc-engine").start(this::loop);
         log.info("CalcEngine started (virtual thread)");
     }
+    /** AFTER_COMMIT: инвалидация после коммита CRUD тегов (иначе можно перечитать старое). */
+    @org.springframework.transaction.event.TransactionalEventListener(
+            phase = org.springframework.transaction.event.TransactionPhase.AFTER_COMMIT,
+            fallbackExecution = true)
+    public void onTagConfigChanged(com.opcproxy.opcda.async.TagConfigChangedEvent e) {
+        cacheAt = 0;
+    }
+
+    private List<Tag> calcTags() {
+        long now = System.currentTimeMillis();
+        if (cacheAt == 0 || now - cacheAt > CACHE_TTL_MS) {
+            calcCache = tagRepository.findAll().stream()
+                    .filter(t -> t.getSourceType() == SourceType.CALC)
+                    .filter(t -> Boolean.TRUE.equals(t.getEnabled()))
+                    .filter(t -> t.getExpression() != null && !t.getExpression().isBlank())
+                    .toList();
+            cacheAt = now;
+        }
+        return calcCache;
+    }
 
     @PreDestroy
     public void stop() {
@@ -52,11 +76,7 @@ public class CalcEngineService {
         while (running.get()) {
             long nextDue = Long.MAX_VALUE;
             try {
-                List<Tag> calcTags = tagRepository.findAll().stream()
-                        .filter(t -> t.getSourceType() == SourceType.CALC)
-                        .filter(t -> Boolean.TRUE.equals(t.getEnabled()))
-                        .filter(t -> t.getExpression() != null && !t.getExpression().isBlank())
-                        .toList();
+                List<Tag> calcTags = calcTags();
 
                 long now = System.currentTimeMillis();
                 for (Tag tag : calcTags) {

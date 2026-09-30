@@ -52,6 +52,7 @@ public class OpcDaClient {
     private static final Pattern CLSID_PATTERN = Pattern.compile(
             "^\\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\}?$");
 
+
     /**
      * ItemID, которые не удалось подписать (ТЗ §5.2.8); перепроверяются по расписанию.
      */
@@ -61,6 +62,8 @@ public class OpcDaClient {
     private final Long connectionId;
     private final ConnectionCredentialsResolver credentialsResolver;
     private final TagRegistry tagRegistry;
+    /** Нужен ТОЛЬКО legacy-пути (null-резолвер): расшифровка ENC(...) из entity. */
+    private final PasswordCipher legacyCipher;
 
     private Server server;
     private Group group;
@@ -76,46 +79,32 @@ public class OpcDaClient {
         void accept(Long tagId, Object value, String quality, Instant timestamp);
     }
 
-    /**
-     * Совместимость: тестовый клиент без публикации событий.
-     */
+    /** Совместимость: тестовый клиент без публикации событий (legacy-креды). */
     public OpcDaClient(OpcDaConnection connectionConfig,
                        com.opcproxy.security.PasswordCipher passwordCipher,
                        TagRegistry tagRegistry) {
-        this(connectionConfig, tagRegistry, null, null);
+        this(connectionConfig, passwordCipher, tagRegistry, null, null);
     }
-    /**
-     * Основной конструктор (менеджер передаёт publisher — ТЗ §11.5.3).
-     */
-    public OpcDaClient(OpcDaConnection connectionConfig, PasswordCipher passwordCipher,
-                       TagRegistry tagRegistry,
-                       org.springframework.context.ApplicationEventPublisher publisher, ConnectionCredentialsResolver credentialsResolver) {
-        this.connectionConfig = connectionConfig;
-        this.connectionId = connectionConfig.getId();
-        this.credentialsResolver = credentialsResolver;
-        this.tagRegistry = tagRegistry;
-        this.publisher = publisher;
-    }
-    /** Совместимый конструктор (временно для мест, ещё не переведённых на резолвер):
-     *  legacy-креды читаются напрямую из entity, binding-механизм не задействован. */
 
-
-    /**
-     * Основной конструктор Этапа 1 (ТЗ 4.2 §3.2 «Интеграция»).
-     * @param credentialsResolver единая точка кредов (binding -> UserOpc -> legacy);
-     *                            null => legacy-поля entity (переходный период)
-     * @param publisher           публикация ConnectionStateChangedEvent; null => no-op
-     *                            (тестовый клиент из ConnectionTestService)
-     */
+    /** Основной конструктор Этапа 1 (ТЗ 4.2 §3.2): креды — через резолвер. */
     public OpcDaClient(OpcDaConnection connectionConfig,
                        TagRegistry tagRegistry,
                        ConnectionCredentialsResolver credentialsResolver,
                        org.springframework.context.ApplicationEventPublisher publisher) {
+        this(connectionConfig, null, tagRegistry, publisher, credentialsResolver);
+    }
+
+    /** Полный конструктор. legacyCipher — для null-резолвера (legacy-ветка). */
+    public OpcDaClient(OpcDaConnection connectionConfig, PasswordCipher passwordCipher,
+                       TagRegistry tagRegistry,
+                       org.springframework.context.ApplicationEventPublisher publisher,
+                       ConnectionCredentialsResolver credentialsResolver) {
         this.connectionConfig = connectionConfig;
         this.connectionId = connectionConfig.getId();
         this.credentialsResolver = credentialsResolver;
         this.tagRegistry = tagRegistry;
         this.publisher = publisher;
+        this.legacyCipher = passwordCipher;
     }
 
     /**
@@ -197,16 +186,23 @@ public class OpcDaClient {
                     connectionConfig.getName(),
                     credentialsResolver != null ? "resolver" : "legacy");
         } catch (Exception e) {
-            publishState(ConnectionState.CONNECTING, ConnectionState.DISCONNECTED,
-                    e.getMessage());
+            publishState(ConnectionState.CONNECTING, ConnectionState.DISCONNECTED, e.getMessage());
             cleanupScheduler();
             connected.set(false);
-            log.error("Failed to connect to OPC DA server: {}", connectionConfig.getName(), e);
+            // P0-5: стектрейс ERROR на КАЖДОЙ backoff-попытке — главный источник шума.
+            // Одна строка WARN + полный стектрейс только в DEBUG.
+            log.warn("Failed to connect to OPC DA server '{}': {} ({})",
+                    connectionConfig.getName(), e.getMessage(), e.getClass().getSimpleName());
+            log.debug("Failed to connect to OPC DA server (stack): {}", connectionConfig.getName(), e);
             throw e;
         }
     }
 
-    /** Переходный legacy-путь (null-резолвер): поля entity как есть. */
+    /**
+     * Переходный legacy-путь (null-резолвер): поля entity.
+     * ФИКС: ENC(...) теперь расшифровывается (раньше шифртекст уходил как пароль —
+     * вход всегда падал; комментарий в старом коде сам это помечал «НЕТ:»).
+     */
     private ConnectionCredentialsResolver.ResolvedCredentials legacyCredentials() {
         if (connectionConfig.getUsername() == null
                 || connectionConfig.getPasswordEncrypted() == null) {
@@ -214,9 +210,24 @@ public class OpcDaClient {
                     "Для подключения '" + connectionConfig.getName()
                             + "' не заданы учётные данные (legacy-поля пусты).");
         }
+        String stored = connectionConfig.getPasswordEncrypted();
+        boolean encrypted = stored.startsWith("ENC(") && stored.endsWith(")");
+        if (encrypted && legacyCipher == null) {
+            throw new IllegalStateException(
+                    "Для подключения '" + connectionConfig.getName()
+                            + "' legacy-пароль зашифрован, но PasswordCipher недоступен "
+                            + "(используйте конструктор с ConnectionCredentialsResolver).");
+        }
+        String plain = encrypted
+                ? legacyCipher.decrypt(stored)
+                : stored;   // plaintext-легаси: пройдёт как есть (PasswordMigrationRunner зашифрует)
+        if (!encrypted) {
+            log.warn("Connection '{}' хранит PLAINTEXT legacy-пароль (ENC-миграция pending)",
+                    connectionConfig.getName());
+        }
         return new ConnectionCredentialsResolver.ResolvedCredentials(
                 connectionConfig.getUsername(),
-                connectionConfig.getPasswordEncrypted(),   // уже ENC(...) — Server.connect() расшифрует? НЕТ:
+                plain,
                 connectionConfig.getDomain() != null ? connectionConfig.getDomain() : "",
                 ConnectionCredentialsResolver.CredentialSource.LEGACY, null);
     }
@@ -556,20 +567,28 @@ public class OpcDaClient {
         }
     }
 
+    /**
+     * P0-2-фикс B (T-17): RECONNECTING публикуем БЕЗУСЛОВНО — это единая точка
+     * «канал умер, менеджер поднимет backoff». Раньше событие уходило только
+     * если server.dispose() бросал исключение => при штатном dispose узел
+     * ServerStatus залипал в CONNECTED на весь backoff-цикл.
+     */
     public synchronized void markConnectionLost() {
         connected.set(false);
         errorCount.incrementAndGet();
         stopSubscription();
+        // Статус сначала, dispose после: даже зависший dispose не задержит
+        // публикацию честного RECONNECTING (И-03: DISABLED здесь невозможен —
+        // этот метод вызывается только по потере канала, не по Disable).
+        publishState(ConnectionState.CONNECTED, ConnectionState.RECONNECTING,
+                "Потеря DCOM-канала: теги переведены в Bad_NotConnected (T-26)");
         try {
             if (server != null) {
                 server.dispose();
             }
         } catch (Exception ex) {
             log.debug("Dispose after failure: {}", ex.getMessage());
-            publishState(ConnectionState.CONNECTED, ConnectionState.RECONNECTING,
-                    String.valueOf(ex.getMessage()));
         }
-
     }
 
     public boolean isConnected() {
