@@ -25,7 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * MQTT-публикатор значений тегов (ТЗ §5.5, §5.6).
- *
+ * <p>
  * Особенности реализации Этапа 1:
  * - Batch-публикация: события складываются в batchBuffer, отправляются пачками по расписанию.
  * - Deadband-фильтрация для числовых значений.
@@ -44,28 +44,45 @@ public class MqttPublisherService implements MqttCallbackExtended {
     private final MqttMetrics metrics;
     // --- новые поля класса ---
     private final MqttSettingsApplier settingsApplier;
-    /** Монополия на жизненный цикл Paho-клиента: connect/restart/watchdog/shutdown. */
+    /**
+     * Монополия на жизненный цикл Paho-клиента: connect/restart/watchdog/shutdown.
+     */
     private final Object clientMutex = new Object();
-    /** Защита от параллельных попыток коннекта (кнопка Save + watchdog). */
+    /**
+     * Защита от параллельных попыток коннекта (кнопка Save + watchdog).
+     */
     private volatile boolean connecting = false;
 
-    private record BufferedMessage(String topic, byte[] payload, int qos, boolean retained) {}
+    private record BufferedMessage(String topic, byte[] payload, int qos, boolean retained) {
+    }
 
-    /** Буфер для batch-публикации (сообщения ждут отправки по расписанию). */
-    private final ArrayBlockingQueue<BufferedMessage> batchBuffer = new ArrayBlockingQueue<>(5000);
+    /**
+     * Буфер для batch-публикации (сообщения ждут отправки по расписанию).
+     */
+    private final ArrayBlockingQueue<BufferedMessage> batchBuffer;
 
-    /** Outbox для повторной отправки после реконнекта (при обрыве связи). */
+    /**
+     * Outbox для повторной отправки после реконнекта (при обрыве связи).
+     */
     private final ArrayBlockingQueue<BufferedMessage> outbox;
 
-    /** Снапшот настроек публикации: tagId -> TagConf. */
-    private record TagConf(String name, boolean publish, Double deadband, boolean enabled, String mqttTopicOverride) {}
-    /** Снапшот настроек публикации: tagId -> TagConf.
-     *  D4-фикс: volatile-ссылка, подменяемая ЦЕЛИКОМ. Раньше clear()+putAll()
-     *  оставляли окно, в котором onTagValueUpdated видел пустую карту и молча
-     *  терял сообщения (фрагмент этого фикса ошибочно попал в ServerStatusOpcUaService). */
+    /**
+     * Снапшот настроек публикации: tagId -> TagConf.
+     */
+    private record TagConf(String name, boolean publish, Double deadband, boolean enabled, String mqttTopicOverride) {
+    }
+
+    /**
+     * Снапшот настроек публикации: tagId -> TagConf.
+     * D4-фикс: volatile-ссылка, подменяемая ЦЕЛИКОМ. Раньше clear()+putAll()
+     * оставляли окно, в котором onTagValueUpdated видел пустую карту и молча
+     * терял сообщения (фрагмент этого фикса ошибочно попал в ServerStatusOpcUaService).
+     */
     private volatile Map<Long, TagConf> tagConfigs = new ConcurrentHashMap<>();
 
-    /** Последнее опубликованное числовое значение (для deadband). */
+    /**
+     * Последнее опубликованное числовое значение (для deadband).
+     */
     private final Map<Long, Double> lastPublishedNumeric = new ConcurrentHashMap<>();
 
     private volatile boolean running = true;
@@ -74,6 +91,7 @@ public class MqttPublisherService implements MqttCallbackExtended {
     public MqttPublisherService(MqttProperties props, TagRepository tagRepository,
                                 TagRegistry tagRegistry, MqttMetrics metrics,
                                 MqttSettingsApplier settingsApplier) {
+
         this.props = props;
         this.tagRepository = tagRepository;
         this.metrics = metrics;
@@ -81,6 +99,7 @@ public class MqttPublisherService implements MqttCallbackExtended {
         // Ёмкость outbox фиксируется на время жизни бина: переконфигурация
         // bufferCapacity меняет метрику/поведение новых сообщений, но не
         // пересоздаёт очередь (документированное ограничение варианта 1).
+        this.batchBuffer = new ArrayBlockingQueue<>(Math.max(20_000, props.getBufferCapacity()));
         this.outbox = new ArrayBlockingQueue<>(props.getBufferCapacity());
     }
 
@@ -103,6 +122,7 @@ public class MqttPublisherService implements MqttCallbackExtended {
         // Watchdog ensureConnected() остаётся страховкой (первый тик — сразу после старта).
         Thread.ofVirtual().name("mqtt-initial-connect").start(this::connectClient);
     }
+
     /**
      * Единица подключения: создать Paho-клиент по ТЕКУЩИМ props и подключиться.
      * Ошибка первичного коннекта не пробрасывается: клиент закрывается,
@@ -161,27 +181,33 @@ public class MqttPublisherService implements MqttCallbackExtended {
         });
     }
 
-    /** Сторож первичного коннекта (P0-1, дефект №2): Paho auto-reconnect не
-     *  работает, если НЕ БЫЛО ни одного успешного connect(). Без этого тика
-     *  брокер, лежавший при старте приложения, означал бы мёртвую публикацию
-     *  до рестарта. Заодно корректно гасит клиент при enabled=false из UI. */
+    /**
+     * Сторож первичного коннекта (P0-1, дефект №2): Paho auto-reconnect не
+     * работает, если НЕ БЫЛО ни одного успешного connect(). Без этого тика
+     * брокер, лежавший при старте приложения, означал бы мёртвую публикацию
+     * до рестарта. Заодно корректно гасит клиент при enabled=false из UI.
+     */
     @Scheduled(fixedDelayString = "${app.mqtt.watchdog-interval-ms:10000}")
     public void ensureConnected() {
         if (!props.isEnabled()) {
             if (client != null) {
-                synchronized (clientMutex) { stopClientLocked(); }
+                synchronized (clientMutex) {
+                    stopClientLocked();
+                }
             }
             return;
         }
         if (connecting) return;
         if (client == null || !client.isConnected()) {
-            // P1-6: connectClient() блокируется до 10 c — уводим в ВТ,
-            // scheduling-поток (пул = 1) не должен стоять в connect()
+            // P1-6: connectClient() блокируется до 10 c на лежащем брокере —
+            // уводим в ВТ, пул @Scheduled (=1 поток) не должен стоять в connect()
             Thread.ofVirtual().name("mqtt-watchdog-connect").start(this::connectClient);
         }
     }
 
-    /** Полный останов клиента под clientMutex (disconnect + close + null). */
+    /**
+     * Полный останов клиента под clientMutex (disconnect + close + null).
+     */
     private void stopClientLocked() {
         MqttClient c = this.client;
         this.client = null;
@@ -197,7 +223,9 @@ public class MqttPublisherService implements MqttCallbackExtended {
 
     private void closeQuietly(MqttClient c) {
         if (c == null) return;
-        try { c.close(); } catch (Exception ignore) { /* уже закрыт */ }
+        try {
+            c.close();
+        } catch (Exception ignore) { /* уже закрыт */ }
     }
 
     @PreDestroy
@@ -223,15 +251,15 @@ public class MqttPublisherService implements MqttCallbackExtended {
 
             Object value = event.getValue();
             String quality = event.getQuality() != null ? event.getQuality() : "Bad";
-
+            Double numValue = null;
             // --- Deadband для числовых значений ---
             if (value instanceof Number num) {
+                numValue = num.doubleValue();
                 Double last = lastPublishedNumeric.get(tagId);
                 if (last != null && conf.deadband() != null && conf.deadband() > 0
-                        && Math.abs(num.doubleValue() - last) <= conf.deadband()) {
+                        && Math.abs(numValue - last) <= conf.deadband()) {
                     return;
                 }
-                lastPublishedNumeric.put(tagId, num.doubleValue());
             } else {
                 lastPublishedNumeric.remove(tagId);
             }
@@ -247,12 +275,16 @@ public class MqttPublisherService implements MqttCallbackExtended {
                 metrics.recordMessageDropped();
                 log.warn("MQTT batch buffer full, message dropped for tag: {}", conf.name());
             } else {
+                // P2-2: обновляем базу deadband только при РЕАЛЬНОЙ постановке в батч —
+                // иначе dropped-сообщение сдвигало бы базу и «проглатывало» следующие изменения
+                if (numValue != null) lastPublishedNumeric.put(tagId, numValue);
                 metrics.updateBufferSize(batchBuffer.size());
             }
         } catch (Exception e) {
             log.debug("MQTT onTagValueUpdated failed for tag {}: {}", event.getTagId(), e.getMessage());
         }
     }
+
     // НОВЫЙ МЕТОД: Разрешение топика с учетом переопределения
     private String resolveTopic(TagConf conf) {
         if (conf.mqttTopicOverride() != null && !conf.mqttTopicOverride().isBlank()) {
@@ -260,6 +292,7 @@ public class MqttPublisherService implements MqttCallbackExtended {
         }
         return props.getBaseTopic() + "/tags/" + conf.name();
     }
+
     //Чтобы UI мог запрашивать текущий статус подключения
     public boolean isConnected() {
         return client != null && client.isConnected();
@@ -288,7 +321,10 @@ public class MqttPublisherService implements MqttCallbackExtended {
             } catch (Exception e) {
                 errorCount++;
                 metrics.recordPublishError();
-                if (!outbox.offer(msg)) { outbox.poll(); outbox.offer(msg); }
+                if (!outbox.offer(msg)) {
+                    outbox.poll();
+                    outbox.offer(msg);
+                }
                 log.debug("MQTT publish failed for topic {}: {}", msg.topic(), e.getMessage());
             }
         }
@@ -305,27 +341,28 @@ public class MqttPublisherService implements MqttCallbackExtended {
     @Scheduled(fixedDelayString = "${app.mqtt.config-refresh-ms:5000}")
     public void refreshTagConfigs() {
         if (!props.isEnabled()) return;
-
         try {
+            // S-3: проекция вместо findAll() с EntityGraph — было 7000 entity каждые 5 c
             Map<Long, TagConf> newConfigs = new ConcurrentHashMap<>();
-            for (Tag t : tagRepository.findAll()) {
-                if (t.getSourceType() == SourceType.CALC && !Boolean.TRUE.equals(t.getEnabled())) {
-                    continue;
-                }
-                newConfigs.put(t.getId(), new TagConf(
-                        t.getName(),
-                        Boolean.TRUE.equals(t.getPublishMqtt()),
-                        t.getMqttDeadband() != null ? t.getMqttDeadband().doubleValue() : null,
-                        Boolean.TRUE.equals(t.getEnabled()),
-                        t.getMqttTopicOverride() // <-- ДОБАВИТЬ
-                ));
+            for (TagRepository.MqttConf c : tagRepository.findMqttConfigs()) {
+                newConfigs.put(c.getId(), new TagConf(
+                        c.getName(),
+                        true,                                            // запрос уже фильтрует publishMqtt
+                        c.getMqttDeadband() != null ? c.getMqttDeadband().doubleValue() : null,
+                        true,                                            // и enabled=true
+                        c.getMqttTopicOverride()));
             }
             this.tagConfigs = newConfigs;   // D4: атомарная подмена ссылки
+            // S-3-гигиена: чистим deadband-базы удалённых/отключённых тегов
+            if (lastPublishedNumeric.size() > newConfigs.size() * 2) {
+                lastPublishedNumeric.keySet().retainAll(newConfigs.keySet());
+            }
             log.debug("MQTT tag-configs refreshed: {} tags", newConfigs.size());
         } catch (Exception e) {
             log.debug("MQTT tag-config refresh failed: {}", e.getMessage());
         }
     }
+
     // ------------------------------------------------------------------
     // Вспомогательные методы
     // ------------------------------------------------------------------
@@ -364,13 +401,22 @@ public class MqttPublisherService implements MqttCallbackExtended {
         metrics.updateBufferSize(batchBuffer.size() + outbox.size());
     }
 
-    /** Компактный JSON без внешних зависимостей. */
+    /**
+     * Компактный JSON без внешних зависимостей.
+     */
     private String buildJson(String tag, Object value, String quality) {
-        String v = value == null ? "null"
-                : value instanceof Number || value instanceof Boolean
-                ? value.toString()
-                : "\"" + value.toString()
-                .replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        String v;
+        if (value == null) {
+            v = "null";
+        } else if (value instanceof Number || value instanceof Boolean) {
+            v = value.toString();
+        } else if (value instanceof org.eclipse.milo.opcua.stack.core.types.builtin.DateTime dt) {
+            // ФИКС: явный ISO-8601 UTC — формат toString() Milo зависит от версии SDK
+            v = "\"" + TS_FMT.format(dt.getJavaDate().toInstant()) + "\"";
+        } else {
+            v = "\"" + value.toString()
+                    .replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        }
         return "{\"tag\":\"" + tag + "\",\"value\":" + v
                 + ",\"quality\":\"" + quality + "\""
                 + ",\"timestamp\":\"" + TS_FMT.format(Instant.now()) + "\"}";

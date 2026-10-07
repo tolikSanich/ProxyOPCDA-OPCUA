@@ -22,8 +22,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *  - переменные — только имена тегов (#TagName -> значение).
  *
  * ВАЖНО: compile() — чистая функция без побочных эффектов. Кэширование
- * выполняется ТОЛЬКО в evaluate(). Вложенная запись в compiledCache из
- * computeIfAbsent() бросает ConcurrentModificationException("Recursive update").
+ * выполняется ТОЛЬКО в evaluate() (обычные get/put, без computeIfAbsent).
  */
 @Component
 public class SpelCalcEngine {
@@ -44,9 +43,10 @@ public class SpelCalcEngine {
     private static final int MAX_EXPRESSION_LENGTH = 2000;
 
     private final ExpressionParser parser = new SpelExpressionParser();
-    /** Кэш скомпилированных выражений: tagId -> Expression. Пишется ТОЛЬКО из evaluate(). */
+    /**  Кэш выражений: tagId -> Expression + исходник формулы (dirty-check в
+     * evaluate(): текст изменился — перекопиляция). Пишется только из evaluate().*/
     private final Map<Long, Expression> compiledCache = new ConcurrentHashMap<>();
-    // ДОБАВИТЬ рядом — тексты формул, по которым скомпилирован кэш:
+
     private final Map<Long, String> cacheSources = new ConcurrentHashMap<>();
     /**
      * Парсит и валидирует формулу. ЧИСТАЯ функция: не пишет в кэш.

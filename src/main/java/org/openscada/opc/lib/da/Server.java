@@ -130,7 +130,8 @@ public class Server
         }
         catch ( final UnknownHostException e )
         {
-            logger.info ( "Unknown host when connecting to server", e );
+            // P0-5: INFO+стектрейс на каждом ретрае; причина дублируется WARN'ом OpcDaClient
+            logger.debug ( "Unknown host when connecting to server: {}", e.getMessage () );
             cleanup ();
             throw e;
         }
@@ -167,7 +168,7 @@ public class Server
                 {
                     logger.debug ( "Starting destruction of DCOM session" );
                     JISession.destroySession ( destructSession );
-                    logger.info ( "Destructed DCOM session" );
+                    logger.debug ( "Destructed DCOM session" );
                 }
                 catch ( final Throwable e )
                 {

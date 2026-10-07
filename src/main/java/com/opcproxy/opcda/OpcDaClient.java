@@ -3,7 +3,6 @@ package com.opcproxy.opcda;
 import com.opcproxy.opcda.credentials.ConnectionCredentialsResolver;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
-import com.opcproxy.rest.dto.RestDtos;
 import com.opcproxy.security.PasswordCipher;
 import com.opcproxy.tags.TagRegistry;
 import lombok.Getter;
@@ -20,68 +19,84 @@ import java.net.UnknownHostException;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 /**
- * Клиент одного OPC DA-подключения.
+ * Клиент одного OPC DA-подключения (ТЗ 5.0 §4, ТЗ 5.1 ФТ-ДА-01…08).
  * <p>
- * Два режима работы:
- * 1) Подписка (основной, ТЗ §5.2.3): subscribeAll() создает SyncAccess —
- * Utgard сам опрашивает группу с периодом подключения и дергает callback.
- * 2) Поштучный sync-режим (резерв, ТЗ §5.2.4): addItem() + readAllSync().
+ * Режимы работы:
+ * 1) Подписка (основной, ТЗ §5.2.3): SyncAccess/Async20Access — Utgard сам
+ *    опрашивает группы с заданным периодом и дергает callback.
+ * 2) Поштучный sync-режим (резерв, ТЗ §5.2.4): addItem() + readSync().
+ * 3) Пакетное чтение (S-7): readValuesSync() — один DCOM Read на чанк item'ов
+ *    (детект типов при автоимпорте 7000 тегов).
  * <p>
- * Scheduler создается на виртуальных потоках (нужен Utgard'у для AccessBase
- * и async- to механизмов). Патчи Server/JIComServer (session security) применяются
- * внутри патченных классов из src/main/java.
+ * S-5: подписки — СПИСОК групп (бакеты по периоду × чанки по 1000 item'ов):
+ * один быстрый тег не заставляет тысячи соседей опрашиваться на его периоде,
+ * а IOPCSyncIO::Read не упирается в лимиты фрагментации RPC-сообщения.
+ * <p>
+ * Scheduler — на виртуальных потоках (нужен Utgard'у для AccessBase).
+ * Патчи Server/JIComServer (session security, NTLMv2) — в src/main/java.
  */
 @Getter
 public class OpcDaClient {
+
     private static final Logger log = LoggerFactory.getLogger(OpcDaClient.class);
-    private volatile Async20Access asyncAccess;
+
     private final AtomicBoolean asyncSupported = new AtomicBoolean(true);
-    private final ApplicationEventPublisher publisher; // nullable
+    private final ApplicationEventPublisher publisher; // nullable (тесты)
+
+    /** Типы значений, которые Milo кодирует без коэрции; остальное -> String. */
     private static final Set<Class<?>> UA_SAFE = Set.of(
             Boolean.class, Byte.class, Short.class, Integer.class, Long.class,
             Float.class, Double.class, String.class,
             org.eclipse.milo.opcua.stack.core.types.builtin.DateTime.class);
+
     private static final Pattern CLSID_PATTERN = Pattern.compile(
             "^\\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\}?$");
 
+    /** S-5: активные подписки — бакеты (период × 1000 item'ов). */
+    private final List<AccessBase> accesses = new CopyOnWriteArrayList<>();
 
     /**
-     * ItemID, которые не удалось подписать (ТЗ §5.2.8); перепроверяются по расписанию.
+     * S-5 + ФИКС по данным эксплуатации: Access с сотнями item'ов подвешивает
+     * bind() — стабильно до ~80 точек (github.com/luoyan35714/OPC_Client#3).
+     * Дефолт 100; override: -Dapp.opcda.max-items-per-access=200.
      */
+    private static final int MAX_ITEMS_PER_ACCESS = Math.max(50,
+            Integer.getInteger("app.opcda.max-items-per-access", 100));
+
+    /** ItemID, не подписавшиеся на сервере (ТЗ §5.2.8) — речек по расписанию. */
     private final Set<String> notFoundItemIds = ConcurrentHashMap.newKeySet();
 
     private final OpcDaConnection connectionConfig;
     private final Long connectionId;
     private final ConnectionCredentialsResolver credentialsResolver;
     private final TagRegistry tagRegistry;
-    /** Нужен ТОЛЬКО legacy-пути (null-резолвер): расшифровка ENC(...) из entity. */
+    /** ТОЛЬКО legacy-пути (null-резолвер): расшифровка ENC(...) из entity. */
     private final PasswordCipher legacyCipher;
 
     private Server server;
     private Group group;
     private ScheduledExecutorService scheduler;
-    private volatile AccessBase access;
     private final Map<String, Item> items = new ConcurrentHashMap<>();
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicInteger errorCount = new AtomicInteger(0);
     private volatile long lastDataTimestamp = System.currentTimeMillis();
+
     @FunctionalInterface
     public interface TagValueSink {
-
         void accept(Long tagId, Object value, String quality, Instant timestamp);
     }
 
     /** Совместимость: тестовый клиент без публикации событий (legacy-креды). */
     public OpcDaClient(OpcDaConnection connectionConfig,
-                       com.opcproxy.security.PasswordCipher passwordCipher,
+                       PasswordCipher passwordCipher,
                        TagRegistry tagRegistry) {
         this(connectionConfig, passwordCipher, tagRegistry, null, null);
     }
@@ -90,14 +105,14 @@ public class OpcDaClient {
     public OpcDaClient(OpcDaConnection connectionConfig,
                        TagRegistry tagRegistry,
                        ConnectionCredentialsResolver credentialsResolver,
-                       org.springframework.context.ApplicationEventPublisher publisher) {
+                       ApplicationEventPublisher publisher) {
         this(connectionConfig, null, tagRegistry, publisher, credentialsResolver);
     }
 
     /** Полный конструктор. legacyCipher — для null-резолвера (legacy-ветка). */
     public OpcDaClient(OpcDaConnection connectionConfig, PasswordCipher passwordCipher,
                        TagRegistry tagRegistry,
-                       org.springframework.context.ApplicationEventPublisher publisher,
+                       ApplicationEventPublisher publisher,
                        ConnectionCredentialsResolver credentialsResolver) {
         this.connectionConfig = connectionConfig;
         this.connectionId = connectionConfig.getId();
@@ -107,37 +122,27 @@ public class OpcDaClient {
         this.legacyCipher = passwordCipher;
     }
 
-    /**
-     * Публикация события состояния (null-publisher → no-op, напр. тест).
-     */
+    /** Публикация события состояния (null-publisher → no-op, напр. тест). */
     private void publishState(ConnectionState oldState, ConnectionState newState, String error) {
         if (publisher == null) return;
         publisher.publishEvent(new com.opcproxy.opcda.async.ConnectionStateChangedEvent(
                 connectionId, connectionConfig.getName(), oldState, newState, error));
     }
 
-
-    /**
-     * Внутри connect() — разбор формата стенда "ProgID\{CLSID}" (после trim, до CLSID-паттерна):
-     */
-
     // ------------------------------------------------------------------
     // Подключение
     // ------------------------------------------------------------------
-    // ------------------------------------------------------------------
-    // Подключение
-    // ------------------------------------------------------------------
-     // (модификатор synchronized оставить как было)
+
     public synchronized void connect() throws Exception {
         if (connected.get()) {
             log.warn("Connection {} already connected", connectionConfig.getName());
             return;
         }
-        log.info("Connecting to OPC DA server: {}@{}", connectionConfig.getName(), connectionConfig.getHost());
+        log.info("Connecting to OPC DA server: {}@{}",
+                connectionConfig.getName(), connectionConfig.getHost());
         publishState(ConnectionState.DISCONNECTED, ConnectionState.CONNECTING, null);
 
         // ЭТАП 1 (ТЗ 4.2 §3.2): креды — только через резолвер.
-        // Null-резолвер (легаси-конструктор) читает поля entity напрямую.
         ConnectionInformation connInfo = new ConnectionInformation();
         connInfo.setHost(connectionConfig.getHost());
         var creds = credentialsResolver != null
@@ -149,8 +154,7 @@ public class OpcDaClient {
 
         String rawId = connectionConfig.getProgIdOrClsid() != null
                 ? connectionConfig.getProgIdOrClsid().trim() : "";
-        // И-18: формат стенда "ProgID\{CLSID}" -> берём CLSID после '\'
-        // (режим без SMB-чтения реестра для резолва ProgID).
+        // И-18: "ProgID\{CLSID}" -> берём CLSID (без SMB-резолва ProgID)
         int bs = rawId.lastIndexOf('\\');
         if (bs > 0 && CLSID_PATTERN.matcher(rawId.substring(bs + 1)).matches()) {
             rawId = rawId.substring(bs + 1);
@@ -162,19 +166,17 @@ public class OpcDaClient {
                 String clsid = rawId;
                 if (clsid.startsWith("{")) clsid = clsid.substring(1);
                 if (clsid.endsWith("}")) clsid = clsid.substring(0, clsid.length() - 1);
-                connInfo.setClsid(clsid.toUpperCase(java.util.Locale.ROOT));
+                connInfo.setClsid(clsid.toUpperCase(Locale.ROOT));
                 log.info("Using CLSID: {}", clsid);
             } else {
                 connInfo.setProgId(rawId);
-                log.info("Using ProgID: {} (требует доступа к реестру по SMB)", rawId);
+                log.info("Using ProgID: {} (требует SMB-доступа к реестру)", rawId);
             }
 
-            this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = Thread.ofVirtual()
-                        .name("utgard-sched-" + connectionConfig.getName())
-                        .unstarted(r);
-                return t;
-            });
+            this.scheduler = Executors.newSingleThreadScheduledExecutor(r ->
+                    Thread.ofVirtual()
+                            .name("utgard-sched-" + connectionConfig.getName())
+                            .unstarted(r));
 
             server = new Server(connInfo, this.scheduler);
             server.connect();
@@ -189,19 +191,25 @@ public class OpcDaClient {
             publishState(ConnectionState.CONNECTING, ConnectionState.DISCONNECTED, e.getMessage());
             cleanupScheduler();
             connected.set(false);
-            // P0-5: стектрейс ERROR на КАЖДОЙ backoff-попытке — главный источник шума.
-            // Одна строка WARN + полный стектрейс только в DEBUG.
+            // P0-5: одна строка WARN, стектрейс — только в DEBUG
             log.warn("Failed to connect to OPC DA server '{}': {} ({})",
                     connectionConfig.getName(), e.getMessage(), e.getClass().getSimpleName());
-            log.debug("Failed to connect to OPC DA server (stack): {}", connectionConfig.getName(), e);
+            log.debug("Failed to connect to OPC DA server (stack): {}",
+                    connectionConfig.getName(), e);
             throw e;
         }
     }
+    public boolean isAsyncSupported() {
+        return asyncSupported.get();
+    }
 
+    public void setAsyncSupported(boolean supported) {
+        asyncSupported.set(supported);
+    }
     /**
      * Переходный legacy-путь (null-резолвер): поля entity.
-     * ФИКС: ENC(...) теперь расшифровывается (раньше шифртекст уходил как пароль —
-     * вход всегда падал; комментарий в старом коде сам это помечал «НЕТ:»).
+     * ENC(...) расшифровывается; plaintext-легаси проходит как есть
+     * (PasswordMigrationRunner зашифрует при следующем старте).
      */
     private ConnectionCredentialsResolver.ResolvedCredentials legacyCredentials() {
         if (connectionConfig.getUsername() == null
@@ -218,9 +226,7 @@ public class OpcDaClient {
                             + "' legacy-пароль зашифрован, но PasswordCipher недоступен "
                             + "(используйте конструктор с ConnectionCredentialsResolver).");
         }
-        String plain = encrypted
-                ? legacyCipher.decrypt(stored)
-                : stored;   // plaintext-легаси: пройдёт как есть (PasswordMigrationRunner зашифрует)
+        String plain = encrypted ? legacyCipher.decrypt(stored) : stored;
         if (!encrypted) {
             log.warn("Connection '{}' хранит PLAINTEXT legacy-пароль (ENC-миграция pending)",
                     connectionConfig.getName());
@@ -231,67 +237,11 @@ public class OpcDaClient {
                 connectionConfig.getDomain() != null ? connectionConfig.getDomain() : "",
                 ConnectionCredentialsResolver.CredentialSource.LEGACY, null);
     }
-
-    public boolean isAsyncSupported() {
-        return asyncSupported.get();
-    }
-
-    public void setAsyncSupported(boolean supported) {
-        asyncSupported.set(supported);
-    }
-
-    public synchronized int subscribeAsyncAll(Collection<Tag> tags, long periodMs, TagValueSink sink) throws Exception {
-        stopSubscription();
-        if (!connected.get() || server == null) {
-            throw new IllegalStateException("Not connected: " + connectionConfig.getName());
-        }
-        log.info("Subscribing (Async) {} tags of '{}' with period {} ms",
-                tags.size(), connectionConfig.getName(), periodMs);
-
-        FailFastAsync20Access access = new FailFastAsync20Access(server, (int) periodMs, true);
-        int subscribed = 0;
-        for (Tag tag : tags) {
-            try {
-                final Long tagId = tag.getId();
-                access.addItem(tag.getSourceItemId(),
-                        (item, state) -> deliverValue(tagId, state, sink));
-                subscribed++;
-            } catch (Exception e) {
-                log.warn("Async subscribe failed for item '{}': {}",
-                        tag.getSourceItemId(), e.getMessage());
-                throw e;   // триггерит fallback в ConnectionPoller
-            }
-        }
-
-        this.asyncAccess = access;
-        this.access = access;
-
-        try {
-            access.bind();
-        } catch (Exception e) {
-            this.access = null;
-            this.asyncAccess = null;
-            throw e;
-        }
-
-        // КЛЮЧЕВОЕ: Utgard глотает ошибку start() внутри connectionStateChanged(),
-        // поэтому проверяем сохранённую ошибку вручную.
-        Exception startError = access.getStartError();
-        if (startError != null) {
-            log.warn("'{}': Async20 start() failed silently: {} — falling back to SyncAccess",
-                    connectionConfig.getName(), startError.getMessage());
-            try {
-                access.unbind();
-            } catch (Exception ignore) { /* уже развалилось */ }
-            this.access = null;
-            this.asyncAccess = null;
-            throw startError;
-        }
-
-        return subscribed;
-    }
-
-
+    /**
+     * Штатное закрытие (Manager/TestService). finally-блок обязателен: по полевым
+     * отчётам незавершённый disconnect/destroy сессии DCOM течёт памятью
+     * (forum.prosysopc.com), поэтому scheduler/флаг гасим при любом исходе.
+     */
     public synchronized void disconnect() {
         boolean was = connected.get();
         if (!connected.get() && server == null) return;
@@ -311,11 +261,186 @@ public class OpcDaClient {
             notFoundItemIds.clear();
             log.info("Disconnected from OPC DA server: {}", connectionConfig.getName());
         } catch (Exception e) {
-            log.info("Disconnect from {} completed with cleanup note: {}", connectionConfig.getName(), e.getMessage());
+            log.info("Disconnect from {} completed with cleanup note: {}",
+                    connectionConfig.getName(), e.getMessage());
         } finally {
             cleanupScheduler();
             connected.set(false);
             if (was) publishState(ConnectionState.CONNECTED, ConnectionState.DISCONNECTED, null);
+        }
+    }
+    // ------------------------------------------------------------------
+    // Подписки (S-5: бакеты по периоду × чанки)
+    // ------------------------------------------------------------------
+
+    /** S-5: теги -> бакеты по периоду (null -> дефолт подключения, минимум 100 мс). */
+    private Map<Integer, List<Tag>> bucketsByPeriod(Collection<Tag> tags, long defaultPeriodMs) {
+        int def = connectionConfig.getDefaultRefreshPeriodMs() != null
+                ? connectionConfig.getDefaultRefreshPeriodMs()
+                : (int) Math.max(100, defaultPeriodMs);
+        Map<Integer, List<Tag>> buckets = new TreeMap<>();
+        for (Tag t : tags) {
+            int p = t.getRefreshPeriodMs() != null
+                    ? Math.max(100, t.getRefreshPeriodMs()) : Math.max(100, def);
+            buckets.computeIfAbsent(p, k -> new ArrayList<>()).add(t);
+        }
+        return buckets;
+    }
+
+    /**
+     * S-5: SyncAccess — группа на (период × 1000 item'ов).
+     * Ошибка одного item'а не рвёт остальные (ТЗ §5.2.8): Bad_NotFound + речек.
+     */
+    public synchronized int subscribeAll(Collection<Tag> tags, long periodMs,
+                                         TagValueSink sink) throws Exception {
+        stopSubscription();
+        if (!connected.get() || server == null) {
+            throw new IllegalStateException("Not connected: " + connectionConfig.getName());
+        }
+        if (tags == null || tags.isEmpty()) return 0;
+
+        int subscribed = 0;
+        for (Map.Entry<Integer, List<Tag>> e : bucketsByPeriod(tags, periodMs).entrySet()) {
+            List<Tag> bucket = e.getValue();
+            for (int i = 0; i < bucket.size(); i += MAX_ITEMS_PER_ACCESS) {
+                List<Tag> chunk = bucket.subList(i,
+                        Math.min(i + MAX_ITEMS_PER_ACCESS, bucket.size()));
+                SyncAccess sa = new SyncAccess(server, e.getKey());
+                for (Tag tag : chunk) {
+                    String itemId = tag.getSourceItemId();
+                    try {
+                        final Long tagId = tag.getId();
+                        sa.addItem(itemId, (item, state) -> deliverValue(tagId, state, sink));
+                        notFoundItemIds.remove(itemId);
+                        subscribed++;
+                    } catch (Exception ex) {
+                        log.debug("Subscribe failed for item '{}': {}", itemId, ex.getMessage());
+                        notFoundItemIds.add(itemId);
+                        sink.accept(tag.getId(), null, "Bad_NotFound", Instant.now());
+                    }
+                }
+                sa.bind();
+                accesses.add(sa);
+            }
+        }
+        log.info("Subscribed {} tags of '{}' in {} group(s)",
+                subscribed, connectionConfig.getName(), accesses.size());
+        if (!notFoundItemIds.isEmpty()) {
+            log.warn("{} item(s) not found on '{}'",
+                    notFoundItemIds.size(), connectionConfig.getName());
+        }
+        return subscribed;
+    }
+
+    /** S-5: Async20 — те же бакеты/чанки; любая ошибка -> откат + fallback SyncAccess. */
+    public synchronized int subscribeAsyncAll(Collection<Tag> tags, long periodMs,
+                                              TagValueSink sink) throws Exception {
+        stopSubscription();
+        if (!connected.get() || server == null) {
+            throw new IllegalStateException("Not connected: " + connectionConfig.getName());
+        }
+        int subscribed = 0;
+        try {
+            for (Map.Entry<Integer, List<Tag>> e : bucketsByPeriod(tags, periodMs).entrySet()) {
+                List<Tag> bucket = e.getValue();
+                for (int i = 0; i < bucket.size(); i += MAX_ITEMS_PER_ACCESS) {
+                    List<Tag> chunk = bucket.subList(i,
+                            Math.min(i + MAX_ITEMS_PER_ACCESS, bucket.size()));
+                    FailFastAsync20Access access =
+                            new FailFastAsync20Access(server, e.getKey(), true);
+                    for (Tag tag : chunk) {
+                        final Long tagId = tag.getId();
+                        access.addItem(tag.getSourceItemId(),
+                                (item, state) -> deliverValue(tagId, state, sink));
+                        subscribed++;
+                    }
+                    access.bind();
+                    // Utgard глотает ошибку start() — проверяем сохранённую (ревизия)
+                    Exception startError = access.getStartError();
+                    if (startError != null) throw startError;
+                    accesses.add(access);
+                }
+            }
+            log.info("Async20 subscription: {} tags of '{}' in {} group(s)",
+                    subscribed, connectionConfig.getName(), accesses.size());
+            return subscribed;
+        } catch (Exception e) {
+            stopSubscription();          // откат частично поднятых групп
+            throw e;                     // поллер переключит на SyncAccess
+        }
+    }
+
+    public synchronized void stopSubscription() {
+        if (accesses.isEmpty()) return;
+        List<AccessBase> current = new ArrayList<>(accesses);
+        accesses.clear();
+        for (AccessBase a : current) {
+            try {
+                a.unbind();
+            } catch (Exception e) {
+                log.debug("Unbind failed for {}: {}",
+                        connectionConfig.getName(), e.getMessage());
+            }
+        }
+    }
+
+    public boolean isSubscribed() {
+        return !accesses.isEmpty();
+    }
+
+    // ------------------------------------------------------------------
+    // Пакетное чтение (S-7: автоимпорт типов, ТЗ 5.0 §5.3)
+    // ------------------------------------------------------------------
+
+    /**
+     * S-7: пакетное живое чтение для автоимпорта типов (ТЗ 5.0 §5.3).
+     * addItem — по одному (валидация на сервере), Read — ОДНИМ DCOM-вызовом на чанк.
+     *
+     * ФИКС КОМПИЛЯЦИИ: Utgard 1.5.0 Group.read(boolean, Item...) возвращает
+     * Map<Item, ItemState>, а НЕ ItemState[] — итерируемся по entrySet.
+     */
+    public Map<String, Object> readValuesSync(Collection<String> itemIds) throws Exception {
+        if (!connected.get() || group == null) {
+            throw new IllegalStateException("Not connected: " + connectionConfig.getName());
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        List<Item> batch = new ArrayList<>(itemIds.size());
+        for (String id : itemIds) {
+            try {
+                batch.add(addItem(id));              // кеш в items
+            } catch (Exception e) {
+                notFoundItemIds.add(id);
+                out.put(id, null);
+            }
+        }
+        if (!batch.isEmpty()) {
+            Map<Item, ItemState> states = group.read(false, batch.toArray(new Item[0]));
+            for (Map.Entry<Item, ItemState> e : states.entrySet()) {
+                ItemState st = e.getValue();
+                if (st == null) {                    // сервер не вернул состояние item'а
+                    out.put(e.getKey().getId(), null);
+                    continue;
+                }
+                String q = OpcDaValues.parseOpcQuality(st.getQuality());
+                Object v = q.startsWith("Good")
+                        ? OpcDaValues.unwrapVariant(st.getValue()) : null;
+                if (v instanceof String s) {
+                    v = OpcDaValues.fixCyrillicMojibake(s);          // ФТ-ДА-10
+                }
+                out.put(e.getKey().getId(), v);
+            }
+            lastDataTimestamp = System.currentTimeMillis();
+        }
+        return out;
+    }
+
+    /** S-7: очистка ad-hoc item'ов автоимпорта ОДНИМ DCOM-вызовом. */
+    public void clearAdhocReadItems() {
+        items.clear();
+        try {
+            if (group != null) group.clear();
+        } catch (Exception e) {
+            log.debug("clearAdhocReadItems: {}", e.getMessage());
         }
     }
 
@@ -324,55 +449,39 @@ public class OpcDaClient {
     // ------------------------------------------------------------------
 
     /**
-     * Получение иерархического списка тегов с OPC DA-сервера.
-     * ТЗ §5.2.6: Если сервер не поддерживает иерархический просмотр,
-     * система должна автоматически переходить к плоскому списку.
-     * <p>
-     * РЕАЛИзация: Мы используем FlatBrowser (поддерживается 100% серверов),
-     * получаем плоский список ItemID и строим из него дерево на стороне Java,
-     * разбивая строки по разделителям '/' или '\'. Это обходит проблему
-     * protected-методов в TreeBrowser библиотеки Utgard 1.5.0.
-     *
-     * @return иерархический список элементов с name, itemId и признаком isBranch.
-     * @throws Exception если не подключено или браузер не поддерживается.
+     * FlatBrowser (поддерживается всеми DA-серверами) -> дерево на стороне Java
+     * по разделителям '/' и '\' (fallback-плоского-списка, ТЗ §5.2.6).
      */
-    public List<RestDtos.BrowseNodeDto> browseTree() throws Exception {
+    public List<BrowseNodeDto> browseTree() throws Exception {
         if (!connected.get() || server == null) {
             throw new IllegalStateException("Not connected: " + connectionConfig.getName());
         }
-
         FlatBrowser flatBrowser = server.getFlatBrowser();
         if (flatBrowser == null) {
-            throw new UnsupportedOperationException("Flat browsing not supported by this server");
+            throw new UnsupportedOperationException(
+                    "Flat browsing not supported by this server");
         }
-
         Collection<String> flatItems = flatBrowser.browse();
 
-        Map<String, RestDtos.BrowseNodeDto> nodeMap = new LinkedHashMap<>();
-        List<RestDtos.BrowseNodeDto> rootNodes = new ArrayList<>();
+        Map<String, BrowseNodeDto> nodeMap = new LinkedHashMap<>();
+        List<BrowseNodeDto> rootNodes = new ArrayList<>();
 
         for (String itemId : flatItems) {
             if (itemId == null || itemId.isBlank()) continue;
-
-            // Разделяем ItemID на части (поддерживаем '/' и '\')
             String[] parts = itemId.split("[\\\\/]");
             String currentPath = "";
-            RestDtos.BrowseNodeDto parent = null;
-
+            BrowseNodeDto parent = null;
             for (int i = 0; i < parts.length; i++) {
                 String part = parts[i];
                 currentPath = currentPath.isEmpty() ? part : currentPath + "/" + part;
                 boolean isLeaf = (i == parts.length - 1);
-
                 if (!nodeMap.containsKey(currentPath)) {
-                    RestDtos.BrowseNodeDto node = new RestDtos.BrowseNodeDto(
+                    BrowseNodeDto node = new BrowseNodeDto(
                             part,
-                            isLeaf ? itemId : null, // itemId есть только у листа (конкретного тега)
-                            !isLeaf,                // isBranch = true для всех, кроме последнего элемента
-                            new ArrayList<>()
-                    );
+                            isLeaf ? itemId : null,
+                            !isLeaf,
+                            new ArrayList<>());
                     nodeMap.put(currentPath, node);
-
                     if (parent == null) {
                         rootNodes.add(node);
                     } else {
@@ -382,105 +491,27 @@ public class OpcDaClient {
                 parent = nodeMap.get(currentPath);
             }
         }
-
         return rootNodes;
     }
 
     // ------------------------------------------------------------------
-    // Подписка (основной режим)
+    // Доставка значений
     // ------------------------------------------------------------------
-
-    /**
-     * Создает/пересоздает подписку SyncAccess на набор тегов подключения.
-     * Utgard сам опрашивает группу с заданным периодом и вызывает sink на каждое чтение.
-     * <p>
-     * ТЗ §5.2.3, §5.2.8: Если конкретный ItemID не найден, подписка на остальные
-     * продолжается, а проблемный ItemID заносится в notFoundItemIds для последующего речека.
-     *
-     * @param tags     теги ЭТОГО подключения (enabled, с непустым sourceItemId)
-     * @param periodMs период опроса группы, мс
-     * @param sink     приемник значений
-     * @return число реально подписанных тегов
-     * @throws Exception если клиент не подключен
-     */
-    public synchronized int subscribeAll(Collection<Tag> tags, long periodMs, TagValueSink sink) throws Exception {
-        // 1. Останавливаем предыдущую подписку, если она была
-        stopSubscription();
-
-        if (!connected.get() || server == null) {
-            throw new IllegalStateException("Not connected: " + connectionConfig.getName());
-        }
-
-        if (tags == null || tags.isEmpty()) {
-            return 0;
-        }
-
-        log.info("Subscribing {} tags of '{}' with period {} ms", tags.size(), connectionConfig.getName(), periodMs);
-
-        // 2. Создаем объект синхронного доступа Utgard
-        SyncAccess syncAccess = new SyncAccess(server, (int) periodMs);
-        int subscribed = 0;
-
-        // 3. Пытаемся добавить каждый тег. Ошибка на одном теге не прерывает цикл.
-        for (Tag tag : tags) {
-            String itemId = tag.getSourceItemId();
-            try {
-                final Long tagId = tag.getId();
-                // Регистрируем callback для конкретного ItemID
-                syncAccess.addItem(itemId, (item, state) -> deliverValue(tagId, state, sink));
-
-                // Успех: убираем из списка проблемных, если он там был
-                notFoundItemIds.remove(itemId);
-                subscribed++;
-            } catch (Exception e) {
-                // Неудача: логируем, добавляем в список проблемных, уведомляем sink
-                log.debug("Subscribe failed for item '{}' (tag '{}'): {}", itemId, tag.getName(), e.getMessage());
-                notFoundItemIds.add(itemId);
-                sink.accept(tag.getId(), null, "Bad_NotFound", Instant.now());
-            }
-        }
-
-        // 4. Активируем подписку (начинает работу фоновый планировщик Utgard)
-        syncAccess.bind();
-        this.access = syncAccess;
-
-        // 5. Итоговое логиров状态
-        log.info("Subscribed {} tags of '{}'", subscribed, connectionConfig.getName());
-        if (!notFoundItemIds.isEmpty()) {
-            log.warn("{} item(s) still not found on '{}'", notFoundItemIds.size(), connectionConfig.getName());
-        }
-
-        return subscribed;
-    }
-
-    public synchronized void stopSubscription() {
-        AccessBase a = this.access;
-        this.access = null;
-        if (a != null) {
-            try {
-                a.unbind();
-            } catch (Exception e) {
-                log.debug("Unbind failed for {}: {}", connectionConfig.getName(), e.getMessage());
-            }
-        }
-    }
-
-    public boolean isSubscribed() {
-        return access != null;
-    }
 
     private void deliverValue(Long tagId, ItemState state, TagValueSink sink) {
         try {
             Object value = OpcDaValues.unwrapVariant(state.getValue());
+            if (value instanceof String str) {
+                value = OpcDaValues.fixCyrillicMojibake(str);     // ФТ-ДА-10
+            }
             String quality = OpcDaValues.parseOpcQuality(state.getQuality());
-
             if (!quality.startsWith("Good")) {
                 value = null;
             } else if (value != null && !UA_SAFE.contains(value.getClass())) {
-                log.debug("Coercing unsupported value type {} for tag {}", value.getClass().getName(), tagId);
+                log.debug("Coercing unsupported value type {} for tag {}",
+                        value.getClass().getName(), tagId);
                 value = String.valueOf(value);
             }
-
             Calendar ts = state.getTimestamp();
             sink.accept(tagId, value, quality, ts != null ? ts.toInstant() : Instant.now());
             lastDataTimestamp = System.currentTimeMillis();
@@ -493,6 +524,7 @@ public class OpcDaClient {
     // ------------------------------------------------------------------
     // Поштучный sync-режим (резерв / тестирование)
     // ------------------------------------------------------------------
+
     public Item addItem(String itemId) throws Exception {
         if (!connected.get() || group == null) {
             throw new IllegalStateException("Not connected to OPC DA server");
@@ -532,6 +564,7 @@ public class OpcDaClient {
     // ------------------------------------------------------------------
     // Health / отказоустойчивость
     // ------------------------------------------------------------------
+
     public boolean checkAlive() {
         if (server == null) {
             connected.set(false);
@@ -539,13 +572,15 @@ public class OpcDaClient {
         }
         try {
             if (server.getServerState() == null) {
-                log.warn("Health check failed for {}, session disposed", connectionConfig.getName());
+                log.warn("Health check failed for {}, session disposed",
+                        connectionConfig.getName());
                 connected.set(false);
                 return false;
             }
             return true;
         } catch (Throwable t) {
-            log.warn("Health check threw for {}: {}", connectionConfig.getName(), t.getMessage());
+            log.warn("Health check threw for {}: {}",
+                    connectionConfig.getName(), t.getMessage());
             connected.set(false);
             return false;
         }
@@ -560,27 +595,24 @@ public class OpcDaClient {
                 || msg.contains("0x800700A4")
                 || msg.contains("Connection reset")
                 || msg.contains("ping failed");
-
         if (fatal && connected.get()) {
-            log.warn("Connection-level failure for {}: {} — marking lost", connectionConfig.getName(), msg);
+            log.warn("Connection-level failure for {}: {} — marking lost",
+                    connectionConfig.getName(), msg);
             markConnectionLost();
         }
     }
 
     /**
-     * P0-2-фикс B (T-17): RECONNECTING публикуем БЕЗУСЛОВНО — это единая точка
-     * «канал умер, менеджер поднимет backoff». Раньше событие уходило только
-     * если server.dispose() бросал исключение => при штатном dispose узел
-     * ServerStatus залипал в CONNECTED на весь backoff-цикл.
+     * P0-2-фикс B (T-17): RECONNECTING публикуем БЕЗУСЛОВНО — единая точка
+     * «канал умер». Статус до dispose: зависший dispose не задержит событие.
      */
     public synchronized void markConnectionLost() {
+        boolean wasConnected = connected.get();     // P2-1: честный oldState
         connected.set(false);
         errorCount.incrementAndGet();
         stopSubscription();
-        // Статус сначала, dispose после: даже зависший dispose не задержит
-        // публикацию честного RECONNECTING (И-03: DISABLED здесь невозможен —
-        // этот метод вызывается только по потере канала, не по Disable).
-        publishState(ConnectionState.CONNECTED, ConnectionState.RECONNECTING,
+        publishState(wasConnected ? ConnectionState.CONNECTED : ConnectionState.DISCONNECTED,
+                ConnectionState.RECONNECTING,
                 "Потеря DCOM-канала: теги переведены в Bad_NotConnected (T-26)");
         try {
             if (server != null) {
@@ -614,6 +646,7 @@ public class OpcDaClient {
     // ------------------------------------------------------------------
     // Внутреннее
     // ------------------------------------------------------------------
+
     private void cleanupScheduler() {
         if (scheduler != null) {
             scheduler.shutdownNow();
@@ -622,24 +655,27 @@ public class OpcDaClient {
     }
 
     /**
-     * Подкласс Async20Access, который не позволяет Utgard "проглотить"
-     * ошибку в start(): сохраняет её, чтобы subscribeAsyncAll мог
-     * детектировать silent-failure и переключиться на SyncAccess.
+     * Подкласс Async20Access, детектирующий silent-failure start():
+     * Utgard глотает ошибку внутри connectionStateChanged() — сохраняем её
+     * для проверки в subscribeAsyncAll (fallback на SyncAccess).
      */
     private static class FailFastAsync20Access extends Async20Access {
         private volatile Exception startError;
 
-        FailFastAsync20Access(Server server, int period, boolean initialRefresh) throws DuplicateGroupException, UnknownHostException, NotConnectedException, JIException {
+        FailFastAsync20Access(Server server, int period, boolean initialRefresh)
+                throws DuplicateGroupException, UnknownHostException,
+                NotConnectedException, JIException {
             super(server, period, initialRefresh);
         }
 
         @Override
-        protected void start() throws DuplicateGroupException, UnknownHostException, NotConnectedException, JIException {
+        protected void start() throws DuplicateGroupException, UnknownHostException,
+                NotConnectedException, JIException {
             try {
                 super.start();
             } catch (Exception e) {
                 this.startError = e;
-                throw e;   // пусть AccessBase тоже залогирует
+                throw e;
             }
         }
 

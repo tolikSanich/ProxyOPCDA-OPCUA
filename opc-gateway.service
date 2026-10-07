@@ -1,0 +1,19 @@
+# /etc/systemd/system/opc-gateway.service
+[Unit]
+Description=OPC DA-UA Proxy Gateway
+After=network-online.target postgresql.service
+
+[Service]
+Environment=JASYPT_MASTER_PASSWORD=REPLACE
+Environment=DB_PASSWORD=REPLACE
+Environment=APP_OPTS=--spring.profiles.active=prod
+ExecStart=/usr/bin/java -Xmx2g -jar /opt/gateway/opc-da-ua-gateway.jar $APP_OPTS
+WorkingDirectory=/opt/gateway
+Restart=on-failure
+# ВАЖНО: код 100 НЕ в SuccessExitStatus — иначе systemd посчитает рестарт «успехом»
+# и НЕ поднимет процесс. on-failure перезапускает любой код != 0, включая 100.
+SuccessExitStatus=143          # 143 = SIGTERM (graceful stop systemctl stop)
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

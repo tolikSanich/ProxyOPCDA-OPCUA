@@ -42,15 +42,6 @@ public class CsvTagService {
             "dataType", "readMode", "refreshPeriodMs", "uaSamplingIntervalMs",
             "intervalProfileName", "publishMqtt", "mqttDeadband", "description"
     };
-
-    private CSVFormat format() {
-        return CSVFormat.DEFAULT.builder()
-                .setDelimiter(';')
-                .setHeader(HEADERS)
-                .setSkipHeaderRecord(true)
-                .setTrim(true)
-                .build();
-    }
     private CSVFormat format(CsvFormatService.CsvFormat fmt) {
         return CSVFormat.DEFAULT.builder()
                 .setDelimiter(fmt.delimiter())
@@ -222,21 +213,24 @@ public class CsvTagService {
         }
         if (apply) {
             if (Boolean.TRUE.equals(replace)) {
-                for (Tag t : tagRepository.findAll()) {
-                    tagService.delete(t.getId());
-                }
+                tagService.deleteAll();   // P2-10: одна транзакция + одно событие (Q-18)
             }
-            for (Tag t : parsed) {
-                Optional<Tag> existing = tagRepository.findByName(t.getName());
-                if (existing.isPresent()) {
-                    t.setId(existing.get().getId());
-                    t.setVersion(existing.get().getVersion());
-                    tagService.save(t);   // merge
-                    updated++;
-                } else {
-                    tagService.save(t);
-                    created++;
+            // S-9: батчи по 200 через saveAll — было tagService.save(t) на строку
+            // (7000 одиночных INSERT + 7000 событий конфигурации)
+            for (int i = 0; i < parsed.size(); i += 200) {
+                List<Tag> chunk = new ArrayList<>();
+                for (Tag t : parsed.subList(i, Math.min(i + 200, parsed.size()))) {
+                    Optional<Tag> existing = tagRepository.findByName(t.getName());
+                    if (existing.isPresent()) {
+                        t.setId(existing.get().getId());
+                        t.setVersion(existing.get().getVersion());
+                        updated++;
+                    } else {
+                        created++;
+                    }
+                    chunk.add(t);
                 }
+                tagService.saveAll(chunk);   // одна транзакция + одно событие на батч
             }
             log.info("CSV import: created={}, updated={}, replace={}", created, updated, replace);
         }

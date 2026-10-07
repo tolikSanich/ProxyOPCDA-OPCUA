@@ -21,8 +21,11 @@ import java.time.LocalDateTime;
 public class Tag implements Auditable {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
     @EqualsAndHashCode.Include
+    // ТЗ 5.1 ФТ-DB-01 + S-10: SEQUENCE + пул 50 включает JDBC-батчинг INSERT
+    // (IDENTITY батчинг отключал). V4: sequence tag_seq INCREMENT BY 50.
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "tag_seq_gen")
+    @SequenceGenerator(name = "tag_seq_gen", sequenceName = "tag_seq", allocationSize = 50)
     private Long id;
 
     @Column(nullable = false, unique = true)
@@ -69,6 +72,7 @@ public class Tag implements Auditable {
     @Column(name = "mqtt_topic_override")
     private String mqttTopicOverride;
 
+    @Column(name = "description", length = 1024)   // V3: путь узла при автоимпорте
     private String description;
 
     @Column(nullable = false)

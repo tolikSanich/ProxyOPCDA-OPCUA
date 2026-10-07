@@ -1,6 +1,7 @@
 package com.opcproxy;
 
 import com.vaadin.flow.theme.aura.Aura;
+import com.vaadin.flow.theme.lumo.Lumo;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
@@ -18,7 +19,7 @@ import java.security.Security;
 @EnableAsync
 @EnableScheduling
 @SpringBootApplication
-@StyleSheet(Aura.STYLESHEET)
+@StyleSheet(Lumo.STYLESHEET)
 @StyleSheet("styles.css") // Your custom styles
 @Push
 public class Application implements AppShellConfigurator{

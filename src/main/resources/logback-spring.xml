@@ -8,7 +8,7 @@
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
         <encoder><pattern>${PATTERN}</pattern></encoder>
     </appender>
-
+    <springProperty scope="context" name="ROOT_LEVEL" source="logging.level.root" defaultValue="WARN"/>
     <!-- Ротация по §7.4: 20 МБ/файл, 30 дней, суммарно до 2 ГБ -->
     <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
         <file>${LOG_DIR}/gateway.log</file>
@@ -21,11 +21,8 @@
         <encoder><pattern>${PATTERN}</pattern></encoder>
     </appender>
 
-    <root level="INFO">
+    <root level="${ROOT_LEVEL}">
         <appender-ref ref="CONSOLE"/>
         <appender-ref ref="FILE"/>
     </root>
-    <logger name="com.opcproxy" level="DEBUG"/>
-    <logger name="org.jinterop" level="WARN"/>
-    <logger name="rpc" level="ERROR"/>
 </configuration>

@@ -52,6 +52,10 @@ public class MqttSettingsApplier {
         ifPresent(s, "batchSize",       v -> props.setBatchSize(parseInt(v, props.getBatchSize())));
         ifPresent(s, "bufferCapacity",  v -> props.setBufferCapacity(parseInt(v, props.getBufferCapacity())));
         ifPresent(s, "configRefreshMs", v -> props.setConfigRefreshMs(parseInt(v, props.getConfigRefreshMs())));
+        ifPresent(s, "embeddedEnabled", v -> props.getEmbedded().setEnabled(Boolean.parseBoolean(v)));
+        ifPresent(s, "embeddedPort",    v -> props.getEmbedded().setPort(parseInt(v, props.getEmbedded().getPort())));
+        ifPresent(s, "embeddedBind",    v -> props.getEmbedded().setBindAddress(v));
+        ifPresent(s, "embeddedRequireAuth", v -> props.getEmbedded().setRequireAuth(Boolean.parseBoolean(v)));
         // ОГРАНИЧЕНИЕ: batchIntervalMs читается @Scheduled(fixedDelayString) при старте
         // контекста — смена в рантайме подхватится только после рестарта приложения.
         ifPresent(s, "batchIntervalMs", v -> props.setBatchIntervalMs(parseInt(v, props.getBatchIntervalMs())));

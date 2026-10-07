@@ -61,10 +61,11 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         nav.addItem(new SideNavItem("Servers & Tags", MasterDetailView.class));
         nav.addItem(new SideNavItem("Import/Export", ImportExportView.class));
         nav.addItem(new SideNavItem("MQTT Dashboard", MqttDashboardView.class));
-        nav.addItem(new SideNavItem("Settings", SettingsView.class));
         nav.addItem(new SideNavItem("Users", UsersView.class));          // ADMIN
         nav.addItem(new SideNavItem("Users OPC", UsersOpcView.class));   // ADMIN
+        nav.addItem(new SideNavItem("Audit", AuditView.class));          // ADMIN (ТЗ §5.9)
         nav.addItem(new SideNavItem("Profile", ProfileView.class));
+        nav.addItem(new SideNavItem("Settings", SettingsView.class));
         drawerLayout.add(nav);
         addToDrawer(drawerLayout);
     }

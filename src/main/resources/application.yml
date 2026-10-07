@@ -12,27 +12,32 @@ spring:
     password: TestTest # В продакшене использовать Jasypt или переменные окружения
     driver-class-name: org.postgresql.Driver
     hikari:
-      maximum-pool-size: 10
+      maximum-pool-size: 25                # S-11: 15 поллеров + calc + mqtt + UI + аудит + REST
+      minimum-idle: 5
 
   jpa:
     open-in-view: false
     hibernate:
-      ddl-auto: update
+      ddl-auto: validate
     properties:
       hibernate:
 #        dialect: org.hibernate.dialect.PostgreSQLDialect
         jdbc:
           time_zone: UTC
+          batch_size: 50
+        order_inserts: true
+        order_updates: true
 
   flyway:
-    enabled: false
+    enabled: true
     locations: classpath:db/migration
-    baseline-on-migrate: false
+    baseline-on-migrate: true
+    baseline-version: 1
   # Security (Базовая настройка, будет доработана в SecurityConfig)
-  security:
-    user:
-      name: admin
-      password: admin # Заменить на хэш/шифрование
+#  security:
+#    user:
+#      name: admin
+#      password: admin # Заменить на хэш/шифрование
 
 # Custom Application Properties
 management:
@@ -48,6 +53,12 @@ management:
       show-details: always
     prometheus:
       enabled: true
+
+springdoc:
+  api-docs:
+    enabled: true   # Swagger открывать только на стенде (§5.10)
+  swagger-ui:
+    enabled: true
 
 app:
   os:
@@ -93,19 +104,27 @@ app:
     buffer-capacity: ${MQTT_BUFFER_CAPACITY:10000}
     # Интервал проверки конфигурации
     config-refresh-ms: ${MQTT_CONFIG_REFRESH_MS:5000}
+    embedded:
+      enabled: ${MQTT_EMBEDDED_ENABLED:false}
+      port: ${MQTT_EMBEDDED_PORT:1883}
+      bind-address: ${MQTT_EMBEDDED_BIND:127.0.0.1}   # 0.0.0.0 = доступ по сети (не для анонима в проде)
+      require-auth: ${MQTT_EMBEDDED_AUTH:false}       # клиенты = логин/пароль публикатора (Settings → MQTT)
   csv:
     separator: ";"
     encoding: "UTF-8"
   opcda:
-    default-refresh-period-ms: 1000
     notfound-recheck-ms: 300000      # B5: период речеки Bad_NotFound
-    default-reconnect-interval-ms: 5000
-    max-connections: 10
-    connection-timeout-ms: 10000
-    enable-async-by-default: true
     reconnect-check-interval-ms: 5000
+      # S-5: item'ов на одну DCOM-группу подписки. Сотни item'ов в одной группе
+      # подвешивают bind() (данные эксплуатации Utgard). Дефолт 100.
+    # Системное свойство (-D), не yml-ключ: OpcDaClient — не Spring-бин
+    # (паттерн app.opcda.string-encoding-autofix).
     operation-timeout-ms: 20000   # логический таймаут connect/test/reconnect (> rpc.socketTimeout)
-    polling-interval-ms: 1000 # <-- НОВЫЙ ПАРАМЕТР: базовый интервал опроса тегов
+      # Строковые значения DA: автофикс кириллического mojibake (OpcDaValues.fixCyrillicMojibake).
+      # Управление: -Dapp.opcda.string-encoding-autofix=false (системное свойство, не yml)
+    polling-interval-ms: 1000    # P2-6: теперь реально потребляется ConnectionPoller
+    health-check-divider: 1
+    failed-after-attempts: 5     # P-F: N подряд неудач => статус FAILED (backoff продолжает работать)# P2-7: раз в N циклов полный DCOM health-check (1 = каждый цикл, ТЗ §6 ≤2 c)
     discovery:
       method: auto                     # auto | opcenum | registry | wmi
       prog-id-prefixes: "OPC.,InSAT.,arOPC.,opcserversim.,Matrikon.,Kepware."   # только для WMI
@@ -121,13 +140,16 @@ logging:
     root: WARN
     com.opcproxy.mqtt: WARN
     com.opcproxy.opcda: INFO
+    com.opcproxy: INFO
     com.opcproxy.opcua: INFO
     org.eclipse.milo: WARN
     org.jinterop: WARN      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
-    rpc: WARN              # низкоуровневый RPC-транспорт
+    rpc: WARN
+    io.moquette: WARN      # встроенный брокер: INFO сыпет сессионными событиями
+    io.netty: WARN   # низкоуровневый RPC-транспорт
     org.jinterop.dcom.core.JISession: ERROR   # prepareForReleaseRef WARN-шум при destroy сессий
     org.jinterop.dcom.core.PingObject: OFF
-    org.openscada.opc.lib.da.AccessBase: ERROR
+    org.openscada.opc.lib.da.AccessBase: OFF
     # ===== ВРЕМЕННО: шум недоступных DCOM/брокера. Удалить блок после стабилизации стенда =====
     com.opcproxy.opcda.OpcDaClient: OFF            # WARN «Failed to connect» на каждом backoff-ретрае
     org.openscada.opc.lib.da.Server: ERROR         # INFO «Socket timeout/Failed to connect/Destroying session»

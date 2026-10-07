@@ -1,5 +1,6 @@
 package com.opcproxy.ui.views;
 
+import com.opcproxy.mqtt.EmbeddedMqttBrokerService;
 import com.opcproxy.mqtt.MqttPublisherService;
 import com.opcproxy.mqtt.MqttSettingsApplier;
 import com.opcproxy.security.PasswordCipher;
@@ -32,9 +33,16 @@ public class MqttSettingsView extends VerticalLayout {
 
     private final SettingsService settingsService;
     private final MqttPublisherService mqttPublisherService;
-    private final PasswordCipher passwordCipher;          // + новый параметр
+    private final PasswordCipher passwordCipher;
     private final MqttSettingsApplier settingsApplier;    // + новый параметр
+
     private final Icon statusIcon = new Icon(VaadinIcon.CIRCLE);   // поле (была локальной)
+    private final EmbeddedMqttBrokerService embeddedBrokerService;
+    private final Checkbox embeddedEnabledCheckbox = new Checkbox("Встроенный MQTT-брокер (для стенда)");
+
+    private final IntegerField embeddedPortField = new IntegerField("Порт встроенного брокера");
+    private final Checkbox embeddedRequireAuthCheckbox =
+            new Checkbox("Требовать аутентификацию клиентов (логин/пароль публикатора)");
 
     private final Checkbox enabledCheckbox = new Checkbox("Включить MQTT-публикацию");
     private final TextField brokerField = new TextField("Адрес брокера (URL)");
@@ -50,11 +58,12 @@ public class MqttSettingsView extends VerticalLayout {
     public MqttSettingsView(SettingsService settingsService,
                             MqttPublisherService mqttPublisherService,
                             PasswordCipher passwordCipher,
-                            MqttSettingsApplier settingsApplier) {
+                            MqttSettingsApplier settingsApplier, EmbeddedMqttBrokerService embeddedBrokerService) {
         this.settingsService = settingsService;
         this.mqttPublisherService = mqttPublisherService;
         this.passwordCipher = passwordCipher;
         this.settingsApplier = settingsApplier;
+        this.embeddedBrokerService = embeddedBrokerService;
         addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         setSizeFull();
         createHeader();
@@ -72,10 +81,12 @@ public class MqttSettingsView extends VerticalLayout {
         header.setSpacing(true);
         add(header);
     }
+
     private void refreshStatusIcon() {
         statusIcon.getStyle().set("color", mqttPublisherService.isConnected()
                 ? "var(--lumo-success-color)" : "var(--lumo-error-color)");
     }
+
     private void createForm() {
         FormLayout form = new FormLayout();
         form.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 1), new FormLayout.ResponsiveStep("600px", 2));
@@ -86,11 +97,35 @@ public class MqttSettingsView extends VerticalLayout {
         qosBox.setItemLabelGenerator(q -> "QoS " + q + " (" + getQosDescription(q) + ")");
         form.add(qosBox, retainCheckbox, new Hr(), usernameField, passwordField, new Hr());
 
-        bufferCapacityField.setMin(100); bufferCapacityField.setStep(100);
+        // Встроенный Moquette-брокер (стенд): при включении подставляем адрес
+        // брокера, если там дефолт/пусто (пользователь видит и может изменить)
+        embeddedPortField.setMin(1024);
+        embeddedPortField.setMax(65535);
+        embeddedPortField.setHelperText("Если на стенде уже есть внешний брокер (Mosquitto) "
+                + "на этом порту — не включайте встроенный");
+        embeddedEnabledCheckbox.addValueChangeListener(e -> {
+            if (Boolean.TRUE.equals(e.getValue())) {
+                String cur = brokerField.getValue() == null ? "" : brokerField.getValue().trim();
+                if (cur.isBlank() || "tcp://localhost:1883".equals(cur)
+                        || "tcp://127.0.0.1:1883".equals(cur)) {
+                    int p = embeddedPortField.getValue() != null ? embeddedPortField.getValue() : 1883;
+                    brokerField.setValue("tcp://127.0.0.1:" + p);
+                }
+            }
+        });
+        embeddedRequireAuthCheckbox.setHelperText(
+                "Клиенты подключаются с теми же username/password, что и публикатор "
+                        + "(поля Username/Password выше). Если креды не заданы — "
+                        + "брокер не запустится (fail-closed).");
+        form.add(embeddedEnabledCheckbox, embeddedPortField, embeddedRequireAuthCheckbox, new Hr());
+
+        bufferCapacityField.setMin(100);
+        bufferCapacityField.setStep(100);
         bufferCapacityField.setHelperText("Макс. сообщений в очереди при потере связи");
         form.add(bufferCapacityField);
 
-        configRefreshField.setMin(1000); configRefreshField.setStep(1000);
+        configRefreshField.setMin(1000);
+        configRefreshField.setStep(1000);
         configRefreshField.setHelperText("Как часто перечитывать publishMqtt из БД");
         form.add(configRefreshField);
 
@@ -119,11 +154,32 @@ public class MqttSettingsView extends VerticalLayout {
         brokerField.setValue(settings.getOrDefault("broker", "tcp://localhost:1883"));
         clientIdField.setValue(settings.getOrDefault("clientId", "opc-da-ua-gateway"));
         baseTopicField.setValue(settings.getOrDefault("baseTopic", "gateway/default"));
-        try { qosBox.setValue(Integer.parseInt(settings.getOrDefault("qos", "1"))); } catch (Exception e) { qosBox.setValue(1); }
+        try {
+            qosBox.setValue(Integer.parseInt(settings.getOrDefault("qos", "1")));
+        } catch (Exception e) {
+            qosBox.setValue(1);
+        }
         retainCheckbox.setValue(Boolean.parseBoolean(settings.getOrDefault("retain", "false")));
         usernameField.setValue(settings.getOrDefault("username", ""));
-        try { bufferCapacityField.setValue(Integer.parseInt(settings.getOrDefault("bufferCapacity", "10000"))); } catch (Exception e) { bufferCapacityField.setValue(10000); }
-        try { configRefreshField.setValue(Integer.parseInt(settings.getOrDefault("configRefreshMs", "5000"))); } catch (Exception e) { configRefreshField.setValue(5000); }
+        try {
+            bufferCapacityField.setValue(Integer.parseInt(settings.getOrDefault("bufferCapacity", "10000")));
+        } catch (Exception e) {
+            bufferCapacityField.setValue(10000);
+        }
+        try {
+            configRefreshField.setValue(Integer.parseInt(settings.getOrDefault("configRefreshMs", "5000")));
+        } catch (Exception e) {
+            configRefreshField.setValue(5000);
+        }
+        embeddedEnabledCheckbox.setValue(Boolean.parseBoolean(
+                settings.getOrDefault("embeddedEnabled", "false")));
+        embeddedRequireAuthCheckbox.setValue(Boolean.parseBoolean(
+                settings.getOrDefault("embeddedRequireAuth", "false")));
+        try {
+            embeddedPortField.setValue(Integer.parseInt(settings.getOrDefault("embeddedPort", "1883")));
+        } catch (Exception e) {
+            embeddedPortField.setValue(1883);
+        }
     }
 
     private void saveSettings() {
@@ -145,12 +201,20 @@ public class MqttSettingsView extends VerticalLayout {
         }
         settings.put("bufferCapacity", String.valueOf(bufferCapacityField.getValue()));
         settings.put("configRefreshMs", String.valueOf(configRefreshField.getValue()));
+        settings.put("embeddedEnabled", String.valueOf(embeddedEnabledCheckbox.getValue()));
+        settings.put("embeddedRequireAuth", String.valueOf(embeddedRequireAuthCheckbox.getValue()));
+
+        if (embeddedPortField.getValue() != null) {          // null не пишем в БД
+            settings.put("embeddedPort", String.valueOf(embeddedPortField.getValue()));
+        }
 
         settingsService.saveSettings("mqtt", settings);
 
-        // P0-1, вариант 1: применяем НЕМЕДЛЕННО — БД -> MqttProperties ->
-        // пересоздание Paho-клиента (ТЗ §5.8 «переподключение брокера»)
+        // P0-1, вариант 1: применяем НЕМЕДЛЕННО. ПОРЯДОК ВАЖЕН:
+        // 1) БД -> MqttProperties; 2) встроенный брокер (должен слушать порт
+        // ДО подключения Paho); 3) пересоздание Paho-клиента
         settingsApplier.loadFromDb();
+        embeddedBrokerService.sync();
         mqttPublisherService.restartClient();
 
         Notification.show("Настройки MQTT применены (переподключение к брокеру выполняется)",

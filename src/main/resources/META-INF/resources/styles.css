@@ -1,69 +1,24 @@
 /* Add your styles here */
 
-.app-logo {
-    border-radius: min(40%, var(--vaadin-radius-m));
-    margin-inline-start: var(--vaadin-padding-inline-container);
-}
+/* ============================================================
+   Тема шлюза (ТЗ 5.0 §4: Lumo). Токены — ТОЛЬКО --lumo-*.
+   Aura-таблица стилей удалена из Application (смешение тем).
+   ============================================================ */
 
-.app-name {
-    font-weight: var(--aura-font-weight-semibold);
-    font-size: var(--aura-font-size-l);
-}
-
-.app-footer {
-    color: var(--vaadin-text-color-secondary);
-    font-size: var(--aura-font-size-s);
-}
-
-/* TODO: This is only for demo purposes. You can delete it. */
-vaadin-side-nav:has(vaadin-side-nav-item:only-child)::after {
-    display: block;
-    content: "More menu items will appear here when you add more views.";
-    font-size: var(--aura-font-size-s);
-    color: var(--vaadin-text-color-secondary);
-    box-sizing: border-box;
-    padding: 1em;
-    max-width: 14em;
-    min-width: 100%;
-    white-space: normal;
-}
-/* Инженерный стиль для OPC DA-UA Proxy */
-
-/* Компактные таблицы и моноширинный шрифт для данных */
+/* Инженерный стиль: моноширинный грид (ТЗ 5.0 §5.9) */
 vaadin-grid {
-    font-family: "Consolas", "Courier New", monospace;
+    font-family: var(--lumo-font-family-mono, monospace);
     font-size: var(--lumo-font-size-s);
 }
 
-/* Статусные индикаторы качества */
-.status-good {
-    color: var(--lumo-success-color);
-    font-weight: bold;
-}
+/* Качество (бейджи Dashboard/гридов) */
+.status-good      { color: var(--lumo-success-color); font-weight: bold; }
+.status-bad       { color: var(--lumo-error-color);   font-weight: bold; }
+.status-uncertain { color: var(--lumo-warning-color); font-weight: bold; }
 
-.status-bad {
-    color: var(--lumo-error-color);
-    font-weight: bold;
-}
-
-.status-uncertain {
-    color: var(--lumo-warning-color);
-    font-weight: bold;
-}
-
-vaadin-grid::part(row-error),
-vaadin-grid::part(row-error-cell) {
-    background-color: var(--lumo-error-color-10pct);
-}
-
-vaadin-grid::part(row-warning),
-vaadin-grid::part(row-warning-cell) {
-    background-color: var(--lumo-warning-color-10pct);
-}
-/* ============================================================
-   Этап 3 (ТЗ 4.2 §4.2): подсветка строк Grid по part-именам.
-   Part выставляет Grid.setPartNameGenerator(...) -> ::part().
-   ============================================================ */
-/*vaadin-grid::part(row-warning) { background-color: var(--lumo-warning-color-10pct); }*/
-/*vaadin-grid::part(row-error)   { background-color: var(--lumo-error-color-10pct); }*/
+/* Подсветка строк по part-генераторам (MasterDetailView.detailRowClass).
+   Part живёт на СТРОКЕ; варианты «row-*-cell» Grid не генерирует — удалены. */
+vaadin-grid::part(row-error)   { background-color: var(--lumo-error-color-10pct); }
+vaadin-grid::part(row-warning) { background-color: var(--lumo-warning-color-10pct); }
 vaadin-grid::part(row-success) { background-color: var(--lumo-success-color-10pct); }
+

@@ -1,9 +1,9 @@
 package com.opcproxy.opcda.async;
 
-import com.opcproxy.opcda.ConnectionState;
 import com.opcproxy.opcda.OpcDaClient;
 import com.opcproxy.opcda.credentials.ConnectionCredentialsResolver;
 import com.opcproxy.persistence.entity.OpcDaConnection;
+import com.opcproxy.persistence.repository.OpcDaConnectionUserOpcRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -28,6 +28,8 @@ public class ConnectionTestService {
     private final ConnectionCredentialsResolver credentialsResolver;
     private final com.opcproxy.tags.TagRegistry tagRegistry;
     private final OpcDaExecutorService executor;
+    /** Q-12: фиксация результата теста в метаданных привязки (last_verified_at/status). */
+    private final OpcDaConnectionUserOpcRepository bindingRepository;
 
     public CompletableFuture<TestResult> testAsync(OpcDaConnection connection) {
         Long id = Objects.requireNonNullElse(connection.getId(), -1L);
@@ -38,6 +40,7 @@ public class ConnectionTestService {
                 client.connect();
                 boolean alive = client.checkAlive();
                 client.disconnect();
+                recordVerifyResult(connection.getId(), alive);        // Q-12
                 return alive
                         ? TestResult.success("Подключение успешно установлено")
                         : TestResult.failure("Сервер подключился, но health-check не прошёл");
@@ -45,11 +48,32 @@ public class ConnectionTestService {
                 try {
                     client.disconnect();
                 } catch (Exception ignore) { /* уже развалилось */ }
+                recordVerifyResult(connection.getId(), false);        // Q-12
                 return TestResult.failure(friendlyError(e));
             }
         });
     }
-
+    /**
+     * Q-12: результат теста — в метаданные привязки (entity-комментарий
+     * «пишутся Test-сервисом и tryConnect»). Записываем ТОЛЬКО когда тестируется
+     * существующее подключение с id (временные probe-копии с id=null игнорируем).
+     */
+    private void recordVerifyResult(Long connectionId, boolean ok) {
+        if (connectionId == null) return;
+        try {
+            bindingRepository.findByConnectionId(connectionId).ifPresent(b -> {
+                b.setLastVerifiedAt(java.time.LocalDateTime.now());
+                b.setLastVerifyStatus(ok
+                        ? com.opcproxy.persistence.entity.OpcDaConnectionUserOpc.VerifyStatus.OK
+                        : com.opcproxy.persistence.entity.OpcDaConnectionUserOpc.VerifyStatus.FAILED);
+                bindingRepository.save(b);
+            });
+        } catch (Exception e) {
+            // метаданные — не критичны: тест не должен падать из-за них
+            org.slf4j.LoggerFactory.getLogger(ConnectionTestService.class)
+                    .debug("recordVerifyResult({}) failed: {}", connectionId, e.getMessage());
+        }
+    }
     /**
      * Тест несохранённого подключения: plaintext шифруется во временную копию.
      * id НЕ переносим для случая нового подключения (null -> резолвер сразу legacy);

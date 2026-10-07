@@ -6,6 +6,7 @@ import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
+import com.opcproxy.ui.UiPollRegistry;
 import com.opcproxy.ui.services.TagService;
 import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.DetachEvent;
@@ -165,7 +166,7 @@ public class TagsView extends VerticalLayout {
     protected void onAttach(AttachEvent event) {
         super.onAttach(event);
         UI ui = event.getUI();
-        ui.setPollInterval(1000);                 // браузер пингует сервер раз в секунду
+        UiPollRegistry.acquire(ui, 1000);               // браузер пингует сервер раз в секунду
         pollRegistration = ui.addPollListener(e ->
                 valueSpans.keySet().forEach(this::applyValue));
     }
@@ -176,7 +177,7 @@ public class TagsView extends VerticalLayout {
             pollRegistration.remove();
             pollRegistration = null;
         }
-        event.getUI().setPollInterval(-1);
+        UiPollRegistry.release(event.getUI());
         super.onDetach(event);
     }
 

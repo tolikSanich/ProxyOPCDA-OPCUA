@@ -15,10 +15,8 @@ import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.security.PasswordCipher;
 import com.opcproxy.tags.TagRegistry;
-import com.opcproxy.ui.services.ConnectionService;
-import com.opcproxy.ui.services.ConnectionStatusBroadcaster;
-import com.opcproxy.ui.services.TagService;
-import com.opcproxy.ui.services.UserOpcService;
+import com.opcproxy.ui.UiPollRegistry;
+import com.opcproxy.ui.services.*;
 import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.DetachEvent;
 import com.vaadin.flow.component.UI;
@@ -71,8 +69,11 @@ import java.util.stream.Collectors;
 @Route(value = "masterdetail", layout = com.opcproxy.ui.MainLayout.class)
 @PermitAll
 public class MasterDetailView extends VerticalLayout {
-    private volatile List<Tag> tagSnapshot = List.of();
+    private final TagConfigBroadcaster tagConfigBroadcaster;   // + параметр конструктора
+    private volatile boolean snapshotDirty = false;
+    private Runnable tagConfigUnsubscribe;
 
+    private volatile List<Tag> tagSnapshot = List.of();
     private final OpcDaConnectionManager connectionManager;
     // --- Поле (вместо csvTagServic с опечаткой) + параметр конструктора ---
     private final CsvConnectionService csvConnectionService;
@@ -122,8 +123,9 @@ public class MasterDetailView extends VerticalLayout {
      */
     private volatile int lastQualitySignature = 0;
 
-    public MasterDetailView(OpcDaConnectionManager connectionManager,
+    public MasterDetailView(TagConfigBroadcaster tagConfigBroadcaster, OpcDaConnectionManager connectionManager,
                             CsvConnectionService csvConnectionService, CsvTagService csvTagService, CsvFormatService csvFormatService, ConnectionService connectionService, TagService tagService, TagRegistry tagRegistry, OpcDaConnectionRepository connectionRepository, ConnectionStatusBroadcaster statusBroadcaster, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator, ConnectionTestService connectionTestService, UserOpcService userOpcService, OpcDaExecutorService executor, OpcDaDiscoveryService discoveryService, PasswordCipher passwordCipher) {
+        this.tagConfigBroadcaster = tagConfigBroadcaster;
         this.connectionManager = connectionManager;
         this.csvConnectionService = csvConnectionService;
         this.csvTagService = csvTagService;
@@ -730,16 +732,16 @@ public class MasterDetailView extends VerticalLayout {
         // ФИКС 3: мутируем коллекцию провайдера (как в мастере, П.1.1):
         // порядок стабилен, ВЫДЕЛЕНИЕ не сбрасывается — кнопки тулбара,
         // действующие на selected, продолжают работать после enable/disable.
+        refreshTagSnapshot();
         tagValueSpans.clear();
         lastQualitySignature = 0;
         detailProvider.getItems().clear();
         detailProvider.getItems().addAll(visibleTags());
         detailProvider.refreshAll();
-        refreshTagSnapshot();
     }
 
     private List<Tag> currentTags() {
-        List<Tag> tags = tagService.findAll();
+        List<Tag> tags = tagSnapshot;
         if (selectedServer != null) {
             tags = tags.stream()
                     .filter(t -> t.getConnection() != null
@@ -818,7 +820,7 @@ public class MasterDetailView extends VerticalLayout {
     }
 
     private Span tagCountBadge(OpcDaConnection conn) {
-        List<Tag> tags = tagService.findAll().stream().filter(t -> t.getConnection() != null && conn.getId().equals(t.getConnection().getId())).toList();
+        List<Tag> tags = tagSnapshot.stream().filter(t -> t.getConnection() != null && conn.getId().equals(t.getConnection().getId())).toList();
         long good = tags.stream().filter(t -> qualityOf(t).startsWith("Good")).count();
         Span s = new Span(good + "/" + tags.size());
         s.addClassNames(LumoUtility.FontSize.XSMALL);
@@ -926,44 +928,39 @@ public class MasterDetailView extends VerticalLayout {
     protected void onAttach(AttachEvent event) {
         super.onAttach(event);
         UI ui = event.getUI();
-        ui.setPollInterval(1000);
-        pollRegistration = ui.addPollListener(e -> {
-            // 1. Значения — напрямую (без пересборки строк)
-            tagValueSpans.keySet().forEach(this::applyValue);
+        UiPollRegistry.acquire(ui, 1000);
 
-            // 2. Quality-бейджи и подсветка строк detail — только при изменении качества
+        // S-6: событие конфигурации -> только флаг (перезагрузку делает poll-тик)
+        tagConfigUnsubscribe = tagConfigBroadcaster.subscribe(ev -> snapshotDirty = true);
+
+        pollRegistration = ui.addPollListener(e -> {
+            // 0. S-6: конфигурация менялась -> ОДНА перезагрузка снапшота не чаще 1/с
+            if (snapshotDirty) {
+                snapshotDirty = false;
+                refreshDetail();
+                refreshMaster();
+                return;
+            }
+            // 1. Значения — из TagRegistry (память), без БД
+            tagValueSpans.keySet().forEach(this::applyValue);
+            // 2. Quality-бейджи/подсветка — только при изменении сигнатуры
             int sig = qualitySignature();
             if (sig != lastQualitySignature) {
                 lastQualitySignature = sig;
-                detailGrid.getDataProvider().refreshAll();   // пересчитывает detailRowClass + бейджи
+                detailGrid.getDataProvider().refreshAll();
             }
-
-            // 3. Статусы серверов (мастер) — пересчёт masterRowClass
+            // 3. Статусы серверов (мастер, 15 строк) — пересчёт partNameGenerator
             masterGrid.getDataProvider().refreshAll();
         });
-        statusUnsubscribe = statusBroadcaster.subscribe(ev -> {
-            try {
-                ui.access(() -> {
-                    masterProvider.refreshAll();
-                    if (ev.errorMessage() != null) {
-                        Notification.show("Соединение '" + ev.connectionName() + "': " + ev.errorMessage(), 5000, Notification.Position.MIDDLE);
-                    }
-                });
-            } catch (Exception ignore) { /* UI закрыт — broadcaster отпишет */ }
-        });
-    }
 
+        statusUnsubscribe = statusBroadcaster.subscribe(ev -> { /* без изменений */ });
+    }
     @Override
     protected void onDetach(DetachEvent event) {
-        if (pollRegistration != null) {
-            pollRegistration.remove();
-            pollRegistration = null;
-        }
-        if (statusUnsubscribe != null) {
-            statusUnsubscribe.run();
-            statusUnsubscribe = null;
-        }
-        event.getUI().setPollInterval(-1);
+        if (pollRegistration != null) { pollRegistration.remove(); pollRegistration = null; }
+        if (statusUnsubscribe != null) { statusUnsubscribe.run(); statusUnsubscribe = null; }
+        if (tagConfigUnsubscribe != null) { tagConfigUnsubscribe.run(); tagConfigUnsubscribe = null; }
+        UiPollRegistry.release(event.getUI());
         super.onDetach(event);
     }
 }

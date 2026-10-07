@@ -267,7 +267,7 @@ public class CertificateService {
                 "Certificate",
                 "UPLOAD",
                 null,
-                folder + ":" + fileName + " (CN: " + info.cn() + ")"
+                folder + ":" + fileName + " (CN: " + info.cn() + ")",null
         , currentActor()));
         log.info("Certificate uploaded: {} -> {}/{}", fileName, folder, info.cn());
 
@@ -301,7 +301,7 @@ public class CertificateService {
         Files.delete(file);
         auditService.handleAuditEvent(new AuditEvent(
                 null, "Certificate", "DELETE", null, folder + ":" + fileName
-        ,currentActor()));
+        ,currentActor(), null));
         log.info("Certificate deleted: {}/{}", folder, fileName);
     }
     /**
@@ -349,7 +349,7 @@ public class CertificateService {
 
         auditService.handleAuditEvent(new AuditEvent(
                 null, "Certificate", "UPDATE", null,
-                "Активный сертификат: " + humanReadable,currentActor()));
+                "Активный сертификат: " + humanReadable,currentActor(), null));
         log.info("Активный сертификат -> {} (применится при перезапуске приложения)", humanReadable);
     }
     /**
@@ -369,7 +369,7 @@ public class CertificateService {
 
         auditService.handleAuditEvent(new AuditEvent(
                 null, "Certificate", "ACCEPT", "rejected", "trusted:" + fileName
-        ,currentActor()));
+        ,currentActor(), null));
         log.info("Certificate accepted: {} -> trusted", fileName);
     }
 
@@ -420,7 +420,7 @@ public class CertificateService {
                 "CREATE",
                 null,
                 "self-signed:" +
-                info.cn(),currentActor()));
+                info.cn(),currentActor(), null));
 
         log.info("Self-signed certificate created and ACTIVATED (pending restart): {}", info.cn());
         return info;

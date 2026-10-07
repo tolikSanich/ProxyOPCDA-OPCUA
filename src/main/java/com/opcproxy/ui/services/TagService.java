@@ -1,13 +1,20 @@
 package com.opcproxy.ui.services;
 
 import com.opcproxy.calc.SpelCalcEngine;
+import com.opcproxy.opcda.async.TagConfigChangedEvent;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.repository.TagRepository;
 import com.opcproxy.tags.TagRegistry;
+import io.swagger.v3.oas.annotations.Operation;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 
 import java.util.Collection;
 import java.util.List;
@@ -74,28 +81,68 @@ public class TagService {
                     id, tag.getConnection() != null ? tag.getConnection().getId() : null));
         }
     }
+    /**
+     * P2-10: удаление ВСЕХ тегов (CSV replace) ОДНОЙ транзакцией и ОДНИМ
+     * агрегированным событием (принцип Q-18) — раньше replace-импорт звал
+     * delete(id) в цикле: шторм wakeUp + пересборок UA-узлов.
+     * connectionId=null: поллеры не будим (набор тегов пересчитывают каждый цикл),
+     * AddressSpaceBuilder.syncAll() снимет UA-узлы после коммита.
+     */
+    @Transactional
+    public int deleteAll() {
+        List<Tag> tags = tagRepository.findAll();
+        tags.forEach(t -> {
+            calcEngine.invalidate(t.getId());
+            tagRegistry.unregisterTag(t.getId());
+        });
+        tagRepository.deleteAllInBatch();
+        if (!tags.isEmpty()) {
+            eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
+                    null, null));
+        }
+        return tags.size();
+    }
 
     @Transactional
     public void setEnabled(Long id, boolean enabled) {
         tagRepository.findById(id).ifPresent(tag -> applyEnabled(tag, enabled));
     }
-    /** П.1.2: все теги сервера следуют за сервером. @return число изменённых. */
+    /**
+     * S-10: bulk enable/disable — saveAll + ОДНО агрегированное событие.
+     * Было: applyEnabled на каждый тег => 7000 save + 7000 событий (шторм wakeUp/syncAll).
+     * ТЗ 5.0 §5.3 (Bulk), решение Q-18.
+     */
     @Transactional
     public int setEnabledByConnection(Long connectionId, boolean enabled) {
-        int changed = 0;
-        for (Tag t : tagRepository.findByConnectionId(connectionId)) {
-            if (applyEnabled(t, enabled)) changed++;
-        }
-        return changed;
+        return applyEnabledBulk(tagRepository.findByConnectionId(connectionId), enabled, connectionId);
     }
 
-    /** П.1.4: bulk для набора id (отображаемые в detail теги). */
     @Transactional
     public int setEnabledMany(Collection<Long> ids, boolean enabled) {
+        return applyEnabledBulk(tagRepository.findAllById(ids), enabled, null);
+    }
+
+    private int applyEnabledBulk(List<Tag> tags, boolean enabled, Long connIdForEvent) {
         int changed = 0;
-        for (Long id : ids) {
-            Tag t = tagRepository.findById(id).orElse(null);
-            if (t != null && applyEnabled(t, enabled)) changed++;
+        java.time.Instant now = java.time.Instant.now();
+        for (Tag t : tags) {
+            boolean cur = Boolean.TRUE.equals(t.getEnabled());
+            if (cur == enabled) {
+                if (!enabled) {
+                    tagRegistry.registerTag(t);
+                    tagRegistry.updateTagValue(t.getId(), null, "Bad_Disabled", now);
+                }
+                continue;
+            }
+            t.setEnabled(enabled);
+            tagRegistry.registerTag(t);
+            if (!enabled) tagRegistry.updateTagValue(t.getId(), null, "Bad_Disabled", now);
+            changed++;
+        }
+        if (changed > 0) {
+            tagRepository.saveAll(tags);
+            eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
+                    null, connIdForEvent));       // null tagId => syncAll-дебаунс + wakeUp поллеров
         }
         return changed;
     }
@@ -183,9 +230,21 @@ public class TagService {
             tagRepository.delete(t);
         });
         if (!tags.isEmpty()) {
-            eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
+            eventPublisher.publishEvent(new TagConfigChangedEvent(
                     null, connectionId));
         }
         return tags.size();
     }
+    /** Пагинируемый список для REST (7000 тегов одним ответом — не вариант, НФТ-06). */
+    @Transactional(readOnly = true)
+    public Page<Tag> findPage(String connectionName,
+                              Pageable pageable) {
+        Specification<Tag> spec = (root, q, cb) ->
+                (connectionName == null || connectionName.isBlank())
+                        ? cb.conjunction()
+                        : cb.equal(root.get("connection").get("name"), connectionName);
+        return tagRepository.findAll(spec, pageable);
+    }
+
+
 }

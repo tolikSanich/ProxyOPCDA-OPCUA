@@ -112,13 +112,6 @@ public class UaCertificateManager {
         log.info("UA certificate loaded: source={}, subject={}, SAN URI={}, algo=SHA256withRSA",
                 activeSource, certificate.getSubjectX500Principal().getName(), applicationUri);
     }
-    /** P0-остаток 16:33: inproc-рестарт из другого cwd терял pki/own/server.der. */
-    private File pkiFile(String... segments) {
-        Path base = Paths.get(pkiDir).isAbsolute()
-                ? Paths.get(pkiDir)
-                : Paths.get(System.getProperty("user.dir"), pkiDir);
-        return base.resolve(String.join("/", segments)).toFile();
-    }
 
     /** .der -> соседний .pfx (то же базовое имя). */
     private File pfxFor(File der) {

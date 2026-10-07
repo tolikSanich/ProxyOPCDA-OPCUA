@@ -9,6 +9,7 @@ import java.util.List;
 public final class RestDtos {
 
     private RestDtos() {}
+    public record TagPageDto(List<TagDto> items, int page, int totalPages, long totalElements) {}
 
     public record ConnectionDto(Long id, String name, String host, String progIdOrClsid,
                                 String username, String domain, boolean enabled,
@@ -40,12 +41,4 @@ public final class RestDtos {
                             int tagsTotal, int tagsGood, String opcUaEndpoint) {}
 
     public record ImportResultDto(int total, int created, int updated, int errors) {}
-    public record BrowseNodeDto(
-            String name,
-            String itemId,
-            boolean isBranch,
-            List<BrowseNodeDto> children
-    ) {
-
-    }
 }

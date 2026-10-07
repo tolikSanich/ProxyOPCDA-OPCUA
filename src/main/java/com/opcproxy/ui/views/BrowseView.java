@@ -1,6 +1,7 @@
 package com.opcproxy.ui.views;
 
 import com.opcproxy.calc.CalcDependencyValidator;
+import com.opcproxy.opcda.BrowseNodeDto;
 import com.opcproxy.opcda.OpcDaConnectionManager;
 import com.opcproxy.opcda.async.OpcDaExecutorService;
 import com.opcproxy.persistence.entity.OpcDaConnection;
@@ -9,7 +10,6 @@ import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.enums.SourceType;
 import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
-import com.opcproxy.rest.dto.RestDtos.BrowseNodeDto;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.services.ConnectionService;
 import com.opcproxy.ui.services.TagService;

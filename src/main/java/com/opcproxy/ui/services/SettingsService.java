@@ -117,7 +117,7 @@ public class SettingsService {
         Map<String, String> defaults = new HashMap<>();
         defaults.put("defaultRefreshPeriodMs", "1000");
         defaults.put("reconnectIntervalMs", "5000");
-        defaults.put("maxConnections", "10");
+        defaults.put("maxConnections", "30");
         defaults.put("connectionTimeoutMs", "10000");
 
         Map<String, String> stored = getSettings("opcda");

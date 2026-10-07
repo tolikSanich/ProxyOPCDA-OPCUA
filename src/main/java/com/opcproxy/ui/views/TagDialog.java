@@ -325,10 +325,8 @@ public class TagDialog extends Dialog {
                     .anyMatch(c -> c.getId().equals(presetConnection.getId()))) {
                 connectionBox.setValue(presetConnection);
             } else if (presetConnection != null) {
-                connectionBox.setItems(new java.util.ArrayList<>(
-                        connectionRepository.findAll()) {{
-                    // редкий случай: сервер вне текущего списка — обновляем и выбираем
-                }});
+                // редкий случай: сервер вне текущего списка — обновляем и выбираем
+                connectionBox.setItems(connectionRepository.findAll());
                 connectionRepository.findById(presetConnection.getId())
                         .ifPresent(connectionBox::setValue);
             }

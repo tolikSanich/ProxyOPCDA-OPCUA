@@ -7,4 +7,7 @@ package com.opcproxy.persistence.audit;
  */
 // AuditEvent.java
 public record AuditEvent(Long entityId, String entityType, String action,
-                         String oldValue, String newValue, String actor) {}
+                         String oldValue, String newValue,
+                         String actor,
+                         Object entity)          // NEW: id вытаскивается ПОСЛЕ flush
+{}

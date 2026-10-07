@@ -1,0 +1,39 @@
+# ПРОД-шаблон (ТЗ 5.0 §10.2): секреты ТОЛЬКО env, рестарт — exit+менеджер
+spring:
+  datasource:
+    password: ${DB_PASSWORD}          # БЕЗ дефолта: не задан — приложение не стартует (fail-fast)
+  jpa:
+    hibernate:
+      ddl-auto: validate               # Flyway — единственный владелец схемы (ФТ-DB-01)
+
+springdoc:
+  api-docs:
+    enabled: ${SWAGGER_ENABLED:false}  # ФТ-SEC-05: Swagger только на стенде
+  swagger-ui:
+    enabled: ${SWAGGER_ENABLED:false}
+
+management:
+  endpoint:
+    health:
+      show-details: when-authorized    # был always: детали утекали анонимам
+
+app:
+  restart:
+    mode: exit                         # П0-1: код 100 + автоподъём сервис-менеджером
+  opcua:
+    trust-all-clients: false
+    allow-anonymous: ${OPCUA_ALLOW_ANONYMOUS:false}
+    username: ${OPCUA_USERNAME:}
+    password: ${OPCUA_PASSWORD:}
+  mqtt:
+    embedded:
+      enabled: false                   # прод — внешний брокер (решение Embedded-MQTT)
+      require-auth: true               # если всё же включают — только с кредами
+
+logging:
+  level:
+    # Временный OFF-блок из DEV-конфига сюда НЕ переносим:
+    # при 15 серверах OFF по OpcDaClient скроет причину FAILED (P-F).
+    com.opcproxy.opcda.OpcDaClient: WARN
+    org.openscada: WARN
+    com.opcproxy.mqtt.MqttPublisherService: WARN

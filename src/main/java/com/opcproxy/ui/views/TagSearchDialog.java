@@ -1,12 +1,13 @@
 package com.opcproxy.ui.views;
 
+import com.opcproxy.opcda.BrowseNodeDto;
+import com.opcproxy.opcda.OpcDaClient;
 import com.opcproxy.opcda.OpcDaConnectionManager;
 import com.opcproxy.opcda.async.OpcDaExecutorService;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.enums.SourceType;
-import com.opcproxy.rest.dto.RestDtos.BrowseNodeDto;
 import com.opcproxy.ui.services.ConnectionService;
 import com.opcproxy.ui.services.TagService;
 import com.vaadin.flow.component.button.Button;
@@ -92,7 +93,7 @@ public class TagSearchDialog extends Dialog {
         addButton.addThemeVariants(ButtonVariant.LUMO_SUCCESS);
         addButton.setEnabled(false);
         resultGrid.addSelectionListener(e ->
-                addButton.setEnabled(e.getAllSelectedItems().size() > 0));
+                addButton.setEnabled(!e.getAllSelectedItems().isEmpty()));
         addButton.addClickListener(e -> addSelected(onDone));
 
         HorizontalLayout filters = new HorizontalLayout(serverBox, allServers,
@@ -132,7 +133,7 @@ public class TagSearchDialog extends Dialog {
         if (Boolean.TRUE.equals(allServers.getValue())) {
             // только реально подключённые — browse недоступен для мёртвых
             targets = connectionManager.getAllClients().values().stream()
-                    .map(c -> c.getConnectionConfig())
+                    .map(OpcDaClient::getConnectionConfig)
                     .collect(Collectors.toList());
             if (targets.isEmpty()) {
                 findButton.setEnabled(true);

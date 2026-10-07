@@ -17,10 +17,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 
 /**
  * Сервис расчёта CALC-тегов (ТЗ §5.2.4 — режим SYNC по расписанию).
- *
+ * <p>
  * Один виртуальный поток пересчитывает все CALC-теги по их refreshPeriodMs.
  * Качество результата: Good — если ВСЕ входы Good; иначе Bad_DependencyBad (§5.4.6).
  * Результат публикуется через TagRegistry -> событие -> UI + OPC UA автоматически.
@@ -46,7 +47,10 @@ public class CalcEngineService {
         Thread.ofVirtual().name("calc-engine").start(this::loop);
         log.info("CalcEngine started (virtual thread)");
     }
-    /** AFTER_COMMIT: инвалидация после коммита CRUD тегов (иначе можно перечитать старое). */
+
+    /**
+     * AFTER_COMMIT: инвалидация после коммита CRUD тегов (иначе можно перечитать старое).
+     */
     @org.springframework.transaction.event.TransactionalEventListener(
             phase = org.springframework.transaction.event.TransactionPhase.AFTER_COMMIT,
             fallbackExecution = true)
@@ -57,11 +61,8 @@ public class CalcEngineService {
     private List<Tag> calcTags() {
         long now = System.currentTimeMillis();
         if (cacheAt == 0 || now - cacheAt > CACHE_TTL_MS) {
-            calcCache = tagRepository.findAll().stream()
-                    .filter(t -> t.getSourceType() == SourceType.CALC)
-                    .filter(t -> Boolean.TRUE.equals(t.getEnabled()))
-                    .filter(t -> t.getExpression() != null && !t.getExpression().isBlank())
-                    .toList();
+            // S-4: целевой запрос вместо findAll() + стрим-фильтров (7000 entity каждые 5 c)
+            calcCache = tagRepository.findActiveCalc(SourceType.CALC);
             cacheAt = now;
         }
         return calcCache;
@@ -77,7 +78,11 @@ public class CalcEngineService {
             long nextDue = Long.MAX_VALUE;
             try {
                 List<Tag> calcTags = calcTags();
-
+                lastCalc.keySet().retainAll(
+                        calcTags
+                                .stream()
+                                .map(Tag::getId)
+                                .collect(Collectors.toSet()));
                 long now = System.currentTimeMillis();
                 for (Tag tag : calcTags) {
                     long period = tag.getRefreshPeriodMs() != null ? tag.getRefreshPeriodMs() : 1000L;
@@ -163,19 +168,21 @@ public class CalcEngineService {
         }
     }
 
-    /** Приведение результата SpEL к типу тега. null => несоответствие. */
+    /**
+     * Приведение результата SpEL к типу тега. null => несоответствие.
+     */
     private Object coerce(Object raw, DataType type) {
         if (raw == null) return null;
         try {
             return switch (type) {
                 case BOOLEAN -> raw instanceof Boolean b ? b : Boolean.parseBoolean(raw.toString());
-                case DOUBLE  -> ((Number) raw).doubleValue();
-                case FLOAT   -> ((Number) raw).floatValue();
-                case INT32   -> raw instanceof Number n ? n.intValue()
+                case DOUBLE -> ((Number) raw).doubleValue();
+                case FLOAT -> ((Number) raw).floatValue();
+                case INT32 -> raw instanceof Number n ? n.intValue()
                         : (int) Double.parseDouble(raw.toString());
                 case UINT32, INT16, UINT16 -> ((Number) raw).intValue();
                 case BYTE, SBYTE -> ((Number) raw).byteValue();
-                case STRING  -> raw.toString();
+                case STRING -> raw.toString();
                 case DATETIME -> raw instanceof Instant i ? i : Instant.parse(raw.toString());
                 default -> raw;
             };

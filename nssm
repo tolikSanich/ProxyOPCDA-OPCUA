@@ -1,0 +1,9 @@
+nssm install OPCGateway "C:\Program Files\Java\jdk-21\bin\java.exe" "-Xmx2g -jar C:\gateway\opc-da-ua-gateway.jar --spring.profiles.active=prod"
+nssm set OPCGateway AppDirectory C:\gateway
+nssm set OPCGateway AppExit Default Restart          :: код 100 => перезапуск (П0-1)
+nssm set OPCGateway AppRestartDelay 5000
+nssm set OPCGateway AppStdout C:\gateway\logs\nssm-out.log
+nssm set OPCGateway AppStderr C:\gateway\logs\nssm-err.log
+nssm set OPCGateway AppRotateFiles 1
+nssm set OPCGateway AppEnvironmentExtra JASYPT_MASTER_PASSWORD=^ REPLACE ^
+    DB_PASSWORD=^ REPLACE^  OPCUA_USERNAME=ua_user OPCUA_PASSWORD=^ REPLACE^

@@ -4,6 +4,7 @@ import com.opcproxy.config.AppRestartService;
 import com.opcproxy.config.OpcUaConfig;
 import com.opcproxy.config.UaCertificateManager;
 import com.opcproxy.csv.CsvFormatService;
+import com.opcproxy.mqtt.EmbeddedMqttBrokerService;
 import com.opcproxy.mqtt.MqttPublisherService;
 import com.opcproxy.mqtt.MqttSettingsApplier;
 import com.opcproxy.security.CertificateService;
@@ -54,6 +55,7 @@ public class SettingsView extends VerticalLayout {
     private final CertificateService certificateService;
     private final  PasswordCipher passwordCipher;
     private final MqttSettingsApplier mqttSettingsApplier;
+    private final EmbeddedMqttBrokerService embeddedBrokerService;
 
     private final Tabs tabs = new Tabs();
     private final VerticalLayout content = new VerticalLayout();
@@ -99,7 +101,7 @@ public class SettingsView extends VerticalLayout {
                         OpcUaConfig opcUaConfig,
                         UaCertificateManager uaCertificateManager,
                         MqttPublisherService mqttPublisherService,
-                        CertificateService certificateService, PasswordCipher passwordCipher, MqttSettingsApplier mqttSettingsApplier, CsvFormatService csvFormatService, AppRestartService restartService) {
+                        CertificateService certificateService, PasswordCipher passwordCipher, MqttSettingsApplier mqttSettingsApplier, EmbeddedMqttBrokerService embeddedBrokerService, CsvFormatService csvFormatService, AppRestartService restartService) {
         this.settingsService = settingsService;
         this.opcUaConfig = opcUaConfig;
         this.uaCertificateManager = uaCertificateManager;
@@ -107,6 +109,7 @@ public class SettingsView extends VerticalLayout {
         this.certificateService = certificateService;
         this.passwordCipher = passwordCipher;
         this.mqttSettingsApplier = mqttSettingsApplier;
+        this.embeddedBrokerService = embeddedBrokerService;
         this.csvFormatService = csvFormatService;
         this.restartService = restartService;
 
@@ -294,7 +297,7 @@ public class SettingsView extends VerticalLayout {
     private void buildMqttContent() {
         mqttContent.setPadding(false);
         mqttContent.add(new MqttSettingsView(settingsService, mqttPublisherService,
-                passwordCipher, mqttSettingsApplier));
+                passwordCipher, mqttSettingsApplier, embeddedBrokerService));
     }
 
     private void buildRestartContext() {

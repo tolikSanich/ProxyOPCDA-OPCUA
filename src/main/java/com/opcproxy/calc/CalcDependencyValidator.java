@@ -58,8 +58,10 @@ public class CalcDependencyValidator {
             return new ValidationResult(errors);
         }
 
-        Map<String, Tag> byName = tagRepository.findAll().stream()
+        Map<String, Tag> calcByName = tagRepository
+                .findBySourceType(com.opcproxy.persistence.enums.SourceType.CALC).stream()
                 .collect(Collectors.toMap(Tag::getName, t -> t, (a, b) -> a));
+        Set<String> allNames = new HashSet<>(tagRepository.findAllNames());
 
         // Ссылки
         List<String> refs = extractRefs(expr);
@@ -67,7 +69,7 @@ public class CalcDependencyValidator {
             errors.add("Формула не содержит ссылок на теги (#ИмяТега)");
         }
         for (String ref : refs) {
-            if (!byName.containsKey(ref)) {
+            if (!allNames.contains(ref)) {
                 errors.add("Неизвестный тег в формуле: #" + ref);
             } else if (ref.equals(calcTag.getName())) {
                 errors.add("Циклическая зависимость: тег ссылается сам на себя");
@@ -80,7 +82,7 @@ public class CalcDependencyValidator {
         // Циклы и глубина: DFS от этого тега по CALC-зависимостям
         Set<String> visited = new HashSet<>();
         Deque<String> path = new ArrayDeque<>();
-        dfs(calcTag.getName(), byName, visited, path, errors, 0);
+        dfs(calcTag.getName(), calcByName, visited, path, errors, 0);
 
         return new ValidationResult(errors);
     }

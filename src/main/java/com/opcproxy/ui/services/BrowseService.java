@@ -1,9 +1,10 @@
 package com.opcproxy.ui.services;
 
+import com.opcproxy.opcda.BrowseNodeDto;
 import com.opcproxy.opcda.OpcDaConnectionManager;
-import com.opcproxy.rest.dto.RestDtos.BrowseNodeDto;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+
 import java.util.Collections;
 import java.util.List;
 

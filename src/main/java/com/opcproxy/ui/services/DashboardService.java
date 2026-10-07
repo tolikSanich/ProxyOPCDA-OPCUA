@@ -43,7 +43,9 @@ public class DashboardService {
                         client.getConnectionConfig().getId(),
                         client.getConnectionConfig().getName(),
                         client.getConnectionConfig().getHost(),
-                        client.getState().name(),
+                        // P-F: агрегированное состояние (RECONNECTING/FAILED), а не
+                        // бинарный client.getState() — Dashboard отставал от UI-гридoв (T-03/T-17)
+                        connectionManager.getReportedState(client.getConnectionConfig().getId()).name(),
                         client.getErrorCount()
                 ))
                 .collect(Collectors.toList());

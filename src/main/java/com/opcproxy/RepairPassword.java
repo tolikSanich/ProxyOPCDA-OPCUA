@@ -22,5 +22,6 @@ public class RepairPassword {
                 .run()) {
             System.out.println("ENC(" + ctx.getBean(StringEncryptor.class).encrypt(args[1]) + ")");
         }
+
     }
 }

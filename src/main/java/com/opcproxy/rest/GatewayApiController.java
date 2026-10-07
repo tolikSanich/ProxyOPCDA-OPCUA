@@ -1,17 +1,17 @@
 package com.opcproxy.rest;
 
+import com.opcproxy.opcda.BrowseNodeDto;
 import com.opcproxy.opcda.ConnectionState;
-import com.opcproxy.opcda.OpcDaClient;
 import com.opcproxy.opcda.OpcDaConnectionManager;
 import com.opcproxy.opcua.OpcUaServerManager;
 import com.opcproxy.persistence.entity.IntervalProfile;
+import com.opcproxy.persistence.entity.OpcDaConnection;
+import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.rest.dto.RestDtos;
 import com.opcproxy.rest.dto.RestDtos.ConnectionCreateRequest;
 import com.opcproxy.rest.dto.RestDtos.ConnectionDto;
 import com.opcproxy.rest.dto.RestDtos.StatusDto;
 import com.opcproxy.rest.dto.RestDtos.TagDto;
-import com.opcproxy.persistence.entity.OpcDaConnection;
-import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.services.ConnectionService;
 import com.opcproxy.ui.services.IntervalProfileService;
@@ -26,7 +26,6 @@ import org.springframework.web.bind.annotation.*;
 import java.net.URI;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.Optional;
 
 @Slf4j
 @io.swagger.v3.oas.annotations.tags.Tag(                          // <-- FQ-имя аннотации
@@ -68,9 +67,9 @@ public class GatewayApiController {
     }
     @Operation(summary = "Браузинг тегов OPC DA (плоский список с кэшированием 60с, ТЗ §5.2.6, §5.9.3)")
     @GetMapping("/connections/{id}/browse")
-    public ResponseEntity<List<RestDtos.BrowseNodeDto>> browse(@PathVariable Long id) {
+    public ResponseEntity<List<BrowseNodeDto>> browse(@PathVariable Long id) {
         try {
-            List<RestDtos.BrowseNodeDto> result = connectionManager.browse(id);
+            List<BrowseNodeDto> result = connectionManager.browse(id);
             return ResponseEntity.ok(result);
         } catch (IllegalStateException e) {
             log.warn("Browse failed (not connected) for connection {}: {}", id, e.getMessage());
@@ -80,7 +79,19 @@ public class GatewayApiController {
             throw new IllegalStateException("Ошибка браузинга OPC DA: " + e.getMessage());
         }
     }
-
+    @Operation(summary = "Теги (пагинация); /tags без параметров — deprecated при >1000 тегов")
+    @GetMapping("/tags/page")
+    public RestDtos.TagPageDto tagsPaged(@RequestParam(required = false) String connection,
+                                         @RequestParam(defaultValue = "0") int page,
+                                         @RequestParam(defaultValue = "500") int size) {
+        int safeSize = Math.min(Math.max(1, size), 2000);   // потолок выгрузки
+        var p = tagService.findPage(connection,
+                org.springframework.data.domain.PageRequest.of(page, safeSize,
+                        org.springframework.data.domain.Sort.by(
+                                org.springframework.data.domain.Sort.Direction.ASC, "id")));
+        return new RestDtos.TagPageDto(p.map(this::toDto).getContent(),
+                p.getNumber(), p.getTotalPages(), p.getTotalElements());
+    }
     // ---------------- Connections ----------------
 
     @Operation(summary = "Список подключений со статусами")
@@ -117,7 +128,10 @@ public class GatewayApiController {
                         connectionService.getErrorCount(c.getId())));
     }
 
-    @Operation(summary = "Изменить подключение")
+    @Operation(summary = "Изменить подключение",
+            description = "Пароль: plaintext шифруется в ENC(...) при сохранении. "
+                    + "В прод-сегментах используйте UI (ФТ-SEC-06: секреты — только ENC); "
+                    + "REST-трафик может логироваться промежуточными прокси.")
     @PutMapping("/connections/{id}")
     public ConnectionDto updateConnection(@PathVariable Long id,
                                           @RequestBody ConnectionCreateRequest req) {

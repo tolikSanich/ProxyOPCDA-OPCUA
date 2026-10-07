@@ -7,6 +7,7 @@ import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
+import com.opcproxy.ui.UiPollRegistry;
 import com.opcproxy.ui.services.TagService;
 import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.DetachEvent;
@@ -136,8 +137,10 @@ public class CalcView extends VerticalLayout {
                 .setSortable(true)
                 .setRenderer(new com.vaadin.flow.data.renderer.ComponentRenderer<>(tag -> {
                     Span span = new Span(tag.getExpression() != null ? tag.getExpression() : "—");
-                    span.getStyle().set("fontFamily", "var(--lumo-font-family-monospace)");
-                    span.getStyle().set("fontSize", "var(--lumo-font-size-s)");
+                    // ФИКС токена: --lumo-font-family-monospace не существует,
+                    // правильный — --lumo-font-family-mono (+ fallback)
+                    span.getStyle().set("font-family", "var(--lumo-font-family-mono, monospace)");
+                    span.getStyle().set("font-size", "var(--lumo-font-size-s)");
                     return span;
                 }));
 
@@ -286,7 +289,7 @@ public class CalcView extends VerticalLayout {
     protected void onAttach(AttachEvent event) {
         super.onAttach(event);
         UI ui = event.getUI();
-        ui.setPollInterval(1000);
+        UiPollRegistry.acquire(ui, 1000);
         pollRegistration = ui.addPollListener(e -> {
             valueSpans.keySet().forEach(this::applyValue);
             qualitySpans.keySet().forEach(this::applyQuality);
@@ -295,11 +298,10 @@ public class CalcView extends VerticalLayout {
 
     @Override
     protected void onDetach(DetachEvent event) {
-        if (pollRegistration != null) {
-            pollRegistration.remove();
-            pollRegistration = null;
-        }
-        event.getUI().setPollInterval(-1);
+        // ФИКС: здесь был лишний UiPollRegistry.acquire (copy-paste из onAttach)
+        if (pollRegistration != null) { pollRegistration.remove(); pollRegistration = null; }
+        UiPollRegistry.release(event.getUI());
         super.onDetach(event);
     }
+
 }
