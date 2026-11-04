@@ -110,7 +110,6 @@
             <groupId>org.flywaydb</groupId>
             <artifactId>flyway-database-postgresql</artifactId>
         </dependency>
-
         <!-- OPC UA (Eclipse Milo) -->
         <!-- Source: https://mvnrepository.com/artifact/org.eclipse.milo/sdk-server -->
         <!-- Source: https://mvnrepository.com/artifact/org.eclipse.milo/milo-sdk-server -->

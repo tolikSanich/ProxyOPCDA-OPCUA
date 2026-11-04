@@ -176,10 +176,14 @@ public class ConnectionsDialog extends Dialog {
         Button addUserButton = new Button(new Icon(VaadinIcon.PLUS));
         addUserButton.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
         addUserButton.setTooltipText("Создать учётку");
-        addUserButton.addClickListener(e -> new UserOpcDialog(userOpcService, saved -> {
-            refreshUserList();
-            userOpcService.findById(saved.getId()).ifPresent(userOpcBox::setValue);
-        }).open());
+        addUserButton.addClickListener(e -> {
+            UserOpcDialog d = new UserOpcDialog(userOpcService, saved -> {
+                refreshUserList();
+                userOpcService.findById(saved.getId()).ifPresent(userOpcBox::setValue);
+            });
+            d.edit(null);   // ФИКС: edit() — единственная легальная точка входа диалога;
+            // инициализирует currentUser=new UserOpc(), биндит и открывает
+        });
 
         Button refreshUsersButton = new Button(new Icon(VaadinIcon.REFRESH));
         refreshUsersButton.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
@@ -208,6 +212,7 @@ public class ConnectionsDialog extends Dialog {
 
     /** Явный запуск discovery (кнопка). Креды — из выбранной учётки UserOpc. */
     private void runDiscovery() {
+
         if (discoveryInFlight) return;
         String host = hostField.getValue();
         if (host == null || host.isBlank()) {
@@ -241,8 +246,13 @@ public class ConnectionsDialog extends Dialog {
                     detectedServersBox.setItems(servers);
                     if (servers.isEmpty()) {
                         detectedServersBox.setPlaceholder("Серверы не найдены");
-                        Notification.show("OpcEnum/WMI: серверы не найдены на " + host,
-                                3000, Notification.Position.MIDDLE);
+                        // ФИКС UX (Linux-прогон 08.10): «не найдены» без причины
+                        // вводил в ступор. Подсказываем ОБА пути: диагностику сети
+                        // и ручной ввод ProgID\{CLSID} — discovery для чтения не нужен.
+                        Notification.show("OpcEnum/WMI: серверы не найдены на " + host
+                                        + ". Проверьте доступность хоста (порт 135), DCOM и hosts-резолв; "
+                                        + "сервер можно указать вручную в формате ProgID\\{CLSID}.",
+                                6000, Notification.Position.MIDDLE);
                     } else {
                         Notification.show("Найдено серверов: " + servers.size(),
                                 2000, Notification.Position.BOTTOM_END);

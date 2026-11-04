@@ -229,8 +229,7 @@ public class ConnectionService {
 
         if (withTags) {
             List<Tag> sourceTags = tagService.findAll().stream()
-                    .filter(t -> t.getConnection() != null
-                            && sourceId.equals(t.getConnection().getId()))
+                    .filter(t -> t.getConnection() != null && sourceId.equals(t.getConnection().getId()))
                     .toList();
             List<Tag> copies = new java.util.ArrayList<>(sourceTags.size());
             for (Tag t : sourceTags) {
@@ -245,14 +244,21 @@ public class ConnectionService {
                 tc.setRefreshPeriodMs(t.getRefreshPeriodMs());
                 tc.setUaSamplingIntervalMs(t.getUaSamplingIntervalMs());
                 tc.setIntervalProfile(t.getIntervalProfile());
-                tc.setPublishMqtt(false);                       // копии не публикуем
+                tc.setPublishMqtt(false);
                 tc.setMqttDeadband(t.getMqttDeadband());
+                tc.setMqttTopicOverride(null);
+                // === ФИКС ===
+                tc.setUseDefaultValue(t.getUseDefaultValue());
+                tc.setDefaultValue(t.getDefaultValue());
+                tc.setDefaultQualityMode(t.getDefaultQualityMode());
+                tc.setCalcVariables(t.getCalcVariables());       // ← для CALC-копий
                 tc.setEnabled(false);
                 tc.setDescription("Копия " + t.getName());
                 copies.add(tc);
             }
-            tagService.saveAll(copies);   // одна транзакция + одно событие на подключение
+            tagService.saveAll(copies);
         }
+
         log.info("Server copied: '{}' -> '{}' (withTags={})",
                 source.getName(), saved.getName(), withTags);
         return saved;

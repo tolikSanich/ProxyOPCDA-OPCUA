@@ -17,9 +17,7 @@ import org.springframework.stereotype.Service;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -38,7 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class MqttPublisherService implements MqttCallbackExtended {
 
     private static final DateTimeFormatter TS_FMT = DateTimeFormatter.ISO_INSTANT;
-
+    private volatile Set<String> publishedTagNames = new HashSet<>();
     private final MqttProperties props;
     private final TagRepository tagRepository;
     private final MqttMetrics metrics;
@@ -236,13 +234,33 @@ public class MqttPublisherService implements MqttCallbackExtended {
         }
         log.info("MQTT publisher остановлен");
     }
+    /** Публикация виртуального _status тега в MQTT. */
+    private void publishStatusTag(TagValueUpdatedEvent event) {
+        String statusName = event.getTagName();
+        String parentName = TagRegistry.parentNameOf(statusName);
+        if (!publishedTagNames.contains(parentName)) return;   // родитель не публикуется
+        String topic = props.getBaseTopic() + "/tags/" + statusName;
 
+        byte[] payload = buildJson(statusName, event.getValue(), "Good")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        BufferedMessage msg = new BufferedMessage(topic, payload, props.getQos(), false);
+        if (!batchBuffer.offer(msg)) {
+            metrics.recordMessageDropped();
+            log.warn("MQTT batch buffer full, _status message dropped: {}", statusName);
+        }
+    }
     // ------------------------------------------------------------------
     // Событие: тег изменился (ТЗ §5.5, §5.6.4)
     // ------------------------------------------------------------------
     @EventListener
     public void onTagValueUpdated(TagValueUpdatedEvent event) {
         if (!props.isEnabled()) return;
+        // === НОВОЕ: обработка виртуального _status тега ===
+        if (event.getTagName() != null && com.opcproxy.tags.TagRegistry.isStatusTag(event.getTagName())) {
+            publishStatusTag(event);
+            return;
+        }
         try {
             Long tagId = event.getTagId();
             Map<Long, TagConf> confs = this.tagConfigs;      // D4: один согласованный снимок
@@ -344,15 +362,19 @@ public class MqttPublisherService implements MqttCallbackExtended {
         try {
             // S-3: проекция вместо findAll() с EntityGraph — было 7000 entity каждые 5 c
             Map<Long, TagConf> newConfigs = new ConcurrentHashMap<>();
+            Set<String> names = new HashSet<>();
             for (TagRepository.MqttConf c : tagRepository.findMqttConfigs()) {
-                newConfigs.put(c.getId(), new TagConf(
+                newConfigs.put(c.getId(),  new TagConf(
                         c.getName(),
                         true,                                            // запрос уже фильтрует publishMqtt
                         c.getMqttDeadband() != null ? c.getMqttDeadband().doubleValue() : null,
                         true,                                            // и enabled=true
                         c.getMqttTopicOverride()));
+                names.add(c.getName());
             }
+            this.publishedTagNames = names;
             this.tagConfigs = newConfigs;   // D4: атомарная подмена ссылки
+
             // S-3-гигиена: чистим deadband-базы удалённых/отключённых тегов
             if (lastPublishedNumeric.size() > newConfigs.size() * 2) {
                 lastPublishedNumeric.keySet().retainAll(newConfigs.keySet());

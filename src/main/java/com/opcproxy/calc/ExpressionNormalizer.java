@@ -6,7 +6,7 @@ import java.util.Locale;
 
 /**
  * Нормализация пользовательского синтаксиса (ТЗ §5.4.4).
- *
+ * <p>
  * P0-фикс: строковые литералы ('HIGH', "Level=") МАСКИРУЮТСЯ до всех замен
  * и восстанавливаются после — иначе 'HIGH' превращалось в #'HIGH' (синтаксическая
  * ошибка SpEL), а AND/OR заменялись внутри текстовых констант.
@@ -14,7 +14,8 @@ import java.util.Locale;
  * поэтому ident-regex не трогает ни его, ни цифры индекса.
  */
 public final class ExpressionNormalizer {
-    private ExpressionNormalizer() {}
+    private ExpressionNormalizer() {
+    }
 
     private static final char MARK = '\u0001';
 
@@ -50,11 +51,22 @@ public final class ExpressionNormalizer {
             id.appendReplacement(sb, keyword ? word : "#" + word);
         }
         id.appendTail(sb);
+        String afterIdent = sb.toString();
 
-        return unmaskLiterals(sb.toString(), literals);
+        // Унарный минус числового литерала в позиции аргумента: #abs(-5) → #abs((0-5)),
+        // потому что SpEL-парсер Spring 7 не принимает "-5" первым токеном внутри ().
+        // Затрагивает только случаи "-<число>" сразу после '(' или ',' — двоичный минус
+        // (a - 5, 1-5) не трогается, потому что перед ним не '(' и не ','.
+        afterIdent = afterIdent.replaceAll(
+                "(?<=[,(])\\s*-\\s*(\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)",
+                "(0-$1)");
+
+        return unmaskLiterals(afterIdent, literals);
     }
 
-    /** Заменяет литералы '...' и "..." (включая escape-удвоение кавычек SpEL) на плейсхолдеры. */
+    /**
+     * Заменяет литералы '...' и "..." (включая escape-удвоение кавычек SpEL) на плейсхолдеры.
+     */
     private static String maskLiterals(String s, List<String> literals) {
         StringBuilder out = new StringBuilder(s.length());
         StringBuilder cur = null;
@@ -62,13 +74,16 @@ public final class ExpressionNormalizer {
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             if (cur == null) {
-                if (c == '\'' || c == '"') { quote = c; cur = new StringBuilder().append(c); }
-                else out.append(c);
+                if (c == '\'' || c == '"') {
+                    quote = c;
+                    cur = new StringBuilder().append(c);
+                } else out.append(c);
             } else {
                 cur.append(c);
                 if (c == quote) {
                     if (i + 1 < s.length() && s.charAt(i + 1) == quote) {
-                        cur.append(quote); i++;          // escape-удвоение ''
+                        cur.append(quote);
+                        i++;          // escape-удвоение ''
                     } else {
                         literals.add(cur.toString());    // литерал закрыт
                         out.append(MARK).append(literals.size() - 1).append(MARK);

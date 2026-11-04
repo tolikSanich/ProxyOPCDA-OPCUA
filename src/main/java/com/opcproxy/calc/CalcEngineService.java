@@ -13,33 +13,27 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-/**
- * Сервис расчёта CALC-тегов (ТЗ §5.2.4 — режим SYNC по расписанию).
- * <p>
- * Один виртуальный поток пересчитывает все CALC-теги по их refreshPeriodMs.
- * Качество результата: Good — если ВСЕ входы Good; иначе Bad_DependencyBad (§5.4.6).
- * Результат публикуется через TagRegistry -> событие -> UI + OPC UA автоматически.
- */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class CalcEngineService {
-
     private static final long CACHE_TTL_MS = 5_000;
+    /** Паттерн для вызовов функций качества */
+    private static final Pattern QUALITY_FUNC_CALL = Pattern.compile(
+            "#(?:quality|isGood|isBad|isUncertain|timestamp)\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)");
+
     private volatile List<Tag> calcCache = List.of();
     private volatile long cacheAt = 0;
-
     private final TagRepository tagRepository;
     private final TagRegistry tagRegistry;
     private final SpelCalcEngine engine;
     private final CalcDependencyValidator validator;
-
     private final AtomicBoolean running = new AtomicBoolean(true);
 
     @EventListener(ApplicationReadyEvent.class)
@@ -48,9 +42,6 @@ public class CalcEngineService {
         log.info("CalcEngine started (virtual thread)");
     }
 
-    /**
-     * AFTER_COMMIT: инвалидация после коммита CRUD тегов (иначе можно перечитать старое).
-     */
     @org.springframework.transaction.event.TransactionalEventListener(
             phase = org.springframework.transaction.event.TransactionPhase.AFTER_COMMIT,
             fallbackExecution = true)
@@ -61,7 +52,6 @@ public class CalcEngineService {
     private List<Tag> calcTags() {
         long now = System.currentTimeMillis();
         if (cacheAt == 0 || now - cacheAt > CACHE_TTL_MS) {
-            // S-4: целевой запрос вместо findAll() + стрим-фильтров (7000 entity каждые 5 c)
             calcCache = tagRepository.findActiveCalc(SourceType.CALC);
             cacheAt = now;
         }
@@ -79,10 +69,7 @@ public class CalcEngineService {
             try {
                 List<Tag> calcTags = calcTags();
                 lastCalc.keySet().retainAll(
-                        calcTags
-                                .stream()
-                                .map(Tag::getId)
-                                .collect(Collectors.toSet()));
+                        calcTags.stream().map(Tag::getId).collect(Collectors.toSet()));
                 long now = System.currentTimeMillis();
                 for (Tag tag : calcTags) {
                     long period = tag.getRefreshPeriodMs() != null ? tag.getRefreshPeriodMs() : 1000L;
@@ -96,10 +83,9 @@ public class CalcEngineService {
             } catch (Exception e) {
                 log.warn("CalcEngine cycle error: {}", e.getMessage());
             }
-
             long sleep = Math.min(200, Math.max(10, nextDue - System.currentTimeMillis()));
             try {
-                Thread.sleep(sleep);   // виртуальный поток — сон бесплатен
+                Thread.sleep(sleep);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 break;
@@ -108,7 +94,6 @@ public class CalcEngineService {
         log.info("CalcEngine stopped");
     }
 
-    // --- учёт времени расчёта (id -> timestamp) ---
     private final Map<Long, Long> lastCalc = new java.util.concurrent.ConcurrentHashMap<>();
 
     private boolean isDue(Tag tag, long period, long now) {
@@ -123,54 +108,122 @@ public class CalcEngineService {
         lastCalc.put(id, ts);
     }
 
-    // ------------------------------------------------------------------
-
     private void recalculate(Tag tag) {
         try {
-            List<String> refs = validator.extractRefs(tag.getExpression());
-            Map<String, Object> inputValues = new HashMap<>();
-            int worst = 0;                       // 0=Good, 1=Uncertain, 2=Bad (иерархия §5.4.7)
-
-            for (String ref : refs) {
-                var tv = tagRegistry.getTagValueByName(ref).orElse(null);
-                if (tv == null || tv.getValue() == null
-                        || tv.getQuality() == null || tv.getQuality().startsWith("Bad")) {
-                    worst = 2;
-                    break;                       // Bad среди входов — дальше не считаем
-                }
-                if (tv.getQuality().startsWith("Uncertain")) {
-                    worst = Math.max(worst, 1);  // Uncertain учитываем, но значение используем
-                }
-                inputValues.put(ref, tv.getValue());
-            }
-
+            Map<String, Object> inputValues = buildCalcContext(tag);
+            Map<String, String> aliasToTag  = buildAliasToTagMap(tag);   // ← NEW
+            int worst = evaluateWorstQuality(tag);
             if (worst == 2) {
                 tagRegistry.updateTagValue(tag.getId(), null, "Bad_DependencyBad", Instant.now());
                 return;
             }
-
-            Object raw = engine.evaluate(tag.getId(), tag.getExpression(), inputValues);
+            Object raw = engine.evaluate(tag.getId(), tag.getExpression(),
+                    inputValues, aliasToTag);        // ← NEW
             Object result = coerce(raw, tag.getDataType());
             if (result == null) {
                 tagRegistry.updateTagValue(tag.getId(), null, "Bad_TypeMismatch", Instant.now());
                 return;
             }
-            // §5.4.7: Uncertain без Bad -> Uncertain (значение считается по имеющимся данным)
             String quality = worst == 1 ? "Uncertain_DependencyUncertain" : "Good";
             tagRegistry.updateTagValue(tag.getId(), result, quality, Instant.now());
-
         } catch (IllegalArgumentException e) {
             log.debug("Calc '{}' config error: {}", tag.getName(), e.getMessage());
             tagRegistry.updateTagValue(tag.getId(), null, "Bad_Configuration", Instant.now());
         } catch (Exception e) {
-            log.debug("Calc '{}' failed: {}", tag.getName(), e.getMessage());
+            log.warn("Calc '{}' failed: {} ({})",
+                    tag.getName(), e.getMessage(), e.getClass().getSimpleName(), e);
             tagRegistry.updateTagValue(tag.getId(), null, "Bad_CalculationError", Instant.now());
         }
     }
+    /** A -> "Tank1_Level"; литералы и невалидные ссылки пропускаются. */
+    private Map<String, String> buildAliasToTagMap(Tag tag) {
+        Map<String, String> vars = CalcVariables.parse(tag.getCalcVariables());
+        Map<String, String> out = new HashMap<>();
+        for (Map.Entry<String, String> e : vars.entrySet()) {
+            String tagName = CalcVariables.tagNameOf(e.getValue());
+            if (tagName != null && !tagName.isBlank()) out.put(e.getKey(), tagName);
+        }
+        return out;
+    }
+
+
+    /** Формирует контекст SpEL: переменные A..Z + legacy-ссылки #TagName + теги из функций качества. */
+    private Map<String, Object> buildCalcContext(Tag tag) {
+        Map<String, Object> ctx = new HashMap<>();
+        Map<String, String> vars = CalcVariables.parse(tag.getCalcVariables());
+        Set<String> varKeys = vars.keySet();
+
+        // 1. Переменные A..Z из calcVariables
+        for (Map.Entry<String, String> e : vars.entrySet()) {
+            String raw = e.getValue();
+            String tagName = CalcVariables.tagNameOf(raw);
+            if (tagName != null) {
+                var tv = tagRegistry.getTagValueByName(tagName).orElse(null);
+                ctx.put(e.getKey(), tv != null ? tv.getValue() : null);
+            } else {
+                ctx.put(e.getKey(), parseLiteral(raw));
+            }
+        }
+
+        // 2. Прямые ссылки #TagName (кроме переменных и функций)
+        for (String ref : validator.extractRefs(tag.getExpression())) {
+            if (varKeys.contains(ref) || CalcVariables.isFunction(ref)) continue;
+            var tv = tagRegistry.getTagValueByName(ref).orElse(null);
+            ctx.put(ref, tv != null ? tv.getValue() : null);
+        }
+
+        return ctx;
+    }
+
+    /** Иерархия качества: 0=Good, 1=Uncertain, 2=Bad. */
+    private int evaluateWorstQuality(Tag tag) {
+        int worst = 0;
+        for (String tagName : validator.dependenciesOf(tag)) {
+            var tv = tagRegistry.getTagValueByName(tagName).orElse(null);
+            String q = tv != null ? tv.getQuality() : null;
+            if (tv == null || tv.getValue() == null || q == null || q.startsWith("Bad")) {
+                return 2;
+            }
+            if (q.startsWith("Uncertain")) worst = 1;
+        }
+        return worst;
+    }
+
 
     /**
-     * Приведение результата SpEL к типу тега. null => несоответствие.
+     * Извлекает имена тегов из вызовов функций качества.
+     * Пример: #quality('Tank1_Level') -> ["Tank1_Level"]
      */
+    private List<String> extractFunctionTagRefs(String expression) {
+        if (expression == null) return List.of();
+        List<String> refs = new ArrayList<>();
+        Matcher m = QUALITY_FUNC_CALL.matcher(expression);
+        while (m.find()) {
+            String tagName = m.group(1);
+            if (tagName != null && !tagName.isBlank()) {
+                refs.add(tagName);
+            }
+        }
+        return refs.stream().distinct().toList();
+    }
+
+    private Object parseLiteral(String s) {
+        if (s == null || s.isBlank()) return null;
+        String v = s.trim();
+        if ("true".equalsIgnoreCase(v)) return Boolean.TRUE;
+        if ("false".equalsIgnoreCase(v)) return Boolean.FALSE;
+        if (v.length() >= 2 && ((v.startsWith("'") && v.endsWith("'"))
+                || (v.startsWith("\"") && v.endsWith("\"")))) {
+            return v.substring(1, v.length() - 1);
+        }
+        try {
+            if (v.contains(".") || v.contains("e") || v.contains("E")) return Double.parseDouble(v);
+            return Long.parseLong(v);
+        } catch (NumberFormatException e) {
+            return v;
+        }
+    }
+
     private Object coerce(Object raw, DataType type) {
         if (raw == null) return null;
         try {

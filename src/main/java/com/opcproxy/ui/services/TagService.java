@@ -208,11 +208,17 @@ public class TagService {
         copy.setRefreshPeriodMs(src.getRefreshPeriodMs());
         copy.setUaSamplingIntervalMs(src.getUaSamplingIntervalMs());
         copy.setIntervalProfile(src.getIntervalProfile());
-        copy.setPublishMqtt(false);
+        copy.setPublishMqtt(false);                          // копия не публикуется
         copy.setMqttDeadband(src.getMqttDeadband());
+        copy.setMqttTopicOverride(null);                     // не публикуется — override не нужен
+        // === ФИКС: переносим критичные поля ===
+        copy.setUseDefaultValue(src.getUseDefaultValue());
+        copy.setDefaultValue(src.getDefaultValue());
+        copy.setDefaultQualityMode(src.getDefaultQualityMode());
+        copy.setCalcVariables(src.getCalcVariables());       // ← без этого CALC-копия не работает
         copy.setEnabled(true);
         copy.setDescription("Копия " + src.getName());
-        return save(copy);   // событие TagConfigChangedEvent AFTER_COMMIT → поллер+UA (Этап 7)
+        return save(copy);
     }
     /**
      * D1-фикс (ТЗ §5.1 «удаление всех тегов сервера»): удаление всех тегов

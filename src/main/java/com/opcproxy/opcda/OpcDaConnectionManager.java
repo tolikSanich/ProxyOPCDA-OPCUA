@@ -5,6 +5,7 @@ import com.opcproxy.opcda.async.TagConfigChangedEvent;
 import com.opcproxy.opcda.credentials.ConnectionCredentialsResolver;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.SourceType;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionUserOpcRepository;
 import com.opcproxy.persistence.repository.SystemSettingRepository;
@@ -224,7 +225,11 @@ public class OpcDaConnectionManager {
                 return true;
             } catch (Exception e) {
                 scheduleRetry(id);
-                markTagsLost(id, connection.getName());
+                if (connectionRepository.findById(id)
+                        .map(c -> !tagRepository.findActiveDaByConnection(id, SourceType.DA).isEmpty())
+                        .orElse(false)) {
+                    markTagsLost(id, connection.getName());
+                }
                 eventPublisher.publishEvent(new ConnectionStateChangedEvent(
                         id, connection.getName(),
                         ConnectionState.DISCONNECTED, ConnectionState.RECONNECTING,
@@ -280,9 +285,9 @@ public class OpcDaConnectionManager {
         }
     }
     /**
-     * Этап 3-фикс B: агрегированное состояние с учётом backoff-реконнекта.
-     * CONNECTED — живой клиент; RECONNECTING — клиент мёртв, но retry запланирован;
-     * DISCONNECTED — клиента нет и retry не планируется (выключен/удалён).
+     * Этап 3-фикс B + Д-1: агрегированное состояние. isFailed() вынесен публичным —
+     * ServerStatusOpcUaService должен держать FAILED, пока счётчик не снят успехом
+     * (clearBackoff). UI уже ходит через getReportedState — теперь и UA-узел честен.
      */
     public ConnectionState getReportedState(Long id) {
         OpcDaClient client = clients.get(id);
@@ -291,13 +296,17 @@ public class OpcDaConnectionManager {
         }
         Integer attempts = attemptCount.get(id);   // clearBackoff() снимает после успеха
         if (attempts != null) {
-            // P-F: N подряд неудач => FAILED; счётчик живёт, backoff продолжает работать
-            return attempts >= failedAfterAttempts
-                    ? ConnectionState.FAILED
-                    : ConnectionState.RECONNECTING;
+            return isFailed(id) ? ConnectionState.FAILED : ConnectionState.RECONNECTING;
         }
         return ConnectionState.DISCONNECTED;
     }
+
+    /** Д-1 (P-F): достигнут ли порог N подряд неудач. */
+    public boolean isFailed(Long id) {
+        Integer attempts = attemptCount.get(id);
+        return attempts != null && attempts >= failedAfterAttempts;
+    }
+
     /**
      * P-F: публикация FAILED ровно один раз — на N-й подряд неудаче
      * (проверка == порога: счётчик монотонно растёт до clearBackoff, >= дало бы

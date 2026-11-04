@@ -607,7 +607,7 @@ public final class JIComServer extends Stub
                             "rpc.ntlm.ntlm2"
                     )
             );
-            init ();
+            init();
         }
         catch ( final JIException e )
         {
@@ -669,7 +669,7 @@ public final class JIComServer extends Stub
         this.session.setStub2 ( new JIRemUnknownServer ( session, this.remunknownIPID, getAddress () ) );
     }
 
-    private void init () throws JIException
+    private void init() throws JIException
     {
         if ( this.remoteActivation != null && this.remoteActivation.isActivationSuccessful () )
         {
@@ -714,24 +714,63 @@ public final class JIComServer extends Stub
         }
         finally
         {
-            //the only time remactivation will be null will be case of an exception.
-            if ( attachcomplete && this.remoteActivation == null )
+            // Д-7 (лог 08.10 12:14:13, DeltaV): j-Interop 2.1.8 теряет HRESULT активации —
+            // при отклонении IRemoteActivation OBJREF приходит без OXID-bindings, и следом
+            // падал NPE getDualStringArrayForOxid() без кода причины. Отдаём читаемую ошибку.
+            if (this.remoteActivation == null || !this.remoteActivation.isActivationSuccessful ())
             {
-                try
+                final String msg = "DCOM-активация отклонена целью " + getAddress ()
+                        + " (CLSID " + this.clsid + "): OXID-bindings не возвращены. "
+                        + "Типовые причины: (1) DCOM Launch/Activation permissions для учётной записи "
+                        + "на цели (dcomcnfg → ApplicationID сервера → Безопасность); (2) запрет удалённой "
+                        + "активации политикой/антивирусом; (3) несовместимость NTLM session security — "
+                        + "тест: -Dapp.opcda.session-security=false.";
+                logger.error ( msg );
+                if ( attachcomplete && this.remoteActivation == null )
                 {
-                    detach ();
+                    try
+                    {
+                        detach ();
+                    }
+                    catch ( final IOException e )
+                    {
+                        logger.warn ( "Unable to detach during init", e );
+                    }
                 }
-                catch ( final IOException e )
-                {
-                    logger.warn ( "Unable to detach during init", e );
-                }
+                throw new RuntimeException(msg);
             }
+
+            //the only time remactivation will be null will be case of an exception.
+
         }
 
         // Now will setup syntax for IRemUnknown and the address.
         this.syntax = "00000143-0000-0000-c000-000000000046:0.0";
         //now for the new ip and the port.
 
+        // P0-ФИКС: RemoteActivation мог вернуть RPC-OK, но без OXID-bindings
+// (встречается у Emerson DeltaV, некоторых Honeywell/ABB-серверов).
+// Раньше это давало NPE на getStringBindings() — неотличимо от бага клиента.
+        if ( !this.remoteActivation.isActivationSuccessful() )
+        {
+            throw new JIException(
+                    this.remoteActivation.getHresult(),
+                    "DCOM RemoteActivation failed for CLSID {" + this.clsid + "}, HRESULT=0x"
+                            + Integer.toHexString( this.remoteActivation.getHresult() )
+                            + ". Проверьте Launch/Access permissions в dcomcnfg на удалённом хосте "
+                            + "и совпадение учётной записи (domain\\user)." );
+        }
+        if ( this.remoteActivation.getDualStringArrayForOxid() == null )
+        {
+            throw new JIException(
+                    JIErrorCodes.RPC_E_UNEXPECTED,
+                    "RemoteActivation вернул пустой OXID для CLSID {" + this.clsid + "}. "
+                            + "Типичные причины: (1) OPC-сервер не поддерживает IRemoteActivation "
+                            + "в ожидаемом формате — укажите CLSID явно (ProgID\\{CLSID}); "
+                            + "(2) NTLM session security (sign/seal) несовместимо — попробуйте "
+                            + "отключить useSessionSecurity(); (3) нестандартный DCOM-стек "
+                            + "(DeltaV/Honeywell). Проверьте dcomcnfg на сервере." );
+        }
         final JIStringBinding[] bindings = this.remoteActivation.getDualStringArrayForOxid ().getStringBindings ();
         int i = 0;
         JIStringBinding binding = null;

@@ -12,24 +12,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * Движок вычисления CALC-тегов на SpEL (ТЗ §5.4).
- *
- * Безопасность (ТЗ §7.2):
- *  - T() резолвится ТОЛЬКО по белому списку классов (SpelWhitelistTypeLocator);
- *  - конструкторы запрещены (пустой список ConstructorResolvers);
- *  - бины (@bean) недоступны (BeanResolver не установлен);
- *  - переменные — только имена тегов (#TagName -> значение).
- *
- * ВАЖНО: compile() — чистая функция без побочных эффектов. Кэширование
- * выполняется ТОЛЬКО в evaluate() (обычные get/put, без computeIfAbsent).
- */
 @Component
 public class SpelCalcEngine {
-    /** Компилированное выражение + текст формулы, по которой оно получено. */
 
-
-    /** Классы, доступные из формул через T(...). */
     private static final Set<String> ALLOWED_TYPES = Set.of(
             "java.lang.Math",
             "java.lang.Double",
@@ -42,17 +27,20 @@ public class SpelCalcEngine {
 
     private static final int MAX_EXPRESSION_LENGTH = 2000;
 
+    private final com.opcproxy.tags.TagRegistry tagRegistry;
+    private final CalcFunctions calcFunctions;
     private final ExpressionParser parser = new SpelExpressionParser();
-    /**  Кэш выражений: tagId -> Expression + исходник формулы (dirty-check в
-     * evaluate(): текст изменился — перекопиляция). Пишется только из evaluate().*/
-    private final Map<Long, Expression> compiledCache = new ConcurrentHashMap<>();
 
+    private final Map<Long, Expression> compiledCache = new ConcurrentHashMap<>();
     private final Map<Long, String> cacheSources = new ConcurrentHashMap<>();
-    /**
-     * Парсит и валидирует формулу. ЧИСТАЯ функция: не пишет в кэш.
-     * Используется и для валидации (CalcDependencyValidator/TagDialog),
-     * и внутри evaluate() после промаха кэша.
-     */
+
+    public SpelCalcEngine(com.opcproxy.tags.TagRegistry tagRegistry,
+                          CalcFunctions calcFunctions) {
+        this.tagRegistry = tagRegistry;
+        this.calcFunctions = calcFunctions;
+        CalcFunctionHolder.setDelegate(calcFunctions);
+    }
+
     public Expression compile(String expression) {
         if (expression == null || expression.isBlank()) {
             throw new IllegalArgumentException("Формула пуста");
@@ -67,18 +55,21 @@ public class SpelCalcEngine {
         }
     }
 
-    /** Сброс кэша при изменении формулы тега (вызывать из TagService.save/delete). */
-    public void invalidate(Long tagId) {
-        compiledCache.remove(tagId);
+    public void invalidate(Long tagId) { compiledCache.remove(tagId); }
+
+    /** Обратная совместимость (без алиасов). */
+    public Object evaluate(Long tagId, String expression, Map<String, Object> values) {
+        return evaluate(tagId, expression, values, Map.of());
     }
 
     /**
-     * Вычисляет формулу. При изменении ТЕКСТА формулы перекопилирует автоматически
-     * (защита от устаревшего кэша — аналог Excel'евского dirty-recalc).
+     * Алиасы A..Z → имя тега учитываются в функциях качества (#quality('A')
+     * при {"A":"#Tank1"} вызовет quality("Tank1")).
      */
-    public Object evaluate(Long tagId, String expression, Map<String, Object> values) {
-        // Dirty-check: перекопиляция при изменении ТЕКСТА формулы.
-        // Никаких compute/lambda — обычные get/put, конфликт типов невозможен.
+    public Object evaluate(Long tagId, String expression,
+                           Map<String, Object> values,
+                           Map<String, String> aliasToTag) {
+
         Expression expr = compiledCache.get(tagId);
         String cachedSrc = cacheSources.get(tagId);
         if (expr == null || !expression.equals(cachedSrc)) {
@@ -88,39 +79,46 @@ public class SpelCalcEngine {
         }
 
         StandardEvaluationContext ctx = new StandardEvaluationContext();
+        values.forEach(ctx::setVariable);
+
         try {
-            ctx.registerFunction("abs",
-                    CalcFunctions.class.getMethod("abs", double.class));
-            ctx.registerFunction("min",
-                    CalcFunctions.class.getMethod("min", double.class, double.class));
-            ctx.registerFunction("max",
-                    CalcFunctions.class.getMethod("max", double.class, double.class));
-            ctx.registerFunction("round1",
-                    CalcFunctions.class.getMethod("round", double.class));
-            ctx.registerFunction("round",
-                    CalcFunctions.class.getMethod("round", double.class, int.class));
-            ctx.registerFunction("xor",
-                    CalcFunctions.class.getMethod("xor", boolean.class, boolean.class));
+            Class<CalcFunctionHolder> cls = CalcFunctionHolder.class;
+            // registerFunction(name, static Method) — единственный API SpEL 7,
+            // который ГАРАНТИРОВАННО вызывает функцию как #name(args).
+            ctx.registerFunction("abs",         cls.getMethod("abs", double.class));
+            ctx.registerFunction("min",         cls.getMethod("min", double.class, double.class));
+            ctx.registerFunction("max",         cls.getMethod("max", double.class, double.class));
+            ctx.registerFunction("round1",      cls.getMethod("round", double.class));
+            ctx.registerFunction("round",       cls.getMethod("round", double.class, int.class));
+            ctx.registerFunction("xor",         cls.getMethod("xor", boolean.class, boolean.class));
+            ctx.registerFunction("quality",     cls.getMethod("quality", String.class));
+            ctx.registerFunction("isGood",      cls.getMethod("isGood", String.class));
+            ctx.registerFunction("isBad",       cls.getMethod("isBad", String.class));
+            ctx.registerFunction("isUncertain", cls.getMethod("isUncertain", String.class));
+            ctx.registerFunction("timestamp",   cls.getMethod("timestamp", String.class));
         } catch (NoSuchMethodException e) {
             throw new IllegalStateException("Calc functions registration failed", e);
         }
+
         ctx.setTypeLocator(new SpelWhitelistTypeLocator());
         ctx.setConstructorResolvers(List.of());
-        values.forEach(ctx::setVariable);
 
-        return expr.getValue(ctx);
+        try {
+            CalcFunctionHolder.setAlias(aliasToTag);   // A → Tank1 для #quality('A')
+            return expr.getValue(ctx);
+        } finally {
+            CalcFunctionHolder.clearAlias();
+        }
     }
 
-    // ------------------------------------------------------------------
+    private static String str(Object a) { return a == null ? null : a.toString(); }
 
-    /** TypeLocator, пропускающий только классы из белого списка (ТЗ §7.2). */
     private static class SpelWhitelistTypeLocator implements TypeLocator {
         @Override
         public Class<?> findType(String typeName) {
             if (ALLOWED_TYPES.contains(typeName)) {
-                try {
-                    return Class.forName(typeName);
-                } catch (ClassNotFoundException e) {
+                try { return Class.forName(typeName); }
+                catch (ClassNotFoundException e) {
                     throw new IllegalArgumentException("Класс не найден: " + typeName);
                 }
             }

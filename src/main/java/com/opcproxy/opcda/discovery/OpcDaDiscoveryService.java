@@ -128,13 +128,20 @@ public class OpcDaDiscoveryService {
     public CompletableFuture<List<OpcServerDescriptor>> discoverAsync(
             String host, String username, String password, String domain) {
         if (!"windows".equalsIgnoreCase(osFamily)) {
-            log.warn("OPC DA discovery доступен только на Windows (текущая ОС: {})", osFamily);
+            // T-18: пустой список + WARN — семантика сохранена; в текст добавлен
+            // путь обхода, чтобы WARN в логе был не «просто запретом»
+            log.warn("OPC DA discovery отключён на этой ОС (app.os.family={}, T-18). "
+                            + "Подключения настраиваются вручную в формате ProgID\\\\{{CLSID}} "
+                            + "(И-18) или импортируются из CSV (Import/Export).",
+                    osFamily);
             return CompletableFuture.completedFuture(List.of());
         }
+
         if (!discoveryRunning.compareAndSet(false, true)) {
             return CompletableFuture.failedFuture(new IllegalStateException(
                     "Поиск уже выполняется — дождитесь завершения"));
         }
+
         return executor.submitBackground(DISCOVERY_TASK_KEY, "discovery", () -> {
             try {
                 return discover(host, username, password, domain);

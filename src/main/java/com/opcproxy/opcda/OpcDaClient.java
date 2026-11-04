@@ -132,7 +132,37 @@ public class OpcDaClient {
     // ------------------------------------------------------------------
     // Подключение
     // ------------------------------------------------------------------
-
+    /** P0-фикс: превращаем сырые DCOM/SMB-ошибки в человекочитаемую диагностику. */
+    private static String translateConnectError(Throwable e) {
+        String msg = e.getMessage() == null ? "" : e.getMessage();
+        if (msg.contains("0xC0000001") || msg.contains("0xC0000002")) {
+            return "Удалённый хост не отвечает (0xC0000001/STATUS_UNSUCCESSFUL, " +
+                    "обычно таймаут). Проверьте: ping <host>, порт 135 (RPC Endpoint Mapper), " +
+                    "диапазон 1024–65535 для DCOM, отсутствие блокировки файрволом. " +
+                    "Оригинал: " + msg;
+        }
+        if (msg.contains("0x800706BA")) {
+            return "RPC-сервер недоступен на <host>. Служба RPC (RpcSs) не запущена " +
+                    "или блокируется файрволом. Оригинал: " + msg;
+        }
+        if (msg.contains("0x80070005") || msg.contains("Access is denied")) {
+            return "DCOM Access Denied: проверьте права учётки (domain\\user) в dcomcnfg → " +
+                    "My Computer → COM Security → Access/Launch Permissions. Оригинал: " + msg;
+        }
+        if (msg.contains("0x80040154") || msg.contains("Class not registered")) {
+            return "ProgID/CLSID не зарегистрирован на удалённом хосте. " +
+                    "Укажите ProgID\\{CLSID} вручную. Оригинал: " + msg;
+        }
+        if (msg.contains("getDualStringArrayForOxid")) {
+            return "Сервер вернул неполный DCOM-ответ активации (типично для DeltaV/" +
+                    "Honeywell). Укажите ProgID\\{CLSID} вместо ProgID. Оригинал: " + msg;
+        }
+        if (msg.contains("0x8001FFFF")) {
+            return "DCOM internal error: проверьте java.net.preferIPv4Stack=true " +
+                    "и доступность резолва хоста. Оригинал: " + msg;
+        }
+        return msg;
+    }
     public synchronized void connect() throws Exception {
         if (connected.get()) {
             log.warn("Connection {} already connected", connectionConfig.getName());
@@ -191,9 +221,10 @@ public class OpcDaClient {
             publishState(ConnectionState.CONNECTING, ConnectionState.DISCONNECTED, e.getMessage());
             cleanupScheduler();
             connected.set(false);
+            String friendly = translateConnectError(e);
             // P0-5: одна строка WARN, стектрейс — только в DEBUG
             log.warn("Failed to connect to OPC DA server '{}': {} ({})",
-                    connectionConfig.getName(), e.getMessage(), e.getClass().getSimpleName());
+                    connectionConfig.getName(), friendly, e.getClass().getSimpleName());
             log.debug("Failed to connect to OPC DA server (stack): {}",
                     connectionConfig.getName(), e);
             throw e;

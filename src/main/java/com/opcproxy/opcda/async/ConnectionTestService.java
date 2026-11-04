@@ -49,7 +49,7 @@ public class ConnectionTestService {
                     client.disconnect();
                 } catch (Exception ignore) { /* уже развалилось */ }
                 recordVerifyResult(connection.getId(), false);        // Q-12
-                return TestResult.failure(friendlyError(e));
+                return TestResult.failure(translateConnectError(e));
             }
         });
     }
@@ -111,22 +111,7 @@ public class ConnectionTestService {
         return src;
     }
 
-    /**
-     * Человекочитаемая диагностика DCOM (ТЗ 4.2 §6.4; серверная сторона -> код).
-     */
-    private String friendlyError(Exception e) {
-        String msg = e.getMessage();
-        if (msg == null) return "Неизвестная ошибка: " + e.getClass().getSimpleName();
-        if (msg.contains("0xC0000001") || msg.contains("SmbException") || msg.contains("Connection reset"))
-            return "Ошибка DCOM/SMB: проверьте IP (не localhost), логин/пароль Windows и права DCOM (dcomcnfg).";
-        if (msg.contains("Class not registered"))
-            return "ProgID/CLSID не найден в реестре Windows. Укажите CLSID: ProgID\\{CLSID}.";
-        if (msg.contains("Access is denied") || msg.contains("0x80070005"))
-            return "Ошибка доступа: проверьте учётку (DOMAIN\\user), пароль и права DCOM.";
-        if (msg.contains("TimeoutException") || msg.contains("превысила") || msg.contains("TIMEOUT"))
-            return "Таймаут подключения (20 с). Проверьте доступность хоста/файрвол.";
-        return "Ошибка подключения: " + msg;
-    }
+
 
     public record TestResult(boolean success, String message) {
         public static TestResult success(String msg) {
@@ -136,5 +121,37 @@ public class ConnectionTestService {
         public static TestResult failure(String msg) {
             return new TestResult(false, msg);
         }
+    }
+    /** P0-фикс: превращаем сырые DCOM/SMB-ошибки в человекочитаемую диагностику. */
+
+    private static String translateConnectError(Throwable e) {
+        String msg = e.getMessage() == null ? "" : e.getMessage();
+        if (msg.contains("0xC0000001") || msg.contains("0xC0000002")) {
+            return "Удалённый хост не отвечает (0xC0000001/STATUS_UNSUCCESSFUL, " +
+                    "обычно таймаут). Проверьте: ping <host>, порт 135 (RPC Endpoint Mapper), " +
+                    "диапазон 1024–65535 для DCOM, отсутствие блокировки файрволом. " +
+                    "Оригинал: " + msg;
+        }
+        if (msg.contains("0x800706BA")) {
+            return "RPC-сервер недоступен на <host>. Служба RPC (RpcSs) не запущена " +
+                    "или блокируется файрволом. Оригинал: " + msg;
+        }
+        if (msg.contains("0x80070005") || msg.contains("Access is denied")) {
+            return "DCOM Access Denied: проверьте права учётки (domain\\user) в dcomcnfg → " +
+                    "My Computer → COM Security → Access/Launch Permissions. Оригинал: " + msg;
+        }
+        if (msg.contains("0x80040154") || msg.contains("Class not registered")) {
+            return "ProgID/CLSID не зарегистрирован на удалённом хосте. " +
+                    "Укажите ProgID\\{CLSID} вручную. Оригинал: " + msg;
+        }
+        if (msg.contains("getDualStringArrayForOxid")) {
+            return "Сервер вернул неполный DCOM-ответ активации (типично для DeltaV/" +
+                    "Honeywell). Укажите ProgID\\{CLSID} вместо ProgID. Оригинал: " + msg;
+        }
+        if (msg.contains("0x8001FFFF")) {
+            return "DCOM internal error: проверьте java.net.preferIPv4Stack=true " +
+                    "и доступность резолва хоста. Оригинал: " + msg;
+        }
+        return msg;
     }
 }

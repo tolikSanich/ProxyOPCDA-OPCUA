@@ -95,8 +95,12 @@ public class ServerStatusOpcUaService {
 
     /**
      * Источник №1: события жизненного цикла.
-     * Fix D: отключено конфигурацией => DISABLED независимо от newState
-     * (поздний DISCONNECTED/RECONNECTING от умирающего клиента не затирает DISABLED).
+     * Д-1 (лог 07.10 22:16:24→22:17:28): события CONNECTING/DISCONNECTED/RECONNECTING
+     * от КАЖДОЙ неудачной backoff-попытки затирали FAILED — UA-узел флапал, а UI
+     * (getReportedState) честно держал FAILED. Теперь: пока порог N не снят реальным
+     * успехом, любые «деградационные» события публикуются как FAILED. CONNECTED
+     * проходит всегда (успех снимает счётчик => isFailed уже false).
+     * Fix D (DISABLED-гейт) сохранён без изменений.
      */
     @EventListener
     public void onStateChanged(ConnectionStateChangedEvent e) {
@@ -104,7 +108,11 @@ public class ServerStatusOpcUaService {
             publish(e.connectionId(), "DISABLED");
             return;
         }
-        publish(e.connectionId(), e.newState().name());
+        String state = e.newState().name();
+        if (!"CONNECTED".equals(state) && connectionManager.isFailed(e.connectionId())) {
+            state = "FAILED";        // P-F: FAILED не затирается флапом попыток
+        }
+        publish(e.connectionId(), state);
     }
 
     /** Источник №2: config-события — DISABLED/создание/удаление узлов. */
@@ -151,7 +159,11 @@ public class ServerStatusOpcUaService {
         };
         node.setValue(new DataValue(new Variant(status), sc, new DateTime(Instant.now())));
         // Доказательство T-16/T-17 прямо в логе — артефакт отчёта приёмки (§9)
-        log.info("OPC UA ServerStatus[{}] = {}", connectionId, status);
+        if ("CONNECTED".equals(status) || "FAILED".equals(status) || "DISABLED".equals(status)) {
+            log.info("OPC UA ServerStatus[{}] = {}", connectionId, status);
+        } else {
+            log.debug("OPC UA ServerStatus[{}] = {}", connectionId, status);
+        }
     }
 
     private void removeStatusNode(Long connectionId) {

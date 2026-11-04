@@ -1,6 +1,7 @@
 package com.opcproxy.calc;
 
 import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.SourceType;
 import com.opcproxy.persistence.repository.TagRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
@@ -12,34 +13,29 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * Валидатор CALC-формул (ТЗ §5.4.5):
- *  - существование ссылок (#TagName);
- *  - обнаружение циклических зависимостей (DFS);
- *  - ограничение глубины цепочки CALC->CALC (<= 10);
- *  - запрет ссылки тега на самого себя.
+ * Валидатор CALC-формул (ТЗ FR-CALC-03) + переменные A..Z (FR-CALC-07).
+ *
+ * ФИКС: распознаёт вызовы функций качества #quality('TagName'), #isGood('TagName') и т.д.
+ * как валидные ссылки на теги. Извлекает имена тегов из аргументов функций.
  */
 @Component
 @RequiredArgsConstructor
 public class CalcDependencyValidator {
-
-    /** Ссылка на тег: #ИмяТега (буквы/цифры/подчёркивание). */
     private static final Pattern TAG_REF = Pattern.compile("#([A-Za-z_][A-Za-z0-9_]*)");
+    /** Паттерн для вызовов функций качества: #quality('TagName'), #isGood("TagName") */
+    private static final Pattern QUALITY_FUNC_CALL = Pattern.compile(
+            "#(?:quality|isGood|isBad|isUncertain|timestamp)\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)");
     private static final int MAX_DEPTH = 10;
-
     private final TagRepository tagRepository;
 
     public record ValidationResult(List<String> errors) {
         public boolean ok() { return errors.isEmpty(); }
     }
 
-    /**
-     * Полная проверка формулы тега (для UI-диалога и CSV-импорта).
-     *
-     * @param calcTag проверяемый CALC-тег (name + expression)
-     */
     public ValidationResult validate(Tag calcTag) {
         List<String> errors = new ArrayList<>();
         String expr = calcTag.getExpression();
+
         if (expr == null || expr.isBlank()) {
             errors.add("Формула пуста");
             return new ValidationResult(errors);
@@ -48,9 +44,6 @@ public class CalcDependencyValidator {
             errors.add("Формула длиннее 2000 символов");
         }
 
-        // Синтаксис — через движок (компиляция без вычисления).
-        // P0-фикс: нормализуем как SpelCalcEngine.compile() — единые правила для
-        // валидатора/движка/CSV (раньше валидатор парсил сырой текст)
         try {
             new SpelExpressionParser().parseExpression(ExpressionNormalizer.normalize(expr));
         } catch (Exception e) {
@@ -58,36 +51,119 @@ public class CalcDependencyValidator {
             return new ValidationResult(errors);
         }
 
-        Map<String, Tag> calcByName = tagRepository
-                .findBySourceType(com.opcproxy.persistence.enums.SourceType.CALC).stream()
-                .collect(Collectors.toMap(Tag::getName, t -> t, (a, b) -> a));
-        Set<String> allNames = new HashSet<>(tagRepository.findAllNames());
-
-        // Ссылки
-        List<String> refs = extractRefs(expr);
-        if (refs.isEmpty()) {
-            errors.add("Формула не содержит ссылок на теги (#ИмяТега)");
-        }
-        for (String ref : refs) {
-            if (!allNames.contains(ref)) {
-                errors.add("Неизвестный тег в формуле: #" + ref);
-            } else if (ref.equals(calcTag.getName())) {
-                errors.add("Циклическая зависимость: тег ссылается сам на себя");
-            }
-        }
-        if (!errors.isEmpty()) {
+        String varsJson = calcTag.getCalcVariables();
+        Map<String, String> vars = CalcVariables.parse(varsJson);
+        if (varsJson != null && !varsJson.isBlank() && vars.isEmpty()) {
+            errors.add("Переменные CALC: невалидный JSON");
             return new ValidationResult(errors);
         }
+        for (String key : vars.keySet()) {
+            if (!CalcVariables.isValidKey(key)) {
+                errors.add("Ключ переменной должен быть одной заглавной буквой A–Z: '" + key + "'");
+            }
+        }
 
-        // Циклы и глубина: DFS от этого тега по CALC-зависимостям
-        Set<String> visited = new HashSet<>();
+        List<String> refs = extractRefs(expr);
+        List<String> deps = dependenciesOf(calcTag);   // ← УЖЕ включает теги из #quality()
+        //   (с resolve алиасов) — см. ниже
+
+        // Проверка «нет ссылок вообще» (vars непуст — валидно, даже если все литералы)
+        List<String> refs0 = extractRefs(expr);
+        boolean hasFunctionCall = refs0.stream().anyMatch(CalcVariables::isFunction);
+        if (deps.isEmpty() && vars.isEmpty() && !hasFunctionCall) {
+            errors.add("Формула не содержит ссылок на теги (#ИмяТега), переменных (#A..#Z), " +
+                    "вызовов #функций или #quality(...)");
+        }
+
+        // НОВОЕ: явная диагностика для #quality('A'), где A — литерал (не #TagName)
+        for (String arg : extractFunctionTagRefs(expr)) {
+            if (vars.containsKey(arg) && CalcVariables.tagNameOf(vars.get(arg)) == null) {
+                errors.add("#quality('" + arg + "'): переменная " + arg
+                        + " не является ссылкой на тег (значение: " + vars.get(arg)
+                        + "). Функции качества принимают имя тега или переменную вида #TagName.");
+            }
+        }
+
+        Set<String> allNames = new HashSet<>(tagRepository.findAllNames());
+        for (String dep : deps) {
+            if (dep.equals(calcTag.getName())) {
+                errors.add("Циклическая зависимость: тег ссылается сам на себя");
+            } else if (!allNames.contains(dep)) {
+                errors.add("Неизвестный тег в формуле: #" + dep);
+            }
+        }
+
+        // Прямые #X в формуле: если X ни переменная, ни тег, ни функция — подсказка
+        for (String ref : refs) {
+            if (!vars.containsKey(ref) && !allNames.contains(ref) && !CalcVariables.isFunction(ref)) {
+                errors.add("Неизвестная переменная или тег: #" + ref
+                        + ". Добавьте переменную '" + ref + "' в редакторе переменных CALC");
+            }
+        }
+
+        if (!errors.isEmpty()) {
+            return new ValidationResult(new ArrayList<>(new LinkedHashSet<>(errors)));
+        }
+
+        Map<String, Tag> calcByName = tagRepository.findBySourceType(SourceType.CALC).stream()
+                .collect(Collectors.toMap(Tag::getName, t -> t, (a, b) -> a));
         Deque<String> path = new ArrayDeque<>();
-        dfs(calcTag.getName(), calcByName, visited, path, errors, 0);
-
+        dfs(calcTag.getName(), calcTag, calcByName, new HashSet<>(), path, errors, 0);
         return new ValidationResult(errors);
     }
 
-    private void dfs(String current, Map<String, Tag> byName,
+    /**
+     * Реальные теги-зависимости CALC-тега:
+     * 1) #TagName прямо в формуле (кроме объявленных переменных и функций);
+     * 2) значения переменных A..Z вида "#TagName";
+     * 3) имена тегов из аргументов функций качества #quality('TagName'), #isGood('TagName') и т.д.
+     */
+    public List<String> dependenciesOf(Tag tag) {
+        Map<String, String> vars = CalcVariables.parse(tag.getCalcVariables());
+        Set<String> out = new LinkedHashSet<>();
+
+        // 1. Прямые #TagName (минус переменные и функции)
+        for (String ref : extractRefs(tag.getExpression())) {
+            if (vars.containsKey(ref) || CalcVariables.isFunction(ref)) continue;
+            out.add(ref);
+        }
+        // 2. Теги из значений переменных A..Z
+        for (String raw : vars.values()) {
+            String name = CalcVariables.tagNameOf(raw);
+            if (name != null && !name.isBlank()) out.add(name);
+        }
+        // 3. Теги из аргументов функций качества — с resolve алиасов
+        for (String arg : extractFunctionTagRefs(tag.getExpression())) {
+            if (vars.containsKey(arg)) {
+                String tagName = CalcVariables.tagNameOf(vars.get(arg));
+                if (tagName != null && !tagName.isBlank()) out.add(tagName);
+                // литерал — не тег, не добавляем (валидатор отдельно предупреждает)
+            } else {
+                out.add(arg);   // аргумент — прямое имя тега
+            }
+        }
+        return new ArrayList<>(out);
+    }
+
+    /**
+     * Извлекает имена тегов из вызовов функций качества.
+     * Пример: #quality('Tank1_Level') -> ["Tank1_Level"]
+     *         #isGood("Tank1_Temp") -> ["Tank1_Temp"]
+     */
+    private List<String> extractFunctionTagRefs(String expression) {
+        if (expression == null) return List.of();
+        List<String> refs = new ArrayList<>();
+        Matcher m = QUALITY_FUNC_CALL.matcher(expression);
+        while (m.find()) {
+            String tagName = m.group(1);
+            if (tagName != null && !tagName.isBlank()) {
+                refs.add(tagName);
+            }
+        }
+        return refs.stream().distinct().toList();
+    }
+
+    private void dfs(String current, Tag currentTag, Map<String, Tag> byName,
                      Set<String> visited, Deque<String> path,
                      List<String> errors, int depth) {
         if (depth > MAX_DEPTH) {
@@ -95,22 +171,22 @@ public class CalcDependencyValidator {
                     + String.join(" -> ", path));
             return;
         }
-        if (path.contains(current)) {
+        if (current != null && path.contains(current)) {
             errors.add("Циклическая зависимость: "
                     + String.join(" -> ", path) + " -> " + current);
             return;
         }
-        Tag tag = byName.get(current);
-        if (tag == null || tag.getSourceType() != com.opcproxy.persistence.enums.SourceType.CALC) {
-            return; // DA-тег — лист графа
-        }
-        path.push(current);
-        for (String ref : extractRefs(tag.getExpression())) {
-            if (!visited.contains(ref) || path.contains(ref)) {
-                dfs(ref, byName, visited, path, errors, depth + 1);
+
+        Tag tag = (depth == 0) ? currentTag : byName.get(current);
+        if (tag == null || tag.getSourceType() != SourceType.CALC) return;
+
+        path.push(current != null ? current : "<новый тег>");
+        for (String dep : dependenciesOf(tag)) {
+            if (!visited.contains(dep) || path.contains(dep)) {
+                dfs(dep, null, byName, visited, path, errors, depth + 1);
             }
         }
-        visited.add(current);
+        if (current != null) visited.add(current);
         path.pop();
     }
 
@@ -119,9 +195,7 @@ public class CalcDependencyValidator {
         if (expression == null) return List.of();
         List<String> refs = new ArrayList<>();
         Matcher m = TAG_REF.matcher(expression);
-        while (m.find()) {
-            refs.add(m.group(1));
-        }
+        while (m.find()) refs.add(m.group(1));
         return refs.stream().distinct().toList();
     }
 }

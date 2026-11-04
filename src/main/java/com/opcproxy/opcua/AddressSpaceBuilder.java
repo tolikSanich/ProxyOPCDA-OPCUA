@@ -28,17 +28,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Address Space шлюза. Этап 7 (ТЗ 4.2 §5.3, T-34):
- *  - NodeId тега = ns;"Tags/"+tagId (стабилен при переименовании);
- *  - папка источника = ns;"Sources/"+connectionId, DisplayName = имя сервера;
- *    дерево строится Organizes-ссылками от ObjectsFolder — стандартная иерархия
- *    AddressSpace по Part 5 (reference.opcfoundation.org/specs/OPC-10000-5/8.2);
- *  - ДИНАМИКА: TagConfigChangedEvent(AFTER_COMMIT) => ensure/remove узлов без
- *    рестарта — динамическое изменение AddressSpace при конфигурационных
- *    изменениях легитимно (Best Practices, OPC-11030/8);
- *  - отключённый тег НЕ удаляется: узел остаётся и держит Bad_Disabled
- *    (ТЗ 4.2 §5.1); узел удаляется ТОЛЬКО при DELETE тега;
- *  - значения: семантика Value обязана соответствовать DataType узла (Part 3,
- *    OPC-10000-3/3) => Date/Calendar/Instant конвертируются в Milo DateTime.
+ * - NodeId тега = ns;"Tags/"+tagId (стабилен при переименовании);
+ * - папка источника = ns;"Sources/"+connectionId, DisplayName = имя сервера;
+ * дерево строится Organizes-ссылками от ObjectsFolder — стандартная иерархия
+ * AddressSpace по Part 5 (reference.opcfoundation.org/specs/OPC-10000-5/8.2);
+ * - ДИНАМИКА: TagConfigChangedEvent(AFTER_COMMIT) => ensure/remove узлов без
+ * рестарта — динамическое изменение AddressSpace при конфигурационных
+ * изменениях легитимно (Best Practices, OPC-11030/8);
+ * - отключённый тег НЕ удаляется: узел остаётся и держит Bad_Disabled
+ * (ТЗ 4.2 §5.1); узел удаляется ТОЛЬКО при DELETE тега;
+ * - значения: семантика Value обязана соответствовать DataType узла (Part 3,
+ * OPC-10000-3/3) => Date/Calendar/Instant конвертируются в Milo DateTime.
  */
 @Slf4j
 @Component
@@ -47,6 +47,9 @@ public class AddressSpaceBuilder {
 
     private static final long STATUS_UNCERTAIN = 0x4000_0000L;
     private static final long STATUS_BAD = 0x8000_0000L;
+    /**
+     * tagId -> UA-узел _status (Boolean).
+     */
 
     private final TagRegistry tagRegistry;
     private final TagRepository tagRepository;
@@ -54,18 +57,26 @@ public class AddressSpaceBuilder {
     private final OpcUaConfig opcUaConfig;
     private final SamplingIntervalResolver samplingResolver;
     private final ServerStatusOpcUaService serverStatusService;
+    // === Добавляем поле ===
+    private final Map<Long, UaVariableNode> statusNodes = new ConcurrentHashMap<>();
 
     private volatile boolean built = false;
     private CustomNamespace namespace;
     private UaFolderNode tagsFolder;
     private UaFolderNode sourcesFolder;
-    /** tagId -> UA-узел (S-hot): onTagValueUpdated вызывается на КАЖДОЕ обновление
-     *  значения (7000 тегов × 1 Гц); lookup по getNodeManager() — синхронизированный
-     *  обход реестра Milo. Кеш даёт O(1) без блокировок. */
+    /**
+     * tagId -> UA-узел (S-hot): onTagValueUpdated вызывается на КАЖДОЕ обновление
+     * значения (7000 тегов × 1 Гц); lookup по getNodeManager() — синхронизированный
+     * обход реестра Milo. Кеш даёт O(1) без блокировок.
+     */
     private final Map<Long, UaVariableNode> tagNodes = new ConcurrentHashMap<>();
-    /** tagId -> папка Sources/<connId> (для снятия ссылки при удалении узла). */
+    /**
+     * tagId -> папка Sources/<connId> (для снятия ссылки при удалении узла).
+     */
     private final Map<Long, NodeId> tagConnFolderMap = new ConcurrentHashMap<>();
-    /** Дебаунс массовой синхронизации (S-9): 35 батчей CSV = 35 событий = 1 syncAll. */
+    /**
+     * Дебаунс массовой синхронизации (S-9): 35 батчей CSV = 35 событий = 1 syncAll.
+     */
     private final AtomicBoolean syncAllScheduled =
             new AtomicBoolean(false);
 
@@ -80,10 +91,13 @@ public class AddressSpaceBuilder {
         buildAddressSpace();
         serverStatusService.init(namespace);           // ТЗ 4.2 §5.2
         server.getSessionManager().addSessionListener(new SessionListener() {
-            @Override public void onSessionCreated(org.eclipse.milo.opcua.sdk.server.Session s) {
+            @Override
+            public void onSessionCreated(org.eclipse.milo.opcua.sdk.server.Session s) {
                 log.info("UA session created: id={}, app='{}'", s.getSessionId(), s.getSessionName());
             }
-            @Override public void onSessionClosed(org.eclipse.milo.opcua.sdk.server.Session s) {
+
+            @Override
+            public void onSessionClosed(org.eclipse.milo.opcua.sdk.server.Session s) {
                 log.info("UA session closed: id={}", s.getSessionId());
             }
         });
@@ -143,6 +157,8 @@ public class AddressSpaceBuilder {
             connFolder.addOrganizes(node);
             tagConnFolderMap.put(tag.getId(), connFolder.getNodeId());
         }
+        // Создаём виртуальный узел _status
+        createStatusNode(tag);
         applyRegistryValue(node, tag.getId());   // события могли прийти ДО создания узла
     }
 
@@ -159,7 +175,9 @@ public class AddressSpaceBuilder {
                 });
     }
 
-    /** T-34: реакция на CRUD тегов. AFTER_COMMIT — данные уже в БД. */
+    /**
+     * T-34: реакция на CRUD тегов. AFTER_COMMIT — данные уже в БД.
+     */
     // onTagConfigChanged(): агрегированные события — с косплеем через 300 мс ВТ
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onTagConfigChanged(TagConfigChangedEvent event) {
@@ -171,11 +189,17 @@ public class AddressSpaceBuilder {
                 // S-9: массовые операции (autoimport/CSV/bulk) шлют много событий с
                 // tagId=null — выполняем ОДНУ пересборку через 300 мс (последний батч учтён)
                 Thread.ofVirtual().start(() -> {
-                    try { Thread.sleep(300); } catch (InterruptedException ie) {
+                    try {
+                        Thread.sleep(300);
+                    } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     }
                     syncAllScheduled.set(false);
-                    try { syncAll(); } catch (Exception e) { log.warn("AddressSpace syncAll: {}", e.getMessage()); }
+                    try {
+                        syncAll();
+                    } catch (Exception e) {
+                        log.warn("AddressSpace syncAll: {}", e.getMessage());
+                    }
                 });
             }
         } catch (Exception e) {
@@ -224,19 +248,29 @@ public class AddressSpaceBuilder {
     }
 
 
+    // === При удалении тега — удаляем и _status узел ===
     private void removeTagNode(Long tagId) {
         UaVariableNode node = tagNodes.remove(tagId);
-        if (node == null) return;
-        tagsFolder.removeReference(new Reference(tagsFolder.getNodeId(),
-                NodeIds.Organizes, node.getNodeId().expanded(), true));
-        NodeId connFolderId = tagConnFolderMap.remove(tagId);
-        if (connFolderId != null) {
-            namespace.getNodeManager().getNode(connFolderId).ifPresent(folder ->
-                    folder.removeReference(new Reference(connFolderId,
-                            NodeIds.Organizes, node.getNodeId().expanded(), true)));
+        if (node != null) {
+            tagsFolder.removeReference(new Reference(tagsFolder.getNodeId(),
+                    NodeIds.Organizes, node.getNodeId().expanded(), true));
+            NodeId connFolderId = tagConnFolderMap.remove(tagId);
+            if (connFolderId != null) {
+                namespace.getNodeManager().getNode(connFolderId).ifPresent(folder ->
+                        folder.removeReference(new Reference(connFolderId,
+                                NodeIds.Organizes, node.getNodeId().expanded(), true)));
+            }
+            namespace.getNodeManager().removeNode(node);
         }
-        namespace.getNodeManager().removeNode(node);
-        log.debug("UA node removed for deleted tag {}", tagId);
+
+        // === НОВОЕ: удаляем _status узел ===
+        UaVariableNode statusNode = statusNodes.remove(tagId);
+        if (statusNode != null) {
+            tagsFolder.removeReference(new Reference(tagsFolder.getNodeId(),
+                    NodeIds.Organizes, statusNode.getNodeId().expanded(), true));
+            namespace.getNodeManager().removeNode(statusNode);
+            log.debug("UA _status node removed for deleted tag {}", tagId);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -246,21 +280,45 @@ public class AddressSpaceBuilder {
     /**
      * ФИКС-1: tagOf() удалён (метода не существовало — ошибка компиляции).
      * Тип для конвертации берём из САМОГО УЗЛА (node.getDataType()), а не из БД:
-     *  - без запроса к БД на каждое обновление (десятки тегов × 1 Гц);
-     *  - без NPE при отсутствующем теге;
-     *  - DataType узла уже синхронизирован с тегом в create/ensure.
+     * - без запроса к БД на каждое обновление (десятки тегов × 1 Гц);
+     * - без NPE при отсутствующем теге;
+     * - DataType узла уже синхронизирован с тегом в create/ensure.
      */
     @EventListener
     public void onTagValueUpdated(com.opcproxy.tags.TagValueUpdatedEvent event) {
         if (namespace == null) return;
-        UaVariableNode node = tagNodes.get(event.getTagId());
-        if (node == null) return;
+
+        // Виртуальный _status тег
+        if (event.getTagName() != null && TagRegistry.isStatusTag(event.getTagName())) {
+            String parentName = TagRegistry.parentNameOf(event.getTagName());
+            // Находим тег по имени и обновляем соответствующий status-узел
+            tagRepository.findByName(parentName).ifPresent(parentTag -> {
+                UaVariableNode statusNode = statusNodes.get(parentTag.getId());
+                if (statusNode != null) {
+                    Instant now = Instant.now();
+                    DateTime source = event.getSourceTimestamp() != null
+                            ? new DateTime(event.getSourceTimestamp()) : new DateTime(now);
+                    statusNode.setValue(new DataValue(
+                            new Variant(event.getValue()),
+                            StatusCode.GOOD,
+                            source,
+                            new DateTime(now)));
+                }
+            });
+            return;
+        }
+
         Instant now = Instant.now();
         DateTime source = event.getSourceTimestamp() != null
                 ? new DateTime(event.getSourceTimestamp()) : new DateTime(now);
+
+        // Основной тег
+        UaVariableNode node = tagNodes.get(event.getTagId());
+        if (node == null) return;
         node.setValue(new DataValue(
                 new Variant(toUaValue(node.getDataType(), event.getValue())),
                 statusCodeFor(event.getQuality()), source, new DateTime(now)));
+
     }
 
     private void applyRegistryValue(UaVariableNode node, Long tagId) {
@@ -276,6 +334,63 @@ public class AddressSpaceBuilder {
                     statusCodeFor(tv.getQuality()), source, new DateTime(now)));
         });
     }
+
+    /**
+     * Создание UA-узла для виртуального _status тега (Boolean).
+     */
+    private void createStatusNode(Tag tag) {
+        String statusName = tag.getName() + TagRegistry.STATUS_SUFFIX;
+        NodeId statusNodeId = new NodeId(namespace.getNamespaceIndex(),
+                "Tags/" + tag.getId() + TagRegistry.STATUS_SUFFIX);
+
+        UaVariableNode statusNode = new UaVariableNode.UaVariableNodeBuilder(namespace.getNodeContext())
+                .setNodeId(statusNodeId)
+                .setBrowseName(new QualifiedName(namespace.getNamespaceIndex(), statusName))
+                .setDisplayName(LocalizedText.english(statusName))
+                .setDataType(NodeIds.Boolean)
+                .setTypeDefinition(NodeIds.BaseDataVariableType)
+                .setAccessLevel(EnumSet.of(AccessLevel.CurrentRead))
+                .setUserAccessLevel(EnumSet.of(AccessLevel.CurrentRead))
+                .build();
+
+        statusNode.setMinimumSamplingInterval(samplingResolver.resolve(tag));
+        statusNode.setValue(new DataValue(
+                new Variant(false),
+                StatusCode.GOOD,
+                new DateTime(Instant.now())));
+
+        namespace.getNodeManager().addNode(statusNode);
+        tagsFolder.addOrganizes(statusNode);
+        statusNodes.put(tag.getId(), statusNode);
+
+        // Связь с папкой подключения (если есть)
+        if (tag.getConnection() != null) {
+            UaFolderNode connFolder = connFolder(tag.getConnection().getId(),
+                    tag.getConnection().getName());
+            connFolder.addOrganizes(statusNode);
+        }
+
+        // Применяем текущее значение из реестра
+        applyStatusRegistryValue(statusNode, tag.getName());
+    }
+
+    /**
+     * Применение значения виртуального _status из реестра.
+     */
+    private void applyStatusRegistryValue(UaVariableNode node, String parentTagName) {
+        String statusName = parentTagName + TagRegistry.STATUS_SUFFIX;
+        tagRegistry.getTagValueByName(statusName).ifPresent(tv -> {
+            Instant now = Instant.now();
+            DateTime source = tv.getTimestamp() != null
+                    ? new DateTime(tv.getTimestamp()) : new DateTime(now);
+            node.setValue(new DataValue(
+                    new Variant(tv.getValue()),
+                    StatusCode.GOOD,
+                    source,
+                    new DateTime(now)));
+        });
+    }
+
 
     private StatusCode statusCodeFor(String quality) {
         if (quality != null && quality.startsWith("Good")) return StatusCode.GOOD;
@@ -297,8 +412,9 @@ public class AddressSpaceBuilder {
             if (raw instanceof java.time.Instant i) return new DateTime(java.util.Date.from(i));
             // ФИКС: часть DA-серверов отдаёт дату строкой ISO-8601 — приводим к типу узла
             if (raw instanceof String s) {
-                try { return new DateTime(java.util.Date.from(java.time.Instant.parse(s))); }
-                catch (Exception ignore) { /* не ISO — отдаём как есть, как было */ }
+                try {
+                    return new DateTime(java.util.Date.from(java.time.Instant.parse(s)));
+                } catch (Exception ignore) { /* не ISO — отдаём как есть, как было */ }
             }
         }
         return raw;
@@ -307,18 +423,18 @@ public class AddressSpaceBuilder {
     private NodeId getOpcUaDataType(String javaDataType) {
         if (javaDataType == null) return NodeIds.BaseDataType;
         return switch (javaDataType.toUpperCase(Locale.ROOT)) {
-            case "BOOLEAN"  -> NodeIds.Boolean;
-            case "BYTE"     -> NodeIds.Byte;
-            case "SBYTE"    -> NodeIds.SByte;
-            case "INT16"    -> NodeIds.Int16;
-            case "UINT16"   -> NodeIds.UInt16;
-            case "INT32"    -> NodeIds.Int32;
-            case "UINT32"   -> NodeIds.UInt32;
-            case "FLOAT"    -> NodeIds.Float;
-            case "DOUBLE"   -> NodeIds.Double;
-            case "STRING"   -> NodeIds.String;
+            case "BOOLEAN" -> NodeIds.Boolean;
+            case "BYTE" -> NodeIds.Byte;
+            case "SBYTE" -> NodeIds.SByte;
+            case "INT16" -> NodeIds.Int16;
+            case "UINT16" -> NodeIds.UInt16;
+            case "INT32" -> NodeIds.Int32;
+            case "UINT32" -> NodeIds.UInt32;
+            case "FLOAT" -> NodeIds.Float;
+            case "DOUBLE" -> NodeIds.Double;
+            case "STRING" -> NodeIds.String;
             case "DATETIME" -> NodeIds.DateTime;
-            default         -> NodeIds.BaseDataType;
+            default -> NodeIds.BaseDataType;
         };
     }
 }

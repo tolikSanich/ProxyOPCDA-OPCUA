@@ -18,7 +18,7 @@ spring:
   jpa:
     open-in-view: false
     hibernate:
-      ddl-auto: validate
+      ddl-auto: update
     properties:
       hibernate:
 #        dialect: org.hibernate.dialect.PostgreSQLDialect
@@ -139,7 +139,7 @@ logging:
   level:
     root: WARN
     com.opcproxy.mqtt: WARN
-    com.opcproxy.opcda: INFO
+    com.opcproxy.opcda: DEBUG
     com.opcproxy: INFO
     com.opcproxy.opcua: INFO
     org.eclipse.milo: WARN
@@ -154,4 +154,3 @@ logging:
     com.opcproxy.opcda.OpcDaClient: OFF            # WARN «Failed to connect» на каждом backoff-ретрае
     org.openscada.opc.lib.da.Server: ERROR         # INFO «Socket timeout/Failed to connect/Destroying session»
     org.openscada: ERROR
-    com.opcproxy.mqtt.MqttPublisherService: ERROR  # WARN «брокер недоступен» каждые 10 c (если брокера нет)

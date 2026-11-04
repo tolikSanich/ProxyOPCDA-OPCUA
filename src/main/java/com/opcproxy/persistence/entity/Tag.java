@@ -2,6 +2,7 @@ package com.opcproxy.persistence.entity;
 
 import com.opcproxy.persistence.audit.Auditable;
 import com.opcproxy.persistence.enums.DataType;
+import com.opcproxy.persistence.enums.DefaultQualityMode;
 import com.opcproxy.persistence.enums.ReadMode;
 import com.opcproxy.persistence.enums.SourceType;
 import jakarta.persistence.*;
@@ -72,6 +73,18 @@ public class Tag implements Auditable {
     @Column(name = "mqtt_topic_override")
     private String mqttTopicOverride;
 
+    @Column(name = "use_default_value", nullable = false)
+    private Boolean useDefaultValue = false;
+
+    @Column(name = "default_value", columnDefinition = "TEXT")
+    private String defaultValue;  // "0", "3.14", "N/A" — парсится под DataType при применении
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "default_quality_mode", nullable = false, length = 32)
+    private DefaultQualityMode defaultQualityMode = DefaultQualityMode.KEEP_ORIGINAL;
+
+    @Column(name = "calc_variables", columnDefinition = "TEXT")
+    private String calcVariables;  // JSON: {"A":"#Tank1","B":"100.5","C":"#Tank2_Temp"}
     @Column(name = "description", length = 1024)   // V3: путь узла при автоимпорте
     private String description;
 

@@ -19,43 +19,17 @@ public class JInteropConfig {
 
     @PostConstruct
     public void configure() {
-        // Читается в Server.connect(): ограничивает зависание чтений
-        // на мёртвом сокете и даёт медленным серверам время на активацию.
         System.setProperty("rpc.socketTimeout", SOCKET_TIMEOUT_MS);
 
-        log.info("j-Interop configured: rpc.socketTimeout={} ms. "
+        // ТЗ 5.0 §4 «Java-профили»: java.net.preferIPv4Stack=true.
+        // На Windows дефолт JDK практически не мешает; на Linux стек предпочитает
+        // IPv6-резолв, а DCOM/RPC-эндпоинты цели — IPv4: без флага первый же
+        // вызов к endpoint mapper может упасть «An internal error occurred.
+        // [0x8001FFFF]» (лог Linux-прогона 08.10 00:18:40).
+        System.setProperty("java.net.preferIPv4Stack", "true");
+
+        log.info("j-Interop configured: rpc.socketTimeout={} ms, preferIPv4Stack=true. "
                         + "NTLM signing/sealing is applied by patched JIComServer (session security).",
                 SOCKET_TIMEOUT_MS);
-//        /*
-//         * Включает NTLM2/session security в старом RPC-стеке JInterop.
-//         */
-//        System.setProperty(
-//                "rpc.ntlm.ntlm2",
-//                "true"
-//        );
-//
-//        /*
-//         * Включает NTLM signing.
-//         *
-//         * В NtlmConnection.java это приводит к:
-//         *
-//         * Security.PROTECTION_LEVEL_INTEGRITY
-//         */
-//        System.setProperty(
-//                "rpc.ntlm.sign",
-//                "true"
-//        );
-//
-//        /*
-//         * Не включаем шифрование без необходимости.
-//         *
-//         * Privacy сильнее Integrity, но для текущего требования
-//         * Windows достаточно уровня Packet Integrity.
-//         */
-//        System.clearProperty("rpc.ntlm.seal");
-//
-//        log.info(
-//                "JInterop configured: rpc.ntlm.ntlm2=true, rpc.ntlm.sign=true"
-//        );
     }
 }
