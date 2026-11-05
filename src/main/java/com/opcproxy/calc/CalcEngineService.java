@@ -1,6 +1,6 @@
 package com.opcproxy.calc;
 
-import com.opcproxy.persistence.entity.Tag;
+import  com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.enums.SourceType;
 import com.opcproxy.persistence.repository.TagRepository;
@@ -13,10 +13,11 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
-import java.util.*;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -25,8 +26,6 @@ import java.util.stream.Collectors;
 public class CalcEngineService {
     private static final long CACHE_TTL_MS = 5_000;
     /** Паттерн для вызовов функций качества */
-    private static final Pattern QUALITY_FUNC_CALL = Pattern.compile(
-            "#(?:quality|isGood|isBad|isUncertain|timestamp)\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)");
 
     private volatile List<Tag> calcCache = List.of();
     private volatile long cacheAt = 0;
@@ -189,23 +188,6 @@ public class CalcEngineService {
         return worst;
     }
 
-
-    /**
-     * Извлекает имена тегов из вызовов функций качества.
-     * Пример: #quality('Tank1_Level') -> ["Tank1_Level"]
-     */
-    private List<String> extractFunctionTagRefs(String expression) {
-        if (expression == null) return List.of();
-        List<String> refs = new ArrayList<>();
-        Matcher m = QUALITY_FUNC_CALL.matcher(expression);
-        while (m.find()) {
-            String tagName = m.group(1);
-            if (tagName != null && !tagName.isBlank()) {
-                refs.add(tagName);
-            }
-        }
-        return refs.stream().distinct().toList();
-    }
 
     private Object parseLiteral(String s) {
         if (s == null || s.isBlank()) return null;

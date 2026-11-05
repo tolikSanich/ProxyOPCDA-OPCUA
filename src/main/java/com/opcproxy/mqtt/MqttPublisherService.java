@@ -42,6 +42,10 @@ public class MqttPublisherService implements MqttCallbackExtended {
     private final MqttMetrics metrics;
     // --- новые поля класса ---
     private final MqttSettingsApplier settingsApplier;
+
+    /** Имя -> TagConf — для _status: узнать override родителя по имени. */
+    private volatile Map<String, TagConf> tagConfigsByName = Map.of();
+
     /**
      * Монополия на жизненный цикл Paho-клиента: connect/restart/watchdog/shutdown.
      */
@@ -238,12 +242,16 @@ public class MqttPublisherService implements MqttCallbackExtended {
     private void publishStatusTag(TagValueUpdatedEvent event) {
         String statusName = event.getTagName();
         String parentName = TagRegistry.parentNameOf(statusName);
-        if (!publishedTagNames.contains(parentName)) return;   // родитель не публикуется
-        String topic = props.getBaseTopic() + "/tags/" + statusName;
+        TagConf parentConf = tagConfigsByName.get(parentName);
+        if (parentConf == null) return;   // родитель не публикуется — _status тоже
+
+        String topic = (parentConf.mqttTopicOverride() != null
+                && !parentConf.mqttTopicOverride().isBlank())
+                ? parentConf.mqttTopicOverride() + "_status"
+                : props.getBaseTopic() + "/tags/" + statusName;
 
         byte[] payload = buildJson(statusName, event.getValue(), "Good")
-                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
-
+                .getBytes(StandardCharsets.UTF_8);
         BufferedMessage msg = new BufferedMessage(topic, payload, props.getQos(), false);
         if (!batchBuffer.offer(msg)) {
             metrics.recordMessageDropped();
@@ -360,26 +368,25 @@ public class MqttPublisherService implements MqttCallbackExtended {
     public void refreshTagConfigs() {
         if (!props.isEnabled()) return;
         try {
-            // S-3: проекция вместо findAll() с EntityGraph — было 7000 entity каждые 5 c
-            Map<Long, TagConf> newConfigs = new ConcurrentHashMap<>();
-            Set<String> names = new HashSet<>();
+            Map<Long, TagConf> newById = new ConcurrentHashMap<>();
+            Map<String, TagConf> newByName = new ConcurrentHashMap<>();
             for (TagRepository.MqttConf c : tagRepository.findMqttConfigs()) {
-                newConfigs.put(c.getId(),  new TagConf(
+                TagConf conf = new TagConf(
                         c.getName(),
-                        true,                                            // запрос уже фильтрует publishMqtt
+                        true,
                         c.getMqttDeadband() != null ? c.getMqttDeadband().doubleValue() : null,
-                        true,                                            // и enabled=true
-                        c.getMqttTopicOverride()));
-                names.add(c.getName());
+                        true,
+                        c.getMqttTopicOverride());
+                newById.put(c.getId(), conf);
+                newByName.put(c.getName(), conf);
             }
-            this.publishedTagNames = names;
-            this.tagConfigs = newConfigs;   // D4: атомарная подмена ссылки
+            this.tagConfigs = newById;                    // D4: атомарная подмена
+            this.tagConfigsByName = newByName;
 
-            // S-3-гигиена: чистим deadband-базы удалённых/отключённых тегов
-            if (lastPublishedNumeric.size() > newConfigs.size() * 2) {
-                lastPublishedNumeric.keySet().retainAll(newConfigs.keySet());
+            if (lastPublishedNumeric.size() > newById.size() * 2) {
+                lastPublishedNumeric.keySet().retainAll(newById.keySet());
             }
-            log.debug("MQTT tag-configs refreshed: {} tags", newConfigs.size());
+            log.debug("MQTT tag-configs refreshed: {} tags", newById.size());
         } catch (Exception e) {
             log.debug("MQTT tag-config refresh failed: {}", e.getMessage());
         }

@@ -252,5 +252,8 @@ public class TagService {
         return tagRepository.findAll(spec, pageable);
     }
 
-
+    /** Имена всех тегов для ComboBox в редакторе переменных (без загрузки entity). */
+    public List<String> findAllNames() {
+        return tagRepository.findAllNames();   // SELECT name FROM tag — уже в репозитории
+    }
 }

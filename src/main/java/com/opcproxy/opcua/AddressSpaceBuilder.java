@@ -288,37 +288,30 @@ public class AddressSpaceBuilder {
     public void onTagValueUpdated(com.opcproxy.tags.TagValueUpdatedEvent event) {
         if (namespace == null) return;
 
-        // Виртуальный _status тег
+        // _status: tagId теперь = id родителя (TagRegistry прокидывает), без SELECT
         if (event.getTagName() != null && TagRegistry.isStatusTag(event.getTagName())) {
-            String parentName = TagRegistry.parentNameOf(event.getTagName());
-            // Находим тег по имени и обновляем соответствующий status-узел
-            tagRepository.findByName(parentName).ifPresent(parentTag -> {
-                UaVariableNode statusNode = statusNodes.get(parentTag.getId());
-                if (statusNode != null) {
-                    Instant now = Instant.now();
-                    DateTime source = event.getSourceTimestamp() != null
-                            ? new DateTime(event.getSourceTimestamp()) : new DateTime(now);
-                    statusNode.setValue(new DataValue(
-                            new Variant(event.getValue()),
-                            StatusCode.GOOD,
-                            source,
-                            new DateTime(now)));
-                }
-            });
+            UaVariableNode statusNode = statusNodes.get(event.getTagId());
+            if (statusNode != null) {
+                Instant now = Instant.now();
+                DateTime source = event.getSourceTimestamp() != null
+                        ? new DateTime(event.getSourceTimestamp()) : new DateTime(now);
+                statusNode.setValue(new DataValue(
+                        new Variant(event.getValue()),
+                        StatusCode.GOOD,
+                        source,
+                        new DateTime(now)));
+            }
             return;
         }
 
         Instant now = Instant.now();
         DateTime source = event.getSourceTimestamp() != null
                 ? new DateTime(event.getSourceTimestamp()) : new DateTime(now);
-
-        // Основной тег
         UaVariableNode node = tagNodes.get(event.getTagId());
         if (node == null) return;
         node.setValue(new DataValue(
                 new Variant(toUaValue(node.getDataType(), event.getValue())),
                 statusCodeFor(event.getQuality()), source, new DateTime(now)));
-
     }
 
     private void applyRegistryValue(UaVariableNode node, Long tagId) {

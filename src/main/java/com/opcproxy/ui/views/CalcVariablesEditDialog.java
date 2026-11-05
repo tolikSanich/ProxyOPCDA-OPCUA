@@ -41,7 +41,8 @@ public class CalcVariablesEditDialog extends Dialog {
             IntStream.rangeClosed('A', 'Z').mapToObj(c -> String.valueOf((char) c)).toList();
 
     private final Tag currentTag;
-    private final List<Tag> allTags;
+    private final List<String> allTagNames;
+    private final ComboBox<String> tagCombo = new ComboBox<>("Тег");
     private final Consumer<String> onSave;
     private final ObjectMapper mapper = new ObjectMapper();
 
@@ -54,7 +55,6 @@ public class CalcVariablesEditDialog extends Dialog {
     private final TextField filterField = new TextField("Фильтр");
     private final Checkbox autoSelectCheckbox = new Checkbox("Выбрать из справочника тегов");
     private final ComboBox<String> varCombo = new ComboBox<>("Переменная");
-    private final ComboBox<Tag> tagCombo = new ComboBox<>("Тег");
     private final TextField valueField = new TextField("Значение / #Тег");
     private final Button actionBtn = new Button("Добавить", new Icon(VaadinIcon.PLUS));
     private final Button secondaryBtn = new Button("Очистить", new Icon(VaadinIcon.CLOSE));
@@ -62,9 +62,9 @@ public class CalcVariablesEditDialog extends Dialog {
     private final Grid<CalcVarRow> grid = new Grid<>();
     private CalcVarRow editingRow = null;
 
-    public CalcVariablesEditDialog(Tag currentTag, List<Tag> allTags, Consumer<String> onSave) {
+    public CalcVariablesEditDialog(Tag currentTag, List<String> allTagNames, Consumer<String> onSave) {
         this.currentTag = currentTag;
-        this.allTags = allTags != null ? allTags : List.of();
+        this.allTagNames = allTagNames != null ? allTagNames : List.of();
         this.onSave = onSave;
 
         setHeaderTitle("Переменные CALC: " + currentTag.getName());
@@ -113,8 +113,7 @@ public class CalcVariablesEditDialog extends Dialog {
         varCombo.setWidth("100px");
         varCombo.setPlaceholder("A");
 
-        tagCombo.setItems(allTags);
-        tagCombo.setItemLabelGenerator(Tag::getName);
+        tagCombo.setItems(allTagNames);
         tagCombo.setWidthFull();
         tagCombo.setVisible(false);
         tagCombo.setClearButtonVisible(true);
@@ -280,17 +279,13 @@ public class CalcVariablesEditDialog extends Dialog {
     }
 
     private void loadRowIntoForm(CalcVarRow row) {
-        if (row == null) {
-            clearForm();
-            return;
-        }
+        if (row == null) { clearForm(); return; }
         varCombo.setValue(row.getVariable());
         String v = row.getValue();
         if (v != null && v.startsWith("#")) {
             autoSelectCheckbox.setValue(true);
-            String name = v.substring(1);
-            allTags.stream().filter(t -> t.getName().equals(name)).findFirst()
-                    .ifPresent(tagCombo::setValue);
+            String name = v.substring(1).trim();
+            if (allTagNames.contains(name)) tagCombo.setValue(name);
         } else {
             autoSelectCheckbox.setValue(false);
             valueField.setValue(v != null ? v : "");
@@ -325,8 +320,8 @@ public class CalcVariablesEditDialog extends Dialog {
 
     private String resolveValue() {
         if (Boolean.TRUE.equals(autoSelectCheckbox.getValue())) {
-            Tag t = tagCombo.getValue();
-            return t != null ? "#" + t.getName() : null;
+            String name = tagCombo.getValue();
+            return name != null ? "#" + name : null;
         }
         return valueField.getValue() != null ? valueField.getValue().trim() : null;
     }
@@ -338,22 +333,46 @@ public class CalcVariablesEditDialog extends Dialog {
     private Span statusBadge(CalcVarRow row) {
         Span s = new Span();
         s.addClassNames(LumoUtility.Padding.Horizontal.SMALL, LumoUtility.Padding.Vertical.XSMALL,
-                LumoUtility.BorderRadius.MEDIUM, LumoUtility.FontSize.XSMALL, LumoUtility.FontWeight.BOLD);
+                LumoUtility.BorderRadius.MEDIUM, LumoUtility.FontSize.XSMALL,
+                LumoUtility.FontWeight.BOLD);
         boolean ok = isValidValue(row.getValue());
         s.setText(ok ? "OK" : "?");
-        s.getStyle().set("background-color", ok ? "var(--lumo-success-contrast-color)" : "var(--lumo-error-contrast-color)");
-        s.getStyle().set("color", ok ? "var(--lumo-success-color)" : "var(--lumo-error-color)");
+        s.getStyle().set("background-color",
+                ok ? "var(--lumo-success-contrast-color)" : "var(--lumo-error-contrast-color)");
+        s.getStyle().set("color",
+                ok ? "var(--lumo-success-color)" : "var(--lumo-error-color)");
+        if (!ok) {
+            s.getElement().setProperty("title",
+                    "Если это тег — добавьте # в начале (например, #Tank1). "
+                            + "Если строка — заключите в кавычки ('HIGH'). "
+                            + "Если число — введите без кавычек.");
+        }
         return s;
     }
 
+    /**
+     * Валидные значения переменной:
+     *   #TagName     — ссылка на существующий тег
+     *   100, 3.14    — числовой литерал
+     *   'HIGH', "OK" — строковый литерал (в кавычках)
+     *   true / false — boolean
+     * Голая строка без # и без кавычек НЕ считается валидной (в статусе «?»):
+     * пользователь мог перепутать «имя тега» и «строку».
+     */
     private boolean isValidValue(String v) {
         if (v == null || v.isBlank()) return false;
-        if (v.startsWith("#")) {
-            String name = v.substring(1);
-            return allTags.stream().anyMatch(t -> t.getName().equals(name));
+        String trimmed = v.trim();
+        if (trimmed.startsWith("#")) {
+            String name = trimmed.substring(1).trim();
+            return !name.isEmpty() && allTagNames.contains(name);
         }
-        try { Double.parseDouble(v); return true; } catch (NumberFormatException ignored) {}
-        return true; // строковый литерал
+        if ("true".equalsIgnoreCase(trimmed) || "false".equalsIgnoreCase(trimmed)) return true;
+        if (trimmed.length() >= 2
+                && ((trimmed.startsWith("'") && trimmed.endsWith("'"))
+                || (trimmed.startsWith("\"") && trimmed.endsWith("\"")))) return true;
+        try { Double.parseDouble(trimmed); return true; }
+        catch (NumberFormatException ignored) { }
+        return false;
     }
 
     private HorizontalLayout actionButtons(CalcVarRow row) {
@@ -414,10 +433,10 @@ public class CalcVariablesEditDialog extends Dialog {
 
     private void refreshTagCombo() {
         String f = filterField.getValue() != null ? filterField.getValue().toLowerCase() : "";
-        List<Tag> filtered = allTags.stream()
-                .filter(t -> t.getName().toLowerCase().contains(f))
+        List<String> filtered = allTagNames.stream()
+                .filter(n -> n.toLowerCase().contains(f))
                 .toList();
-        Tag prev = tagCombo.getValue();
+        String prev = tagCombo.getValue();
         tagCombo.setItems(filtered);
         if (prev != null && filtered.contains(prev)) tagCombo.setValue(prev);
     }

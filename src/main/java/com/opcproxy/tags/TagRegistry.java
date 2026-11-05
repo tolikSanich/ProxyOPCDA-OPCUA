@@ -12,6 +12,8 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.time.Instant;
 import java.util.Map;
@@ -91,7 +93,7 @@ public class TagRegistry {
             // Публикуем событие с ФАКТИЧЕСКИМИ значениями (после подмены)
             eventPublisher.publishEvent(new TagValueUpdatedEvent(
                     this, tagId, effectiveValue, effectiveQuality, timestamp));
-            updateStatusTag(tagValue, timestamp);
+            updateStatusTag(tagId, tagValue, timestamp);
         }
     }
 
@@ -127,7 +129,9 @@ public class TagRegistry {
 
 
 
-    @EventListener
+    @TransactionalEventListener(
+            phase = TransactionPhase.AFTER_COMMIT,
+            fallbackExecution = true)
     public void onTagConfigChanged(com.opcproxy.opcda.async.TagConfigChangedEvent e) {
         if (e.tagId() != null) tagConfigCache.remove(e.tagId());
         else tagConfigCache.clear();
@@ -137,24 +141,21 @@ public class TagRegistry {
      * Значение = boolean (true если Good, false иначе).
      * Качество всегда Good (сам _status всегда доступен).
      */
-    private void updateStatusTag(TagValue parent, Instant timestamp) {
+    private void updateStatusTag(Long parentId, TagValue parent, Instant timestamp) {
         String statusName = parent.getName() + STATUS_SUFFIX;
         TagValue statusValue = tagValuesByName.get(statusName);
-        if (statusValue == null) return;   // тег не зарегистрирован
+        if (statusValue == null) return;
 
         boolean isGood = parent.getQuality() != null
                 && parent.getQuality().startsWith("Good");
-
         boolean changed = !Objects.equals(statusValue.getValue(), isGood);
         statusValue.setValue(isGood);
         statusValue.setQuality("Good");
         statusValue.setTimestamp(timestamp);
 
         if (changed) {
-            // Событие для _status тега: tagId = null (виртуальный),
-            // но имя уникальное — потребители различают по имени
             eventPublisher.publishEvent(new TagValueUpdatedEvent(
-                    this, null, isGood, "Good", timestamp, statusName));
+                    this, parentId, isGood, "Good", timestamp, statusName));
         }
     }
 

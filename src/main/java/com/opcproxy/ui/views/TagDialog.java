@@ -361,11 +361,11 @@ public class TagDialog extends Dialog {
     private void openCalcVariablesDialog() {
         new CalcVariablesEditDialog(
                 currentTag,
-                tagService.findAll(),
+                tagService.findAllNames(),
                 updatedJson -> {
                     calcVariablesArea.setValue(updatedJson != null ? updatedJson : "");
                     currentTag.setCalcVariables(calcVariablesArea.getValue());
-                    binder.validate();  // === ИСПРАВЛЕНО: перевалидация формулы ===
+                    binder.validate();
                 }
         ).open();
     }
