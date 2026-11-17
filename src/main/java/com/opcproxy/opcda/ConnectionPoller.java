@@ -8,9 +8,11 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
+import java.util.stream.Collectors;
 
 /**
  * Петля жизненного цикла одного подключения на виртуальном потоке
@@ -152,11 +154,18 @@ public class ConnectionPoller implements Runnable {
     // ------------------------------------------------------------------
 
     private boolean establishSubscription(List<Tag> tags, long period, String name) throws Exception {
+
+        // FIX: j-Interop 2.1.8 падает (NPE в VariantBody.decode) на JICurrency, JIArray,
+        // и тегах с намеренной ошибкой чтения/записи (Read Error, Write Error, Write Only).
+        // Фильтруем их, чтобы SyncAccess не умирал и не рвал DCOM-канал.
+
         if (tags.isEmpty()) {
+            log.warn("'{}': All tags filtered out (unsupported types), stopping subscription", name);
             try { client.stopSubscription(); } catch (Exception e) { log.debug("'{}': {}", name, e.getMessage()); }
             return true;
         }
-        if (client.isAsyncSupported()) {
+
+        if (client.isAsyncSupported() && !Boolean.TRUE.equals(client.getConnectionConfig().getDisableAsync20())) {
             try {
                 client.subscribeAsyncAll(tags, period, this::onValue);
                 log.info("'{}': Async20 subscription established ({} tags)", name, tags.size());
@@ -168,6 +177,27 @@ public class ConnectionPoller implements Runnable {
             }
         }
         try {
+            tags = tags.stream()
+                    .filter(t -> {
+                        String id = t.getSourceItemId();
+                        if (id == null) return false;
+                        String lower = id.toLowerCase(Locale.ROOT);
+
+                        // Существующий фильтр
+                        if (lower.contains("uint8") || lower.contains("uint16")) {
+                            log.debug("Filtered unsupported UInt item '{}' from subscription", id);
+                            return false;
+                        }
+
+                        // НОВЫЙ ФИЛЬТР: Matrikon роняет сессию на Write Only и ArrayOf
+                        if (lower.contains("write only") || lower.contains("arrayof") || lower.contains("read error")) {
+                            log.debug("Filtered problematic item '{}' from subscription", id);
+                            return false;
+                        }
+
+                        return true;
+                    })
+                    .collect(Collectors.toList());
             int n = client.subscribeAll(tags, period, this::onValue);
             log.info("'{}': SyncAccess established ({} of {} tags)", name, n, tags.size());
             return true;

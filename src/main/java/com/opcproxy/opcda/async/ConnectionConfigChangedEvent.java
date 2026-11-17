@@ -10,6 +10,7 @@ public record ConnectionConfigChangedEvent(
         ChangeType type,
         boolean enabled
 ) {
+
     /** RECONNECT — добавлен к ТЗ: существующий tryConnect() при живом клиенте — no-op,
      *  честный reconnect требует принудительного disconnect+connect. */
     public enum ChangeType { CREATED, UPDATED, DELETED, ENABLED, DISABLED, RECONNECT }

@@ -79,11 +79,14 @@ public class CsvConnectionService {
                           String username, ReadMode readMode, Integer refreshMs,
                           Integer reconnectMs, boolean enabled, String description) {}
 
-    private CSVFormat format(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) {
-        return CSVFormat.DEFAULT.builder()
+    /* print=true — для записи (header печатается, skip=false); print=false — для чтения. */
+    private CSVFormat format(com.opcproxy.csv.CsvFormatService.CsvFormat fmt, boolean print) {
+        var b = CSVFormat.DEFAULT.builder()
                 .setDelimiter(fmt.delimiter())
-                .setHeader(HEADERS).setSkipHeaderRecord(true).setTrim(true)
-                .build();
+                .setHeader(HEADERS)
+                .setCommentMarker('#')
+                .setTrim(true);
+        return (print ? b.setSkipHeaderRecord(false) : b.setSkipHeaderRecord(true)).build();
     }
 
     // ------------------------------------------------------------------
@@ -96,7 +99,7 @@ public class CsvConnectionService {
         List<OpcDaConnection> conns = connectionRepository.findAll();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         if (fmt.bom()) out.write(BOM);
-        try (var printer = new CSVPrinter(new OutputStreamWriter(out, fmt.charset()), format(fmt))) {
+        try (var printer = new CSVPrinter(new OutputStreamWriter(out, fmt.charset()),format(fmt, true))) {
             printer.printComment("OPC DA-UA Proxy — Connection Export v1");
             for (OpcDaConnection c : conns) {
                 String username = bindingRepository.findByConnectionId(c.getId())
@@ -123,7 +126,7 @@ public class CsvConnectionService {
     public byte[] template(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         if (fmt.bom()) out.write(BOM);
-        try (var printer = new CSVPrinter(new OutputStreamWriter(out, fmt.charset()), format(fmt))) {
+        try (var printer = new CSVPrinter(new OutputStreamWriter(out, fmt.charset()), format(fmt,true))) {
             printer.printComment("OPC DA-UA Proxy — Connection Import Template v1");
             printer.printComment("username ДОЛЖЕН существовать в справочнике UserOPC (username+domain).");
             printer.printComment("Пароль в CSV НЕ хранится: запросит UI один раз на пару username+domain.");
@@ -162,7 +165,7 @@ public class CsvConnectionService {
 
         int line = 1; // заголовок
         String text = csvFormatService.decodeAuto(csv.readAllBytes());
-        for (CSVRecord rec : format(csvFormatService.current()).parse(new StringReader(text))) {
+        for (CSVRecord rec : format(csvFormatService.current(), false).parse(new StringReader(text))) {
             line++;
             String name = rec.get("connectionName");
             try {

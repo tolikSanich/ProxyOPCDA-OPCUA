@@ -188,7 +188,10 @@ public class ConnectionsDialog extends Dialog {
         Button refreshUsersButton = new Button(new Icon(VaadinIcon.REFRESH));
         refreshUsersButton.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
         refreshUsersButton.setTooltipText("Обновить список");
-        refreshUsersButton.addClickListener(e -> refreshUserList());
+        refreshUsersButton.addClickListener(e -> {
+            refreshUserList(); // Принудительно грузим ВСЕХ
+            Notification.show("Загружены все доступные учётные записи", 2000, Notification.Position.BOTTOM_END);
+        });
         userOpcBoxHelperLayout(addUserButton, refreshUsersButton);
 
         readModeBox.setItems(ReadMode.values());
@@ -200,7 +203,11 @@ public class ConnectionsDialog extends Dialog {
         descriptionArea.setMaxLength(500);
 
         autoNameCheckbox.addValueChangeListener(e -> updateAutoName());
-        hostField.addBlurListener(e -> maybeResolveDomain());
+        hostField.addBlurListener(e -> {
+            maybeResolveDomain();
+            filterUsersByHost();
+        });
+
 
         hostDomainHint.addClassNames(LumoUtility.FontSize.XSMALL, LumoUtility.TextColor.SECONDARY);
         hostDomainHint.setVisible(false);
@@ -372,7 +379,18 @@ public class ConnectionsDialog extends Dialog {
     private void refreshUserList() {
         userOpcBox.setItems(userOpcService.findAllEnabledByType(ServerType.OPC_DA));
     }
+    // Показывает ТОЛЬКО учётки, использованные на данном хосте
+    private void filterUsersByHost() {
+        String host = hostField.getValue();
+        var filtered = userOpcService.findEnabledByHost(host);
+        userOpcBox.setItems(filtered);
 
+        // Если для этого хоста ничего не найдено, подсказываем пользователю
+        if (host != null && !host.isBlank() && filtered.isEmpty()) {
+            Notification.show("Для хоста " + host + " не найдено сохранённых учёток. Нажмите «Обновить» (или создайте новую «+»)",
+                    5000, Notification.Position.MIDDLE);
+        }
+    }
     /** Т-09: имя = host + "_" + ProgID. */
     private void updateAutoName() {
         if (!Boolean.TRUE.equals(autoNameCheckbox.getValue())) return;
@@ -488,7 +506,7 @@ public class ConnectionsDialog extends Dialog {
             currentConnection = connection;
         }
         binder.setBean(currentConnection);
-        refreshUserList();
+        filterUsersByHost();
         connectionService.findUserBinding(currentConnection.getId())
                 .ifPresent(b -> userOpcService.findById(b.getUserOpc().getId())
                         .ifPresent(userOpcBox::setValue));

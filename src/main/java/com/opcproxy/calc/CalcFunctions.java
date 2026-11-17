@@ -1,5 +1,6 @@
 package com.opcproxy.calc;
 
+import com.opcproxy.core.Quality;
 import com.opcproxy.tags.TagRegistry;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
@@ -40,30 +41,29 @@ public class CalcFunctions {
         return a ^ b;
     }
 
-    /** Качество тега как строка: "Good", "Bad_DependencyBad", и т.д. */
+    /** Качество тега как строка. Unknown/нет тега → "Bad_NotFound" (по контракту). */
     public String quality(String tagName) {
-        if (tagName == null || tagName.isBlank()) return "Bad_NotFound";
+        if (tagName == null || tagName.isBlank()) return Quality.BAD_NOT_FOUND.code();
         return tagRegistry.getTagValueByName(tagName)
                 .map(TagRegistry.TagValue::getQuality)
-                .orElse("Bad_NotFound");
+                .orElse(Quality.BAD_NOT_FOUND.code());
     }
 
-    /** true если качество тега начинается с "Good". */
+    /** P-D: через {@link Quality} — единая точка правды. */
     public boolean isGood(String tagName) {
         if (tagName == null || tagName.isBlank()) return false;
-        return quality(tagName).startsWith("Good");
+        return Quality.of(quality(tagName)).isGood();
     }
 
-    /** true если качество тега начинается с "Bad". */
+
     public boolean isBad(String tagName) {
         if (tagName == null || tagName.isBlank()) return false;
-        return quality(tagName).startsWith("Bad");
+        return Quality.of(quality(tagName)).isBad();
     }
 
-    /** true если качество тега начинается с "Uncertain". */
     public boolean isUncertain(String tagName) {
         if (tagName == null || tagName.isBlank()) return false;
-        return quality(tagName).startsWith("Uncertain");
+        return Quality.of(quality(tagName)).isUncertain();
     }
 
     /** Timestamp последнего обновления тега. */

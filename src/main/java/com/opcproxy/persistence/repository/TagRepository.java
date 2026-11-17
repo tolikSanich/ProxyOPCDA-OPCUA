@@ -70,9 +70,13 @@ public interface TagRepository extends JpaRepository<Tag, Long>,
      */
     @Query("""
             select t.id as id, t.name as name,
-                   t.mqttDeadband as mqttDeadband,
-                   t.mqttTopicOverride as mqttTopicOverride
+                   coalesce(t.mqttDeadband, ip.mqttDeadband) as mqttDeadband,
+                   t.mqttTopicOverride as mqttTopicOverride,
+                   t.useDefaultValue as useDefaultValue,
+                   t.simulated as simulated,
+                   t.simulationConfig as simulationConfig
             from Tag t
+            left join t.intervalProfile ip
             where t.enabled = true and t.publishMqtt = true
             """)
     List<MqttConf> findMqttConfigs();
@@ -80,8 +84,11 @@ public interface TagRepository extends JpaRepository<Tag, Long>,
     interface MqttConf {
         Long getId();
         String getName();
-        Float getMqttDeadband();
+        Float getMqttDeadband(); // Будет брать либо из тега, либо из профиля
         String getMqttTopicOverride();
+        Boolean getUseDefaultValue();
+        Boolean getSimulated();
+        String getSimulationConfig();
     }
 
     /** S-12: все id одним запросом — вместо existsById в цикле по 7000 узлов (syncAll). */

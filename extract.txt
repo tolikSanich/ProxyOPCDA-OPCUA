@@ -1,0 +1,3193 @@
+╔══════════════════════════════════════════════════════════╗
+║        СЕМАНТИЧЕСКИЙ АНАЛИЗ JAVA-ФАЙЛОВ                  ║
+╚══════════════════════════════════════════════════════════╝
+Корень обхода : /d/project/ProxyDaUa/app/src/main/java
+Дата анализа  : 2026-11-08 12:40:05
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/Application.java
+ПАКЕТ: package com.opcproxy;
+
+КЛАСС : public class Application implements AppShellConfigurator
+  АННОТАЦИЯ КЛАССА: @EnableAsync
+  АННОТАЦИЯ КЛАССА: @EnableScheduling
+  АННОТАЦИЯ КЛАССА: @SpringBootApplication
+  АННОТАЦИЯ КЛАССА: @StyleSheet(Lumo.STYLESHEET)
+  АННОТАЦИЯ КЛАССА: @StyleSheet("styles.css") // Your custom styles
+  АННОТАЦИЯ КЛАССА: @Push
+    МЕТОД : public static void main(String[] args)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/RepairPassword.java
+ПАКЕТ: package com.opcproxy;
+
+КЛАСС : public class RepairPassword
+    МЕТОД : public static void main(String[] args)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/calc/CalcDependencyValidator.java
+ПАКЕТ: package com.opcproxy.calc;
+
+КЛАСС : public class CalcDependencyValidator
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final Pattern TAG_REF
+    ПОЛЕ  : private static final Pattern QUALITY_FUNC_CALL
+    ПОЛЕ  : "")
+    ПОЛЕ  : private static final int MAX_DEPTH
+    ПОЛЕ  : private final TagRepository tagRepository
+
+КЛАСС : public record ValidationResult(List<String> errors)
+    МЕТОД : public boolean ok() { return errors.isEmpty(); }   # без аргументов
+    МЕТОД : public ValidationResult validate(Tag calcTag)   # аргументов: 1
+    МЕТОД : public List<String> dependenciesOf(Tag tag)   # аргументов: 1
+    МЕТОД : public List<String> valueDependenciesOf(Tag tag)   # аргументов: 1
+    МЕТОД : private List<String> extractFunctionTagRefs(String expression)   # аргументов: 1
+    МЕТОД : private void dfs(String current, Tag currentTag, Map<String, Tag> byName, Set<String> visited, Deque<String> path, List<String> errors, int depth)   # аргументов: 7
+    МЕТОД : public List<String> extractRefs(String expression)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/calc/CalcEngineService.java
+ПАКЕТ: package com.opcproxy.calc;
+
+КЛАСС : public class CalcEngineService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final long CACHE_TTL_MS
+    ПОЛЕ  : private volatile List<Tag> calcCache
+    ПОЛЕ  : private volatile long cacheAt
+    ПОЛЕ  : private final TagRepository tagRepository
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private final SpelCalcEngine engine
+    ПОЛЕ  : private final CalcDependencyValidator validator
+    ПОЛЕ  : private final AtomicBoolean running
+      аннотация : @EventListener(ApplicationReadyEvent.class)
+    МЕТОД : public void start()   # без аргументов
+      аннотация : @org.springframework.transaction.event.TransactionalEventListener(
+    ПОЛЕ  : phase
+    МЕТОД : public void onTagConfigChanged(com.opcproxy.opcda.async.TagConfigChangedEvent e)   # аргументов: 1
+    МЕТОД : private List<Tag> calcTags()   # без аргументов
+      аннотация : @PreDestroy
+    МЕТОД : public void stop()   # без аргументов
+    МЕТОД : private void loop()   # без аргументов
+    ПОЛЕ  : private final Map<Long, Long> lastCalc
+    МЕТОД : private boolean isDue(Tag tag, long period, long now)   # аргументов: 3
+    МЕТОД : private long lastCalcOrDefault(Long id)   # аргументов: 1
+    МЕТОД : private void markCalculated(Long id, long ts)   # аргументов: 2
+    МЕТОД : private void recalculate(Tag tag)   # аргументов: 1
+    МЕТОД : private Map<String, String> buildAliasToTagMap(Tag tag)   # аргументов: 1
+    МЕТОД : private Map<String, Object> buildCalcContext(Tag tag)   # аргументов: 1
+    МЕТОД : private int evaluateWorstQuality(Tag tag)   # аргументов: 1
+    МЕТОД : private Object parseLiteral(String s)   # аргументов: 1
+    МЕТОД : private Object coerce(Object raw, DataType type)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/calc/CalcFunctionHolder.java
+ПАКЕТ: package com.opcproxy.calc;
+
+КЛАСС : public final class CalcFunctionHolder
+    ПОЛЕ  : private static volatile CalcFunctions delegate
+    МЕТОД : ThreadLocal.withInitial(HashMap::new)   # аргументов: 1
+    МЕТОД : private CalcFunctionHolder() {}   # без аргументов
+    МЕТОД : public static void setDelegate(CalcFunctions f) { delegate = f; }   # аргументов: 1
+    МЕТОД : public static void setAlias(Map<String, String> aliases)   # аргументов: 1
+    МЕТОД : public static void clearAlias() { ALIAS.remove(); }   # без аргументов
+    МЕТОД : private static String resolve(String name)   # аргументов: 1
+    МЕТОД : public static double abs(double v) { return Math.abs(v); }   # аргументов: 1
+    МЕТОД : public static double min(double a, double b) { return Math.min(a, b); }   # аргументов: 2
+    МЕТОД : public static double max(double a, double b) { return Math.max(a, b); }   # аргументов: 2
+    МЕТОД : public static double round(double v) { return Math.round(v); }   # аргументов: 1
+    МЕТОД : public static double round(double v, int digits)   # аргументов: 2
+    МЕТОД : public static boolean xor(boolean a, boolean b) { return a ^ b; }   # аргументов: 2
+    МЕТОД : public static String quality(String name)   # аргументов: 1
+    МЕТОД : public static boolean isGood(String name)   # аргументов: 1
+    МЕТОД : public static boolean isBad(String name)   # аргументов: 1
+    МЕТОД : public static boolean isUncertain(String name)   # аргументов: 1
+    МЕТОД : public static Instant timestamp(String name)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/calc/CalcFunctions.java
+ПАКЕТ: package com.opcproxy.calc;
+
+КЛАСС : public class CalcFunctions
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    МЕТОД : public double abs(double v)   # аргументов: 1
+    МЕТОД : public double min(double a, double b)   # аргументов: 2
+    МЕТОД : public double max(double a, double b)   # аргументов: 2
+    МЕТОД : public double round(double v)   # аргументов: 1
+    МЕТОД : public double round(double v, int digits)   # аргументов: 2
+    МЕТОД : public boolean xor(boolean a, boolean b)   # аргументов: 2
+    МЕТОД : public String quality(String tagName)   # аргументов: 1
+    МЕТОД : public boolean isGood(String tagName)   # аргументов: 1
+    МЕТОД : public boolean isBad(String tagName)   # аргументов: 1
+    МЕТОД : public boolean isUncertain(String tagName)   # аргументов: 1
+    МЕТОД : public java.time.Instant timestamp(String tagName)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/calc/CalcFunctionsResolver.java
+ПАКЕТ: package com.opcproxy.calc;
+
+КЛАСС : public final class CalcFunctionsResolver
+    ПОЛЕ  : private final CalcFunctions delegate
+    ПОЛЕ  : private final Map<String, String> aliasToTag
+    МЕТОД : public CalcFunctionsResolver(CalcFunctions delegate, Map<String, String> aliasToTag)   # аргументов: 2
+    МЕТОД : public double abs(double v) { return delegate.abs(v); }   # аргументов: 1
+    МЕТОД : public double min(double a, double b) { return delegate.min(a, b); }   # аргументов: 2
+    МЕТОД : public double max(double a, double b) { return delegate.max(a, b); }   # аргументов: 2
+    МЕТОД : public double round(double v) { return delegate.round(v); }   # аргументов: 1
+    МЕТОД : public double round(double v, int digits) { return delegate.round(v, digits); }   # аргументов: 2
+    МЕТОД : public boolean xor(boolean a, boolean b) { return delegate.xor(a, b); }   # аргументов: 2
+    МЕТОД : public String quality(String arg) { return delegate.quality(resolve(arg)); }   # аргументов: 1
+    МЕТОД : public boolean isGood(String arg) { return delegate.isGood(resolve(arg)); }   # аргументов: 1
+    МЕТОД : public boolean isBad(String arg) { return delegate.isBad(resolve(arg)); }   # аргументов: 1
+    МЕТОД : public boolean isUncertain(String arg) { return delegate.isUncertain(resolve(arg)); }   # аргументов: 1
+    МЕТОД : public Instant timestamp(String arg) { return delegate.timestamp(resolve(arg)); }   # аргументов: 1
+    МЕТОД : private String resolve(String arg)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/calc/CalcVariables.java
+ПАКЕТ: package com.opcproxy.calc;
+
+КЛАСС : public final class CalcVariables
+    ПОЛЕ  : private static final ObjectMapper MAPPER
+    ПОЛЕ  : public static final Set<String> FUNCTION_NAMES
+    ПОЛЕ  : "", "", "", "", "", ""
+    ПОЛЕ  : )
+    МЕТОД : private CalcVariables() {}   # без аргументов
+    МЕТОД : public static Map<String, String> parse(String json)   # аргументов: 1
+    МЕТОД : public static boolean isValidKey(String key)   # аргументов: 1
+    МЕТОД : public static boolean isTagRef(String rawValue)   # аргументов: 1
+    МЕТОД : public static String tagNameOf(String rawValue)   # аргументов: 1
+    МЕТОД : public static boolean isFunction(String ref)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/calc/ExpressionNormalizer.java
+ПАКЕТ: package com.opcproxy.calc;
+
+КЛАСС : public final class ExpressionNormalizer
+    МЕТОД : private ExpressionNormalizer()   # без аргументов
+    ПОЛЕ  : private static final char MARK
+    МЕТОД : public static String normalize(String expr)   # аргументов: 1
+    МЕТОД : private static String maskLiterals(String s, List<String> literals)   # аргументов: 2
+    МЕТОД : private static String unmaskLiterals(String s, List<String> literals)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/calc/SpelCalcEngine.java
+ПАКЕТ: package com.opcproxy.calc;
+
+КЛАСС : public class SpelCalcEngine
+  АННОТАЦИЯ КЛАССА: @Component
+    ПОЛЕ  : private static final Set<String> ALLOWED_TYPES
+    ПОЛЕ  : ""
+    ПОЛЕ  : ""
+    ПОЛЕ  : ""
+    ПОЛЕ  : ""
+    ПОЛЕ  : ""
+    ПОЛЕ  : ""
+    ПОЛЕ  : ""
+    ПОЛЕ  : "")
+    ПОЛЕ  : private static final int MAX_EXPRESSION_LENGTH
+    ПОЛЕ  : private final com.opcproxy.tags.TagRegistry tagRegistry
+    ПОЛЕ  : private final CalcFunctions calcFunctions
+    ПОЛЕ  : private final ExpressionParser parser
+    ПОЛЕ  : private final Map<Long, Expression> compiledCache
+    ПОЛЕ  : private final Map<Long, String> cacheSources
+    МЕТОД : public SpelCalcEngine(com.opcproxy.tags.TagRegistry tagRegistry, CalcFunctions calcFunctions)   # аргументов: 2
+    МЕТОД : public Expression compile(String expression)   # аргументов: 1
+    МЕТОД : public void invalidate(Long tagId) { compiledCache.remove(tagId); }   # аргументов: 1
+    МЕТОД : public Object evaluate(Long tagId, String expression, Map<String, Object> values)   # аргументов: 3
+    МЕТОД : public Object evaluate(Long tagId, String expression, Map<String, Object> values, Map<String, String> aliasToTag)   # аргументов: 4
+    МЕТОД : private static String str(Object a) { return a == null ? null : a.toString(); }   # аргументов: 1
+
+КЛАСС : private static class SpelWhitelistTypeLocator implements TypeLocator
+      аннотация : @Override
+    МЕТОД : public Class<?> findType(String typeName)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/config/AppRestartService.java
+ПАКЕТ: package com.opcproxy.config;
+
+КЛАСС : public class AppRestartService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final ApplicationContext context
+    ПОЛЕ  : private final ApplicationArguments applicationArguments
+      аннотация : @Value("${app.restart.mode:exit}")
+    ПОЛЕ  : private String mode
+    МЕТОД : public String getMode() { return mode; }   # без аргументов
+    МЕТОД : public void restart()   # без аргументов
+    МЕТОД : private void restartByExitCode()   # без аргументов
+    МЕТОД : private void restartInProcess()   # без аргументов
+    МЕТОД : private void inprocRestartCycle(int webPort, int uaPort)   # аргументов: 2
+    МЕТОД : private int property(String key, int def)   # аргументов: 2
+    МЕТОД : private void waitForPortFree(String label, int port)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/config/HibernateConfig.java
+ПАКЕТ: package com.opcproxy.config;
+
+КЛАСС : public class HibernateConfig
+  АННОТАЦИЯ КЛАССА: @Configuration
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/config/JInteropConfig.java
+ПАКЕТ: package com.opcproxy.config;
+
+КЛАСС : public class JInteropConfig
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Configuration
+    ПОЛЕ  : private static final String SOCKET_TIMEOUT_MS
+      аннотация : @PostConstruct
+    МЕТОД : public void configure()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/config/JasyptConfig.java
+ПАКЕТ: package com.opcproxy.config;
+
+КЛАСС : public class JasyptConfig
+  АННОТАЦИЯ КЛАССА: @Configuration
+      аннотация : @Bean("jasyptStringEncryptor")
+      аннотация : @Primary
+    МЕТОД : public StringEncryptor stringEncryptor()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/config/OpcUaConfig.java
+ПАКЕТ: package com.opcproxy.config;
+
+КЛАСС : public class OpcUaConfig
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @Configuration
+  АННОТАЦИЯ КЛАССА: @ConfigurationProperties(prefix = "app.opcua")
+    ПОЛЕ  : private int port
+    ПОЛЕ  : private String hostname
+    ПОЛЕ  : private String applicationName
+    ПОЛЕ  : private String applicationUri
+    ПОЛЕ  : private String namespaceUri
+    ПОЛЕ  : private int minPublishingIntervalMs
+    ПОЛЕ  : private boolean trustAllClients
+    ПОЛЕ  : private int defaultSamplingIntervalMs
+    ПОЛЕ  : private List<String> enabledPolicies
+    ПОЛЕ  : private String trustStoreDir
+    ПОЛЕ  : private String rejectedStoreDir
+    ПОЛЕ  : private boolean allowAnonymous
+    ПОЛЕ  : private String username
+    ПОЛЕ  : private String password
+    ПОЛЕ  : private String rootNodeName
+    ПОЛЕ  : private String certificatePath
+    ПОЛЕ  : private String privateKeyPath
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/config/SecurityConfig.java
+ПАКЕТ: package com.opcproxy.config;
+
+КЛАСС : public class SecurityConfig
+  АННОТАЦИЯ КЛАССА: @Configuration
+  АННОТАЦИЯ КЛАССА: @EnableMethodSecurity
+      аннотация : @Value("${app.swagger.enabled:false}")
+    ПОЛЕ  : private boolean swaggerEnabled
+      аннотация : @Bean
+    МЕТОД : public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception   # аргументов: 1
+      аннотация : @Bean
+    МЕТОД : public PasswordEncoder passwordEncoder()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/config/UaCertificateManager.java
+ПАКЕТ: package com.opcproxy.config;
+
+КЛАСС : public class UaCertificateManager
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+    ПОЛЕ  : public static final String ACTIVE_CERT_SETTING
+    ПОЛЕ  : private static final String DEFAULT_DER
+      аннотация : @Value("${app.opcua.pki-dir:pki}")
+    ПОЛЕ  : private String pkiDir
+      аннотация : @Value("${app.opcua.application-uri:urn:opcproxy:ua:application}")
+    ПОЛЕ  : private String applicationUri
+      аннотация : @Value("${app.opcua.hostname:localhost}")
+    ПОЛЕ  : private String hostname
+      аннотация : @Value("${app.opcua.keystore-password:changeit}")
+    ПОЛЕ  : private String password
+    ПОЛЕ  : private final SystemSettingRepository settingRepository
+      аннотация : @Getter
+    ПОЛЕ  : private KeyPair keyPair
+      аннотация : @Getter
+    ПОЛЕ  : private X509Certificate certificate
+      аннотация : @Getter
+    ПОЛЕ  : private String activeSource
+    МЕТОД : public UaCertificateManager(SystemSettingRepository settingRepository)   # аргументов: 1
+    МЕТОД : public synchronized void ensureCertificate() throws Exception   # без аргументов
+    МЕТОД : private File pfxFor(File der)   # аргументов: 1
+    МЕТОД : private String readActivePath()   # без аргументов
+    МЕТОД : private void loadExisting(File derFile, File pfxFile) throws Exception   # аргументов: 2
+    МЕТОД : private void generateNew(File derFile, File pfxFile) throws Exception   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/csv/CsvConnectionService.java
+ПАКЕТ: package com.opcproxy.csv;
+
+КЛАСС : public class CsvConnectionService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final byte[] BOM
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final UserOpcRepository userOpcRepository
+    ПОЛЕ  : private final OpcDaConnectionUserOpcRepository bindingRepository
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    ПОЛЕ  : private final ConnectionService connectionService
+    ПОЛЕ  : private final UserOpcService userOpcService
+    ПОЛЕ  : private final CsvFormatService csvFormatService
+      аннотация : @Value("${app.csv.connection-import.require-user-in-directory:true}")
+    ПОЛЕ  : private boolean requireUserInDirectory
+
+КЛАСС : public record ImportRow(int line, String connectionName, String error)
+    МЕТОД : public boolean ok() { return error == null; }   # без аргументов
+
+КЛАСС : public record UserKey(String username, String domain) {}
+
+КЛАСС : public record ImportReport(int total, int created, int updated,
+    ПОЛЕ  : List<ImportRow> errors
+
+КЛАСС : private record Parsed(String name, String host, String progIdOrClsid, String domain,
+    ПОЛЕ  : String username, ReadMode readMode, Integer refreshMs
+    МЕТОД : private CSVFormat format(com.opcproxy.csv.CsvFormatService.CsvFormat fmt)   # аргументов: 1
+    МЕТОД : public byte[] exportAll() throws IOException { return exportAll(csvFormatService.current()); }   # без аргументов
+    МЕТОД : public byte[] exportAll(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) throws IOException   # аргументов: 1
+    МЕТОД : public byte[] template() throws IOException { return template(csvFormatService.current()); }   # без аргументов
+    МЕТОД : public byte[] template(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) throws IOException   # аргументов: 1
+    МЕТОД : public ImportReport validate(InputStream csv, Map<UserKey, String> userPasswords) throws IOException   # аргументов: 2
+      аннотация : @Transactional
+    МЕТОД : public ImportReport importCsv(InputStream csv, Map<UserKey, String> userPasswords) throws IOException   # аргументов: 2
+    МЕТОД : private ImportReport doImport(InputStream csv, Map<UserKey, String> passwords, boolean apply)   # аргументов: 3
+    МЕТОД : private Parsed parseRow(CSVRecord rec)   # аргументов: 1
+    МЕТОД : private static String require(CSVRecord rec, String col)   # аргументов: 2
+    МЕТОД : private static Integer optInt(String v, int def)   # аргументов: 2
+    МЕТОД : private static boolean optBool(String v, boolean def)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/csv/CsvFormatService.java
+ПАКЕТ: package com.opcproxy.csv;
+
+КЛАСС : public class CsvFormatService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : public static final String SECTION
+    ПОЛЕ  : public static final String DEFAULT_DELIMITER
+    ПОЛЕ  : public static final String DEFAULT_CHARSET_WIN
+    ПОЛЕ  : public static final String DEFAULT_CHARSET_LINUX
+    ПОЛЕ  : private static final Set<String> ALLOWED_DELIMITERS
+    ПОЛЕ  : private final SettingsService settingsService
+      аннотация : @Value("${app.os.family:windows}")
+    ПОЛЕ  : private String osFamily
+
+КЛАСС : public record CsvFormat(String delimiter, Charset charset, boolean bom) {}
+    МЕТОД : public CsvFormat current()   # без аргументов
+      аннотация : @Transactional
+    МЕТОД : public void save(String delimiter, String charsetWindows, String charsetLinux)   # аргументов: 3
+    МЕТОД : public String decodeAuto(byte[] bytes)   # аргументов: 1
+    МЕТОД : private void checkCharset(String name)   # аргументов: 1
+    МЕТОД : private Charset safeCharset(String name, Charset fallback)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/csv/CsvTagService.java
+ПАКЕТ: package com.opcproxy.csv;
+
+КЛАСС : public class CsvTagService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final byte[] BOM
+    ПОЛЕ  : private final TagRepository tagRepository
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final CsvFormatService csvFormatService
+    ПОЛЕ  : private final IntervalProfileRepository profileRepository
+    МЕТОД : private CSVFormat format(CsvFormatService.CsvFormat fmt)   # аргументов: 1
+    МЕТОД : public byte[] exportAll() throws IOException   # без аргументов
+    МЕТОД : public byte[] exportAll(com.opcproxy.csv.CsvFormatService.CsvFormat fmt) throws IOException   # аргументов: 1
+    МЕТОД : public byte[] exportOfConnection(String connectionName, com.opcproxy.csv.CsvFormatService.CsvFormat fmt)   # аргументов: 2
+    МЕТОД : private byte[] printTags(List<Tag> tags, CsvFormatService.CsvFormat fmt, String title) throws IOException   # аргументов: 3
+    МЕТОД : public byte[] template() throws IOException   # без аргументов
+    МЕТОД : public byte[] template(CsvFormatService.CsvFormat fmt) throws IOException   # аргументов: 1
+    МЕТОД : private void printTemplateRecords(CSVPrinter printer) throws IOException   # аргументов: 1
+    МЕТОД : private static boolean isComment(String firstCell)   # аргументов: 1
+
+КЛАСС : public record ImportRow(int line, String tagName, String error)
+    МЕТОД : public boolean ok()   # без аргументов
+
+КЛАСС : public record ImportReport(int total, int created, int updated, List<ImportRow> errors)
+    МЕТОД : public boolean hasErrors()   # без аргументов
+    МЕТОД : public ImportReport validate(InputStream csv) throws IOException   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public ImportReport importCsv(InputStream csv, boolean replace) throws IOException   # аргументов: 2
+    МЕТОД : private ImportReport doImport(InputStream csv, Boolean replace, boolean apply) throws IOException   # аргументов: 3
+    МЕТОД : private Tag parseRow(CSVRecord rec, Map<String, OpcDaConnection> connByName)   # аргументов: 2
+    МЕТОД : private static String opt(CSVRecord rec, String col)   # аргументов: 2
+    МЕТОД : private static String require(CSVRecord rec, String col)   # аргументов: 2
+    МЕТОД : private static Integer parseInt(String v, int def)   # аргументов: 2
+    МЕТОД : private static boolean parseBool(String v, boolean def)   # аргументов: 2
+    МЕТОД : private static String nvl(Object o)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/mqtt/EmbeddedMqttBrokerService.java
+ПАКЕТ: package com.opcproxy.mqtt;
+
+КЛАСС : public class EmbeddedMqttBrokerService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+    ПОЛЕ  : private final MqttProperties props
+    ПОЛЕ  : private final MqttSettingsApplier settingsApplier
+      аннотация : @Nullable
+    ПОЛЕ  : private final MeterRegistry meterRegistry
+    ПОЛЕ  : private final Object mutex
+    ПОЛЕ  : private volatile Server broker
+    ПОЛЕ  : private volatile boolean running
+    ПОЛЕ  : private final AtomicLong publishedCount
+      аннотация : @Nullable private final Counter publishedCounter;
+      аннотация : @Nullable private final Counter connectsCounter;
+      аннотация : @Nullable private final Counter disconnectsCounter;
+    МЕТОД : public EmbeddedMqttBrokerService(MqttProperties props, MqttSettingsApplier settingsApplier, @Nullable MeterRegistry meterRegistry)   # аргументов: 3
+      аннотация : @Order(Ordered.HIGHEST_PRECEDENCE)
+      аннотация : @EventListener(ApplicationReadyEvent.class)
+    МЕТОД : public void onStart()   # без аргументов
+    МЕТОД : public void start()   # без аргументов
+    МЕТОД : public void stop()   # без аргументов
+    МЕТОД : public void sync()   # без аргументов
+      аннотация : @PreDestroy
+    МЕТОД : public void shutdown()   # без аргументов
+    МЕТОД : public boolean isRunning() { return running; }   # без аргументов
+    МЕТОД : public int getBindPort() { return props.getEmbedded().getPort(); }   # без аргументов
+    МЕТОД : public String getBindAddress() { return props.getEmbedded().getBindAddress(); }   # без аргументов
+    МЕТОД : public long getPublishedCount() { return publishedCount.get(); }   # без аргументов
+
+КЛАСС : public record ClientInfo(String clientId, String address, int port) {}
+    МЕТОД : public List<ClientInfo> listClients()   # без аргументов
+    МЕТОД : public boolean disconnectClient(String clientId)   # аргументов: 1
+    МЕТОД : public boolean disconnectAndPurgeClientState(String clientId)   # аргументов: 1
+
+КЛАСС : private class PublisherCredentialsAuthenticator implements IAuthenticator
+      аннотация : @Override
+    МЕТОД : public boolean checkValid(String clientId, String username, byte[] password)   # аргументов: 3
+    МЕТОД : private static boolean isBlank(String v) { return v == null || v.isBlank(); }   # аргументов: 1
+    МЕТОД : public int getClientCount()   # без аргументов
+
+КЛАСС : private class StatsHandler extends AbstractInterceptHandler
+      аннотация : @Override
+    МЕТОД : public String getID() { return ""; }   # без аргументов
+      аннотация : @Override
+    МЕТОД : public void onConnect(InterceptConnectMessage msg)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void onDisconnect(InterceptDisconnectMessage msg)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void onConnectionLost(InterceptConnectionLostMessage msg)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void onPublish(InterceptPublishMessage msg)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void onSessionLoopError(Throwable error)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/mqtt/MqttMetrics.java
+ПАКЕТ: package com.opcproxy.mqtt;
+
+КЛАСС : public class MqttMetrics
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final MeterRegistry registry
+    ПОЛЕ  : private Counter publishSuccessCounter
+    ПОЛЕ  : private Counter publishErrorCounter
+    ПОЛЕ  : private Counter messagesDroppedCounter
+    ПОЛЕ  : private Timer publishLatencyTimer
+    ПОЛЕ  : private final AtomicInteger bufferSize
+    ПОЛЕ  : private final AtomicInteger bufferCapacity
+    ПОЛЕ  : private final AtomicLong lastPublishTimestamp
+      аннотация : @PostConstruct
+    МЕТОД : public void init()   # без аргументов
+    МЕТОД : public void recordPublishSuccess()   # без аргументов
+    МЕТОД : public void recordPublishError()   # без аргументов
+    МЕТОД : public void recordMessageDropped()   # без аргументов
+    МЕТОД : public void recordPublishLatency(long durationMs)   # аргументов: 1
+    МЕТОД : public void updateBufferSize(int size)   # аргументов: 1
+    МЕТОД : public void updateBufferCapacity(int capacity)   # аргументов: 1
+    МЕТОД : public void updateLastPublishTimestamp()   # без аргументов
+    МЕТОД : public MqttStatistics getStatistics()   # без аргументов
+
+КЛАСС : public record MqttStatistics(
+    ПОЛЕ  : long publishSuccessCount
+    ПОЛЕ  : long publishErrorCount
+    ПОЛЕ  : long messagesDroppedCount
+    ПОЛЕ  : int currentBufferSize
+    ПОЛЕ  : int bufferCapacity
+    ПОЛЕ  : long lastPublishTimestamp
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/mqtt/MqttProperties.java
+ПАКЕТ: package com.opcproxy.mqtt;
+
+КЛАСС : public class MqttProperties
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @ConfigurationProperties(prefix = "app.mqtt")
+    ПОЛЕ  : private boolean enabled
+    ПОЛЕ  : private String broker
+    ПОЛЕ  : private String clientId
+    ПОЛЕ  : private String username
+    ПОЛЕ  : private String password
+    ПОЛЕ  : private String baseTopic
+    ПОЛЕ  : private int qos
+    ПОЛЕ  : private boolean retain
+    ПОЛЕ  : private int batchIntervalMs
+    ПОЛЕ  : private int batchSize
+    ПОЛЕ  : private int bufferCapacity
+    ПОЛЕ  : private int configRefreshMs
+    ПОЛЕ  : private Embedded embedded
+    МЕТОД : public boolean isValid()   # без аргументов
+
+КЛАСС : public static class Embedded
+  АННОТАЦИЯ КЛАССА: @Data
+    ПОЛЕ  : private boolean enabled
+    ПОЛЕ  : private int port
+    ПОЛЕ  : private String bindAddress
+    ПОЛЕ  : private boolean requireAuth
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/mqtt/MqttPublisherService.java
+ПАКЕТ: package com.opcproxy.mqtt;
+
+КЛАСС : public class MqttPublisherService implements MqttCallbackExtended
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+    ПОЛЕ  : private static final DateTimeFormatter TS_FMT
+    ПОЛЕ  : private volatile Set<String> publishedTagNames
+    ПОЛЕ  : private final MqttProperties props
+    ПОЛЕ  : private final TagRepository tagRepository
+    ПОЛЕ  : private final MqttMetrics metrics
+    ПОЛЕ  : private final MqttSettingsApplier settingsApplier
+    ПОЛЕ  : private volatile Map<String, TagConf> tagConfigsByName
+    ПОЛЕ  : private final Object clientMutex
+    ПОЛЕ  : private volatile boolean connecting
+
+КЛАСС : private record BufferedMessage(String topic, byte[] payload, int qos, boolean retained)
+    ПОЛЕ  : private final ArrayBlockingQueue<BufferedMessage> batchBuffer
+    ПОЛЕ  : private final ArrayBlockingQueue<BufferedMessage> outbox
+
+КЛАСС : private record TagConf(String name, boolean publish, Double deadband, boolean enabled, String mqttTopicOverride)
+    ПОЛЕ  : private volatile Map<Long, TagConf> tagConfigs
+    ПОЛЕ  : private final Map<Long, Double> lastPublishedNumeric
+    ПОЛЕ  : private volatile boolean running
+    ПОЛЕ  : private MqttClient client
+    МЕТОД : public MqttPublisherService(MqttProperties props, TagRepository tagRepository, TagRegistry tagRegistry, MqttMetrics metrics, MqttSettingsApplier settingsApplier)   # аргументов: 5
+      аннотация : @EventListener(ApplicationReadyEvent.class)
+    МЕТОД : public void start()   # без аргументов
+    МЕТОД : private void connectClient()   # без аргументов
+    МЕТОД : public void restartClient()   # без аргументов
+      аннотация : @Scheduled(fixedDelayString = "${app.mqtt.watchdog-interval-ms:10000}")
+    МЕТОД : public void ensureConnected()   # без аргументов
+    МЕТОД : private void stopClientLocked()   # без аргументов
+    МЕТОД : private void closeQuietly(MqttClient c)   # аргументов: 1
+      аннотация : @PreDestroy
+    МЕТОД : public void shutdown()   # без аргументов
+    МЕТОД : private void publishStatusTag(TagValueUpdatedEvent event)   # аргументов: 1
+      аннотация : @EventListener
+    МЕТОД : public void onTagValueUpdated(TagValueUpdatedEvent event)   # аргументов: 1
+    МЕТОД : private String resolveTopic(TagConf conf)   # аргументов: 1
+    МЕТОД : public boolean isConnected()   # без аргументов
+      аннотация : @Scheduled(fixedDelayString = "${app.mqtt.batch-interval-ms:100}")
+    МЕТОД : public void publishBatch()   # без аргументов
+      аннотация : @Scheduled(fixedDelayString = "${app.mqtt.config-refresh-ms:5000}")
+    МЕТОД : public void refreshTagConfigs()   # без аргументов
+    МЕТОД : private MqttMessage toMqtt(BufferedMessage m)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void connectComplete(boolean reconnect, String serverURI)   # аргументов: 2
+    МЕТОД : private String buildJson(String tag, Object value, String quality)   # аргументов: 3
+      аннотация : @Override
+    МЕТОД : public void connectionLost(Throwable cause)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void messageArrived(String topic, MqttMessage message)   # аргументов: 2
+      аннотация : @Override
+    МЕТОД : public void deliveryComplete(IMqttDeliveryToken token)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/mqtt/MqttSettingsApplier.java
+ПАКЕТ: package com.opcproxy.mqtt;
+
+КЛАСС : public class MqttSettingsApplier
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final String SECTION
+    ПОЛЕ  : private final SettingsService settingsService
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    ПОЛЕ  : private final MqttProperties props
+    МЕТОД : public void loadFromDb()   # без аргументов
+    МЕТОД : private void ifPresent(Map<String, String> s, String key, java.util.function.Consumer<String> setter)   # аргументов: 3
+    МЕТОД : private int parseInt(String v, int fallback)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/BrowseNodeDto.java
+ПАКЕТ: package com.opcproxy.opcda;
+
+КЛАСС : public record BrowseNodeDto(
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/ConnectionPoller.java
+ПАКЕТ: package com.opcproxy.opcda;
+
+КЛАСС : public class ConnectionPoller implements Runnable
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private static final int RESUBSCRIBE_CHECK_DIVIDER
+    ПОЛЕ  : private static final long TAG_CACHE_TTL_MS
+    ПОЛЕ  : private volatile Thread self
+    ПОЛЕ  : private volatile boolean stopped
+    ПОЛЕ  : private final long cycleMs
+    ПОЛЕ  : private final int healthCheckDivider
+    ПОЛЕ  : private final OpcDaClient client
+    ПОЛЕ  : private final TagRepository tagRepository
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private volatile boolean running
+    ПОЛЕ  : private int subscribedHash
+    ПОЛЕ  : private volatile List<Tag> cachedTags
+    ПОЛЕ  : private volatile long cacheAt
+    МЕТОД : public ConnectionPoller(OpcDaClient client, TagRepository tagRepository, TagRegistry tagRegistry, long cycleMs, int healthCheckDivider)   # аргументов: 5
+    МЕТОД : public void stop()   # без аргументов
+    МЕТОД : public void wakeUp()   # без аргументов
+      аннотация : @Override
+    МЕТОД : public void run()   # без аргументов
+    МЕТОД : private void markTagsConnectionLost()   # без аргументов
+    МЕТОД : private boolean establishSubscription(List<Tag> tags, long period, String name) throws Exception   # аргументов: 3
+    МЕТОД : private void onValue(Long tagId, Object value, String quality, Instant ts)   # аргументов: 4
+    МЕТОД : private List<Tag> tagsOfThisConnection()   # без аргументов
+    МЕТОД : private long periodOf(List<Tag> tags)   # аргументов: 1
+    МЕТОД : private int desiredHash(List<Tag> tags)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/ConnectionState.java
+ПАКЕТ: package com.opcproxy.opcda;
+
+КЛАСС : public enum ConnectionState
+    КОНСТАНТА ENUM : DISCONNECTED
+    КОНСТАНТА ENUM : CONNECTING
+    КОНСТАНТА ENUM : CONNECTED
+    КОНСТАНТА ENUM : RECONNECTING
+    КОНСТАНТА ENUM : FAILED
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/OpcDaClient.java
+ПАКЕТ: package com.opcproxy.opcda;
+
+КЛАСС : public class OpcDaClient
+  АННОТАЦИЯ КЛАССА: @Getter
+    ПОЛЕ  : private static final DateTimeFormatter TS_FILE
+    ПОЛЕ  : private List<String> browsePathSeparators
+    ПОЛЕ  : private static final Logger log
+    ПОЛЕ  : private final AtomicBoolean asyncSupported
+    ПОЛЕ  : private final ApplicationEventPublisher publisher
+    ПОЛЕ  : private static final Set<Class<?>> UA_SAFE
+    ПОЛЕ  : Boolean.class, Byte.class, Short.class, Integer.class, Long.class
+    ПОЛЕ  : Float.class, Double.class, String.class
+    ПОЛЕ  : org.eclipse.milo.opcua.stack.core.types.builtin.DateTime.class)
+    ПОЛЕ  : private static final Pattern CLSID_PATTERN
+    ПОЛЕ  : "")
+    ПОЛЕ  : private final List<AccessBase> accesses
+    ПОЛЕ  : private static final int MAX_ITEMS_PER_ACCESS
+    МЕТОД : Integer.getInteger("", 100))   # аргументов: 2
+    ПОЛЕ  : private final Set<String> notFoundItemIds
+    ПОЛЕ  : private final OpcDaConnection connectionConfig
+    ПОЛЕ  : private final Long connectionId
+    ПОЛЕ  : private final ConnectionCredentialsResolver credentialsResolver
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private final PasswordCipher legacyCipher
+    ПОЛЕ  : private Server server
+    ПОЛЕ  : private Group group
+    ПОЛЕ  : private ScheduledExecutorService scheduler
+    ПОЛЕ  : private final Map<String, Item> items
+    ПОЛЕ  : private final AtomicBoolean connected
+    ПОЛЕ  : private final AtomicInteger errorCount
+    ПОЛЕ  : private volatile long lastDataTimestamp
+
+КЛАСС : public interface TagValueSink
+  АННОТАЦИЯ КЛАССА: @FunctionalInterface
+    МЕТОД : void accept(Long tagId, Object value, String quality, Instant timestamp)   # аргументов: 4
+    МЕТОД : public OpcDaClient(OpcDaConnection connectionConfig, PasswordCipher passwordCipher, TagRegistry tagRegistry)   # аргументов: 3
+    МЕТОД : public OpcDaClient(OpcDaConnection connectionConfig, TagRegistry tagRegistry, ConnectionCredentialsResolver credentialsResolver, ApplicationEventPublisher publisher)   # аргументов: 4
+    МЕТОД : public OpcDaClient(OpcDaConnection connectionConfig, PasswordCipher passwordCipher, TagRegistry tagRegistry, ApplicationEventPublisher publisher, ConnectionCredentialsResolver credentialsResolver)   # аргументов: 5
+    МЕТОД : private void publishState(ConnectionState oldState, ConnectionState newState, String error)   # аргументов: 3
+    МЕТОД : private static String translateConnectError(Throwable e)   # аргументов: 1
+    МЕТОД : public synchronized void connect() throws Exception   # без аргументов
+    МЕТОД : public boolean isAsyncSupported()   # без аргументов
+    МЕТОД : public void setAsyncSupported(boolean supported)   # аргументов: 1
+    МЕТОД : private ConnectionCredentialsResolver.ResolvedCredentials legacyCredentials()   # без аргументов
+    МЕТОД : public synchronized void disconnect()   # без аргументов
+    МЕТОД : private Map<Integer, List<Tag>> bucketsByPeriod(Collection<Tag> tags, long defaultPeriodMs)   # аргументов: 2
+    МЕТОД : public synchronized int subscribeAll(Collection<Tag> tags, long periodMs, TagValueSink sink) throws Exception   # аргументов: 3
+    МЕТОД : public synchronized int subscribeAsyncAll(Collection<Tag> tags, long periodMs, TagValueSink sink) throws Exception   # аргументов: 3
+    МЕТОД : public synchronized void stopSubscription()   # без аргументов
+    МЕТОД : public boolean isSubscribed()   # без аргументов
+    МЕТОД : public Map<String, Object> readValuesSync(Collection<String> itemIds) throws Exception   # аргументов: 1
+    МЕТОД : public void clearAdhocReadItems()   # без аргументов
+    МЕТОД : public void setBrowsePathSeparators(List<String> browsePathSeparators)   # аргументов: 1
+    МЕТОД : public List<BrowseNodeDto> browseTree() throws Exception   # без аргументов
+    МЕТОД : private void deliverValue(Long tagId, ItemState state, TagValueSink sink)   # аргументов: 3
+    МЕТОД : public Item addItem(String itemId) throws Exception   # аргументов: 1
+    МЕТОД : public void removeItem(String itemId)   # аргументов: 1
+    МЕТОД : public ItemState readSync(String itemId) throws Exception   # аргументов: 1
+    МЕТОД : public boolean checkAlive()   # без аргументов
+    МЕТОД : public synchronized void handleConnectionFailure(Throwable e)   # аргументов: 1
+    МЕТОД : public synchronized void markConnectionLost()   # без аргументов
+    МЕТОД : public boolean isConnected()   # без аргументов
+    МЕТОД : public ConnectionState getState()   # без аргументов
+    МЕТОД : public int getErrorCount()   # без аргументов
+    МЕТОД : public boolean hasNotFoundItems()   # без аргументов
+    МЕТОД : public int getNotFoundCount()   # без аргументов
+    МЕТОД : private void cleanupScheduler()   # без аргументов
+    МЕТОД : private List<BrowseNodeDto> convertBranch(Branch branch)   # аргументов: 1
+    МЕТОД : private List<BrowseNodeDto> buildTreeFromFlat(Collection<String> flatItems)   # аргументов: 1
+    МЕТОД : private int countLeaves(List<BrowseNodeDto> nodes)   # аргументов: 1
+    МЕТОД : private int countNodes(List<BrowseNodeDto> nodes)   # аргументов: 1
+    МЕТОД : private void dumpBrowse(String strategy, Collection<String> items)   # аргументов: 2
+    МЕТОД : private void recursivelyFill(TreeBrowser treeBrowser, Branch branch) throws Exception   # аргументов: 2
+    МЕТОД : private List<String> flattenTree(List<BrowseNodeDto> nodes)   # аргументов: 1
+
+КЛАСС : private static class FailFastAsync20Access extends Async20Access
+    ПОЛЕ  : private volatile Exception startError
+    МЕТОД : FailFastAsync20Access(Server server, int period, boolean initialRefresh)   # аргументов: 3
+    ПОЛЕ  : throws DuplicateGroupException, UnknownHostException
+      аннотация : @Override
+    МЕТОД : protected void start() throws DuplicateGroupException, UnknownHostException,   # без аргументов
+    МЕТОД : Exception getStartError()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/OpcDaConnectionManager.java
+ПАКЕТ: package com.opcproxy.opcda;
+
+КЛАСС : public class OpcDaConnectionManager
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final long RETRY_BASE_MS
+    ПОЛЕ  : private static final long RETRY_MAX_MS
+    ПОЛЕ  : private static final long BROWSE_CACHE_TTL_MS
+      аннотация : @Value("${app.opcda.browse-path-separators:.,/,\\}")
+    ПОЛЕ  : private List<String> browsePathSeparators
+      аннотация : @Value("${app.opcda.browse-cache-ttl-ms:60000}")
+    ПОЛЕ  : private long browseCacheTtlMs
+    ПОЛЕ  : private static final Method UI_GET_CURRENT
+    ПОЛЕ  : private final SystemSettingRepository settingRepository
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final TagRepository tagRepository
+    ПОЛЕ  : private final OpcDaConnectionUserOpcRepository bindingRepository
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private final ConnectionCredentialsResolver credentialsResolver
+    ПОЛЕ  : private final Set<Long> reconnectInFlight
+    ПОЛЕ  : private final Map<Long, OpcDaClient> clients
+    ПОЛЕ  : private final Map<Long, ConnectionPoller> pollers
+    ПОЛЕ  : private final ApplicationEventPublisher eventPublisher
+      аннотация : @Value("${app.opcda.polling-interval-ms:1000}")
+    ПОЛЕ  : private long pollingIntervalMs
+      аннотация : @Value("${app.opcda.health-check-divider:1}")
+    ПОЛЕ  : private int healthCheckDivider
+      аннотация : @Value("${app.opcda.failed-after-attempts:5}")
+    ПОЛЕ  : private int failedAfterAttempts
+    ПОЛЕ  : private static final String KEY_MAX_CONNECTIONS
+    ПОЛЕ  : private static final int DEFAULT_MAX_CONNECTIONS
+    ПОЛЕ  : private final Map<Long, List<BrowseNodeDto>> browseCache
+    ПОЛЕ  : private final Map<Long, Long> browseCacheTime
+    ПОЛЕ  : private final Map<Long, Long> nextAttemptAt
+    ПОЛЕ  : private final Map<Long, Integer> attemptCount
+    ПОЛЕ  : private final Map<Long, Object> locks
+      аннотация : @EventListener(ApplicationReadyEvent.class)
+    МЕТОД : public void init()   # без аргументов
+    МЕТОД : private int maxConnections()   # без аргументов
+    МЕТОД : private static boolean isVaadinUiThread()   # без аргументов
+      аннотация : @PreDestroy
+    МЕТОД : public void shutdown()   # без аргументов
+      аннотация : @Scheduled(fixedDelayString = "${app.opcda.notfound-recheck-ms:300000}")
+    МЕТОД : public void recheckNotFoundTags()   # без аргументов
+    МЕТОД : public boolean tryConnect(OpcDaConnection connection)   # аргументов: 1
+    МЕТОД : private void markTagsLost(Long connectionId, String connName)   # аргументов: 2
+    МЕТОД : private void markBindingVerified(Long connectionId)   # аргументов: 1
+    МЕТОД : public ConnectionState getReportedState(Long id)   # аргументов: 1
+    МЕТОД : public boolean isFailed(Long id)   # аргументов: 1
+    МЕТОД : private void publishFailedOnce(Long id, String connName)   # аргументов: 2
+    МЕТОД : public void disconnect(Long connectionId)   # аргументов: 1
+    МЕТОД : public void reconnect(Long connectionId)   # аргументов: 1
+    МЕТОД : public void invalidateBrowseCache(Long connectionId)   # аргументов: 1
+    МЕТОД : public CompletableFuture<List<BrowseNodeDto>> browseAsync(Long connectionId)   # аргументов: 1
+    МЕТОД : public List<BrowseNodeDto> browse(Long connectionId) throws Exception   # аргументов: 1
+    МЕТОД : public Optional<OpcDaClient> getClient(Long connectionId)   # аргументов: 1
+    МЕТОД : public Map<Long, OpcDaClient> getAllClients()   # без аргументов
+      аннотация : @Scheduled(fixedDelayString = "${app.opcda.reconnect-check-interval-ms:5000}")
+    МЕТОД : public void checkAndReconnect()   # без аргументов
+    МЕТОД : private void dispatchReconnect(Long id)   # аргументов: 1
+    МЕТОД : private void attemptReconnect(Long id)   # аргументов: 1
+      аннотация : @TransactionalEventListener(
+    ПОЛЕ  : phase
+    МЕТОД : public void onTagConfigChanged(TagConfigChangedEvent event)   # аргументов: 1
+    МЕТОД : private void startPoller(Long id, OpcDaClient client)   # аргументов: 2
+    МЕТОД : private void stopPoller(Long id)   # аргументов: 1
+    МЕТОД : private boolean shouldTry(Long id)   # аргументов: 1
+    МЕТОД : private void scheduleRetry(Long id)   # аргументов: 1
+    МЕТОД : private long retryBaseOf(Long id)   # аргументов: 1
+    МЕТОД : private void clearBackoff(Long id)   # аргументов: 1
+    МЕТОД : private Object lockFor(Long id)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/OpcDaValues.java
+ПАКЕТ: package com.opcproxy.opcda;
+
+КЛАСС : public final class OpcDaValues
+    МЕТОД : java.nio.charset.Charset.forName("")   # аргументов: 1
+    МЕТОД : private OpcDaValues() { }   # без аргументов
+    МЕТОД : public static Object unwrapVariant(Object raw)   # аргументов: 1
+    МЕТОД : public static String fixCyrillicMojibake(String s)   # аргументов: 1
+    МЕТОД : public static String parseOpcQuality(int q)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/async/ConnectionConfigChangedEvent.java
+ПАКЕТ: package com.opcproxy.opcda.async;
+
+КЛАСС : public record ConnectionConfigChangedEvent(
+
+КЛАСС : public enum ChangeType { CREATED, UPDATED, DELETED, ENABLED, DISABLED, RECONNECT }
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/async/ConnectionLifecycleService.java
+ПАКЕТ: package com.opcproxy.opcda.async;
+
+КЛАСС : public class ConnectionLifecycleService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final OpcDaExecutorService executor
+    ПОЛЕ  : private final ApplicationEventPublisher eventPublisher
+      аннотация : @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    МЕТОД : public void onConfigChanged(ConnectionConfigChangedEvent event)   # аргументов: 1
+    МЕТОД : private void scheduleConnect(Long id, boolean forceRebind)   # аргументов: 2
+    МЕТОД : private void scheduleDisconnect(Long id)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/async/ConnectionStateChangedEvent.java
+ПАКЕТ: package com.opcproxy.opcda.async;
+
+КЛАСС : public record ConnectionStateChangedEvent(
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/async/ConnectionTestService.java
+ПАКЕТ: package com.opcproxy.opcda.async;
+
+КЛАСС : public class ConnectionTestService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final ConnectionCredentialsResolver credentialsResolver
+    ПОЛЕ  : private final com.opcproxy.tags.TagRegistry tagRegistry
+    ПОЛЕ  : private final OpcDaExecutorService executor
+    ПОЛЕ  : private final OpcDaConnectionUserOpcRepository bindingRepository
+    МЕТОД : public CompletableFuture<TestResult> testAsync(OpcDaConnection connection)   # аргументов: 1
+    МЕТОД : private void recordVerifyResult(Long connectionId, boolean ok)   # аргументов: 2
+    МЕТОД : public CompletableFuture<TestResult> testAsyncWithPlainPassword( OpcDaConnection connection, String plainPassword)   # аргументов: 2
+    МЕТОД : private OpcDaConnection withPlainLegacy(OpcDaConnection src, String plain)   # аргументов: 2
+
+КЛАСС : public record TestResult(boolean success, String message)
+    МЕТОД : public static TestResult success(String msg)   # аргументов: 1
+    МЕТОД : public static TestResult failure(String msg)   # аргументов: 1
+    МЕТОД : private static String translateConnectError(Throwable e)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/async/OpcDaExecutorService.java
+ПАКЕТ: package com.opcproxy.opcda.async;
+
+КЛАСС : public class OpcDaExecutorService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+    ПОЛЕ  : private final ExecutorService executor
+    МЕТОД : Executors.newSingleThreadScheduledExecutor(r -> Thread.ofVirtual().name("").unstarted(r))   # аргументов: 1
+    ПОЛЕ  : private final Map<Long, String> activeOps
+      аннотация : @Value("${app.opcda.operation-timeout-ms:20000}")
+    ПОЛЕ  : private long operationTimeoutMs
+    МЕТОД : public <T> CompletableFuture<T> submitExclusive(Long connectionId, String opName, Supplier<T> task)   # аргументов: 3
+    МЕТОД : public <T> CompletableFuture<T> submitBackground(Long connectionId, String opName, Supplier<T> task)   # аргументов: 3
+    МЕТОД : private <T> CompletableFuture<T> submitInternal(Long connectionId, String opName, Supplier<T> task, boolean exclusive)   # аргументов: 4
+    МЕТОД : public String getActiveOp(Long connectionId)   # аргументов: 1
+      аннотация : @PreDestroy
+    МЕТОД : public void shutdown()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/async/TagConfigChangedEvent.java
+ПАКЕТ: package com.opcproxy.opcda.async;
+
+КЛАСС : public record TagConfigChangedEvent(Long tagId, Long connectionId) {}
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/credentials/ConnectionCredentialsResolver.java
+ПАКЕТ: package com.opcproxy.opcda.credentials;
+
+КЛАСС : public class ConnectionCredentialsResolver
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final OpcDaConnectionUserOpcRepository bindingRepository
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    МЕТОД : public ResolvedCredentials resolve(OpcDaConnection conn)   # аргументов: 1
+    МЕТОД : private String firstNonBlank(String... values)   # аргументов: 1
+
+КЛАСС : public record ResolvedCredentials(String username, String password,
+    ПОЛЕ  : String domain, CredentialSource source
+
+КЛАСС : public enum CredentialSource { USER_OPC, LEGACY }
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcda/discovery/OpcDaDiscoveryService.java
+ПАКЕТ: package com.opcproxy.opcda.discovery;
+
+КЛАСС : public class OpcDaDiscoveryService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final long DISCOVERY_TASK_KEY
+      аннотация : @Value("${app.os.family:windows}")
+    ПОЛЕ  : private String osFamily
+      аннотация : @Value("${app.opcda.discovery.method:auto}")
+    ПОЛЕ  : private String method
+      аннотация : @Value("${app.opcda.discovery.prog-id-prefixes:OPC.,InSAT.,arOPC.,opcserversim.,Matrikon.,Kepware.}")
+    ПОЛЕ  : private String progIdPrefixes
+      аннотация : @Value("${app.opcda.discovery.wmi-timeout-ms:10000}")
+    ПОЛЕ  : private long wmiTimeoutMs
+    ПОЛЕ  : private final OpcDaExecutorService executor
+    ПОЛЕ  : private final ExecutorService dnsExecutor
+    ПОЛЕ  : private volatile boolean powershellMissingWarned
+    ПОЛЕ  : private volatile PowershellInfo powershellInfo
+
+КЛАСС : private record PowershellInfo(String command, int majorVersion) {}
+    МЕТОД : private PowershellInfo resolvePowershell()   # без аргументов
+    МЕТОД : public CompletableFuture<List<OpcServerDescriptor>> discoverAsync( String host, String username, String password, String domain)   # аргументов: 4
+    МЕТОД : public CompletableFuture<Optional<String>> resolveDomainAsync(String host)   # аргументов: 1
+    МЕТОД : private List<OpcServerDescriptor> discover(String host, String user, String pass, String domain)   # аргументов: 4
+    МЕТОД : private List<OpcServerDescriptor> tryAll(String host, String user, String pass, String domain)   # аргументов: 4
+    МЕТОД : private DiscoveryMethod resolveMethod()   # без аргументов
+    МЕТОД : private List<OpcServerDescriptor> discoverViaOpcEnum(String host, String user, String pass, String domain)   # аргументов: 4
+    МЕТОД : private List<OpcServerDescriptor> discoverViaRegistry(String host, String user, String pass, String domain)   # аргументов: 4
+    МЕТОД : private List<OpcServerDescriptor> discoverViaWmi(String host, String user, String pass, String domain)   # аргументов: 4
+    МЕТОД : private String localWmiCim(String wql)   # аргументов: 1
+    МЕТОД : private String localWmiLegacy(String wql)   # аргументов: 1
+    МЕТОД : private boolean isLocalHost(String host)   # аргументов: 1
+    МЕТОД : private String wmiScriptCim(String wql)   # аргументов: 1
+    МЕТОД : private String wmiScriptLegacy(String wql)   # аргументов: 1
+    МЕТОД : private List<OpcServerDescriptor> parseWmiPipeFormat(String out)   # аргументов: 1
+    МЕТОД : private String wqlPrefixFilter()   # без аргументов
+    МЕТОД : private Optional<String> resolveDomain(String host)   # аргументов: 1
+    МЕТОД : private Optional<String> resolveDomainViaWmi(String host)   # аргументов: 1
+    МЕТОД : private static String stripBraces(String s)   # аргументов: 1
+      аннотация : @PreDestroy
+    МЕТОД : public void shutdown()   # без аргументов
+
+КЛАСС : public enum DiscoveryMethod { AUTO, OPCENUM, REGISTRY, WMI }
+
+КЛАСС : public record OpcServerDescriptor(String progId, String clsId, String description)
+    МЕТОД : public String displayName()   # без аргументов
+    МЕТОД : public String combinedId()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcua/AddressSpaceBuilder.java
+ПАКЕТ: package com.opcproxy.opcua;
+
+КЛАСС : public class AddressSpaceBuilder
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final long STATUS_UNCERTAIN
+    ПОЛЕ  : private static final long STATUS_BAD
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private final TagRepository tagRepository
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final OpcUaConfig opcUaConfig
+    ПОЛЕ  : private final SamplingIntervalResolver samplingResolver
+    ПОЛЕ  : private final ServerStatusOpcUaService serverStatusService
+    ПОЛЕ  : private final Map<Long, UaVariableNode> statusNodes
+    ПОЛЕ  : private volatile boolean built
+    ПОЛЕ  : private CustomNamespace namespace
+    ПОЛЕ  : private UaFolderNode tagsFolder
+    ПОЛЕ  : private UaFolderNode sourcesFolder
+    ПОЛЕ  : private final Map<Long, UaVariableNode> tagNodes
+    ПОЛЕ  : private final Map<Long, NodeId> tagConnFolderMap
+    МЕТОД : public void build(OpcUaServer server)   # аргументов: 1
+      аннотация : @Override
+      аннотация : @Override
+    МЕТОД : private void buildAddressSpace()   # без аргументов
+    МЕТОД : private UaFolderNode folder(String name)   # аргументов: 1
+    МЕТОД : private void createTagNode(Tag tag)   # аргументов: 1
+    МЕТОД : private UaFolderNode connFolder(Long connId, String connName)   # аргументов: 2
+      аннотация : @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    МЕТОД : public void onTagConfigChanged(TagConfigChangedEvent event)   # аргументов: 1
+    МЕТОД : private void syncTag(Long tagId)   # аргументов: 1
+    МЕТОД : private void syncAll()   # без аргументов
+    МЕТОД : private void ensureTagNode(Tag tag)   # аргументов: 1
+    МЕТОД : private void removeTagNode(Long tagId)   # аргументов: 1
+      аннотация : @EventListener
+    МЕТОД : public void onTagValueUpdated(com.opcproxy.tags.TagValueUpdatedEvent event)   # аргументов: 1
+    МЕТОД : private void applyRegistryValue(UaVariableNode node, Long tagId)   # аргументов: 2
+    МЕТОД : private void createStatusNode(Tag tag)   # аргументов: 1
+    МЕТОД : private void applyStatusRegistryValue(UaVariableNode node, String parentTagName)   # аргументов: 2
+    МЕТОД : private StatusCode statusCodeFor(String quality)   # аргументов: 1
+    МЕТОД : private Object toUaValue(NodeId nodeDataType, Object raw)   # аргументов: 2
+    МЕТОД : private NodeId getOpcUaDataType(String javaDataType)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcua/CustomNamespace.java
+ПАКЕТ: package com.opcproxy.opcua;
+
+КЛАСС : public class CustomNamespace extends ManagedNamespaceWithLifecycle
+    ПОЛЕ  : private final SubscriptionModel subscriptionModel
+    МЕТОД : public CustomNamespace(OpcUaServer server, String namespaceUri)   # аргументов: 2
+      аннотация : @Override
+    МЕТОД : public void onDataItemsCreated(List<DataItem> items)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void onDataItemsModified(List<DataItem> items)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void onDataItemsDeleted(List<DataItem> items)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void onMonitoringModeChanged(List<MonitoredItem> items)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcua/OpcUaServerManager.java
+ПАКЕТ: package com.opcproxy.opcua;
+
+КЛАСС : public class OpcUaServerManager implements DisposableBean
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final UaSettingsApplier uaSettingsApplier
+    ПОЛЕ  : private final OpcUaConfig config
+    ПОЛЕ  : private final AddressSpaceBuilder addressSpaceBuilder
+    ПОЛЕ  : private final UaCertificateManager uaCertificateManager
+      аннотация : @Getter
+    ПОЛЕ  : private volatile OpcUaServer server
+    МЕТОД : java.util.concurrent.ConcurrentHashMap.newKeySet()   # без аргументов
+    ПОЛЕ  : private volatile boolean started
+      аннотация : @EventListener(ApplicationReadyEvent.class)
+    МЕТОД : public void start()   # без аргументов
+    МЕТОД : public String getHostname()   # без аргументов
+    МЕТОД : private void doStart() throws Exception   # без аргументов
+      аннотация : @Override public java.security.KeyPair createKeyPair(NodeId certificateTypeId) {
+      аннотация : @Override public java.security.cert.X509Certificate[] createCertificateChain(
+      аннотация : @Override public ByteString createSigningRequest(NodeId certificateTypeId,
+    МЕТОД : private void loadTrustedCertificates(MemoryTrustListManager trustListManager)   # аргументов: 1
+    МЕТОД : public synchronized void stop()   # без аргументов
+    МЕТОД : public boolean isRunning() { return server != null; }   # без аргументов
+    МЕТОД : public int getBindPort() { return config.getPort(); }   # без аргументов
+      аннотация : @Override
+    МЕТОД : public void destroy()   # без аргументов
+    МЕТОД : private Set<EndpointConfig> createEndpointConfigs(CertificateManager certificateManager)   # аргументов: 1
+    МЕТОД : private static String normalizePolicy(String s)   # аргументов: 1
+    МЕТОД : private static String hostname()   # без аргументов
+
+КЛАСС : static final class TrustListCertificateValidator implements CertificateValidator
+    ПОЛЕ  : private final Set<String> trustedThumbprints
+    МЕТОД : TrustListCertificateValidator(Set<X509Certificate> trusted)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : public void validateCertificateChain( List<X509Certificate> certificateChain, String applicationUri, String[] validHostnames) throws UaException   # аргументов: 3
+    МЕТОД : private static String thumbprint(X509Certificate cert)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcua/SamplingIntervalResolver.java
+ПАКЕТ: package com.opcproxy.opcua;
+
+КЛАСС : public class SamplingIntervalResolver
+  АННОТАЦИЯ КЛАССА: @Component
+      аннотация : @Value("${app.opcua.default-sampling-interval-ms:500}")
+    ПОЛЕ  : private double defaultSamplingMs
+    МЕТОД : public double resolve(Tag tag)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcua/ServerStatusOpcUaService.java
+ПАКЕТ: package com.opcproxy.opcua;
+
+КЛАСС : public class ServerStatusOpcUaService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+    ПОЛЕ  : private final Map<Long, NodeId> statusNodeIds
+    ПОЛЕ  : private final Map<Long, String> lastPublished
+    ПОЛЕ  : private volatile CustomNamespace namespace
+    ПОЛЕ  : private volatile UaFolderNode statusFolder
+    МЕТОД : public synchronized void init(CustomNamespace ns)   # аргументов: 1
+    МЕТОД : private void buildStatusFolder()   # без аргументов
+    МЕТОД : private void createStatusNode(OpcDaConnection c)   # аргументов: 1
+      аннотация : @EventListener
+    МЕТОД : public void onStateChanged(ConnectionStateChangedEvent e)   # аргументов: 1
+      аннотация : @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    МЕТОД : public void onConfigChanged(ConnectionConfigChangedEvent e)   # аргументов: 1
+    МЕТОД : private boolean isDisabledByConfig(Long id)   # аргументов: 1
+    МЕТОД : private String currentStateOf(OpcDaConnection c)   # аргументов: 1
+    МЕТОД : public void publishStatus(Long connectionId, String statusText) { publish(connectionId, statusText); }   # аргументов: 2
+    МЕТОД : private void publish(Long connectionId, String status)   # аргументов: 2
+    МЕТОД : private void removeStatusNode(Long connectionId)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/opcua/UaSettingsApplier.java
+ПАКЕТ: package com.opcproxy.opcua;
+
+КЛАСС : public class UaSettingsApplier
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final String SECTION
+    ПОЛЕ  : private static final Set<String> KNOWN_POLICIES
+    МЕТОД : .map(p -> normalize(p.name()))   # аргументов: 1
+    МЕТОД : .collect(Collectors.toUnmodifiableSet())   # аргументов: 1
+    ПОЛЕ  : private final SettingsService settingsService
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    МЕТОД : public void applyFromDb(OpcUaConfig config)   # аргументов: 1
+    МЕТОД : private void ifPresent(Map<String, String> s, String key, java.util.function.Consumer<String> setter)   # аргументов: 3
+    МЕТОД : private int parseInt(String v, int fallback)   # аргументов: 2
+    МЕТОД : private static String normalize(String s)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/audit/AuditEvent.java
+ПАКЕТ: package com.opcproxy.persistence.audit;
+
+КЛАСС : public record AuditEvent(Long entityId, String entityType, String action,
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/audit/AuditInterceptor.java
+ПАКЕТ: package com.opcproxy.persistence.audit;
+
+КЛАСС : public class AuditInterceptor implements Interceptor
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final ApplicationEventPublisher eventPublisher
+    ПОЛЕ  : private static final Set<String> SECRET_FIELDS
+    ПОЛЕ  : "", "", "", "")
+    ПОЛЕ  : private static final int MAX_STATE_LEN
+      аннотация : @Override
+    МЕТОД : public boolean onPersist(Object entity, Object id, Object[] state, String[] propertyNames, Type[] types)   # аргументов: 5
+    МЕТОД : private String currentActor()   # без аргументов
+      аннотация : @Override
+    МЕТОД : public void onRemove(Object entity, Object id, Object[] state, String[] propertyNames, Type[] types)   # аргументов: 5
+      аннотация : @Override
+    МЕТОД : public boolean onFlushDirty(Object entity, Object id, Object[] currentState, Object[] previousState, String[] propertyNames, Type[] types)   # аргументов: 6
+    МЕТОД : private String formatState(String[] propertyNames, Object[] state)   # аргументов: 2
+    МЕТОД : private String safeToString(Object o)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/audit/AuditService.java
+ПАКЕТ: package com.opcproxy.persistence.audit;
+
+КЛАСС : public class AuditService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final AuditLogRepository auditLogRepository
+    ПОЛЕ  : private static final int BATCH_MAX
+    ПОЛЕ  : private static final long FLUSH_WINDOW_MS
+    ПОЛЕ  : private static final int QUEUE_CAPACITY
+    ПОЛЕ  : private final BlockingQueue<AuditEvent> buffer
+      аннотация : @Async
+      аннотация : @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    МЕТОД : public void onAuditEvent(AuditEvent event)   # аргументов: 1
+    МЕТОД : public void handleAuditEvent(AuditEvent event)   # аргументов: 1
+    МЕТОД : private void enqueue(AuditEvent event)   # аргументов: 1
+    ПОЛЕ  : private volatile Thread flusher
+      аннотация : @Transactional
+    МЕТОД : public int flushOnce()   # без аргументов
+    МЕТОД : private Long idOf(Object entity)   # аргументов: 1
+      аннотация : @jakarta.annotation.PostConstruct
+    МЕТОД : public void startFlusher()   # без аргументов
+      аннотация : @PreDestroy
+    МЕТОД : public void shutdown()   # без аргументов
+      аннотация : @Transactional(readOnly = true)
+    МЕТОД : public Page<AuditLog> search(String entityType, String action, String actor, LocalDateTime from, LocalDateTime to, Pageable pageable)   # аргументов: 6
+      аннотация : @Transactional(readOnly = true)
+    МЕТОД : public long count(String entityType, String action, String actor, LocalDateTime from, LocalDateTime to)   # аргументов: 5
+    МЕТОД : private Specification<AuditLog> specOf(String entityType, String action, String actor, LocalDateTime from, LocalDateTime to)   # аргументов: 5
+    МЕТОД : public List<String> distinctActions() { return auditLogRepository.findDistinctActions(); }   # без аргументов
+    МЕТОД : public List<String> distinctEntityTypes() { return auditLogRepository.findDistinctEntityTypes(); }   # без аргументов
+    МЕТОД : public List<String> distinctActors() { return auditLogRepository.findDistinctActors(); }   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/audit/Auditable.java
+ПАКЕТ: package com.opcproxy.persistence.audit;
+
+КЛАСС : public interface Auditable
+    МЕТОД : Long getId()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/entity/AuditLog.java
+ПАКЕТ: package com.opcproxy.persistence.entity;
+
+КЛАСС : public class AuditLog
+  АННОТАЦИЯ КЛАССА: @AllArgsConstructor
+  АННОТАЦИЯ КЛАССА: @NoArgsConstructor
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @EqualsAndHashCode(onlyExplicitlyIncluded = true)
+  АННОТАЦИЯ КЛАССА: @Entity
+  АННОТАЦИЯ КЛАССА: @Table(name = "audit_log")
+      аннотация : @Id
+      аннотация : @GeneratedValue(strategy = GenerationType.IDENTITY)
+      аннотация : @EqualsAndHashCode.Include
+    ПОЛЕ  : private Long id
+      аннотация : @Column(nullable = false)
+    ПОЛЕ  : private LocalDateTime timestamp
+    ПОЛЕ  : private String actor
+      аннотация : @Column(nullable = false)
+    ПОЛЕ  : private String action
+      аннотация : @Column(name = "entity_type", nullable = false)
+    ПОЛЕ  : private String entityType
+      аннотация : @Column(name = "entity_id")
+    ПОЛЕ  : private Long entityId
+      аннотация : @Column(name = "old_value", columnDefinition = "TEXT")
+    ПОЛЕ  : private String oldValue
+      аннотация : @Column(name = "new_value", columnDefinition = "TEXT")
+    ПОЛЕ  : private String newValue
+      аннотация : @Column(columnDefinition = "TEXT")
+    ПОЛЕ  : private String details
+      аннотация : @PrePersist
+    МЕТОД : protected void onCreate()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/entity/IntervalProfile.java
+ПАКЕТ: package com.opcproxy.persistence.entity;
+
+КЛАСС : public class IntervalProfile implements Auditable
+  АННОТАЦИЯ КЛАССА: @AllArgsConstructor
+  АННОТАЦИЯ КЛАССА: @NoArgsConstructor
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @EqualsAndHashCode(onlyExplicitlyIncluded = true)
+  АННОТАЦИЯ КЛАССА: @Entity
+  АННОТАЦИЯ КЛАССА: @Table(name = "interval_profile",
+      аннотация : @Id
+      аннотация : @EqualsAndHashCode.Include
+      аннотация : @GeneratedValue(strategy = GenerationType.IDENTITY)
+    ПОЛЕ  : private Long id
+      аннотация : @Column(nullable = false, unique = true)
+    ПОЛЕ  : private String name
+      аннотация : @Column(name = "ua_sampling_interval_ms", nullable = false)
+    ПОЛЕ  : private Integer uaSamplingIntervalMs
+      аннотация : @Column(name = "mqtt_publish_interval_ms")
+    ПОЛЕ  : private Integer mqttPublishIntervalMs
+      аннотация : @Column(name = "mqtt_deadband")
+    ПОЛЕ  : private Float mqttDeadband
+    ПОЛЕ  : private String description
+      аннотация : @Column(name = "created_at", updatable = false)
+    ПОЛЕ  : private LocalDateTime createdAt
+      аннотация : @Column(name = "updated_at")
+    ПОЛЕ  : private LocalDateTime updatedAt
+      аннотация : @PrePersist
+    МЕТОД : protected void onCreate()   # без аргументов
+      аннотация : @PreUpdate
+    МЕТОД : protected void onUpdate()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/entity/OpcDaConnection.java
+ПАКЕТ: package com.opcproxy.persistence.entity;
+
+КЛАСС : public class OpcDaConnection implements Auditable
+  АННОТАЦИЯ КЛАССА: @AllArgsConstructor
+  АННОТАЦИЯ КЛАССА: @NoArgsConstructor
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @EqualsAndHashCode(onlyExplicitlyIncluded = true)
+  АННОТАЦИЯ КЛАССА: @Entity
+  АННОТАЦИЯ КЛАССА: @Table(name = "opc_da_connection")
+      аннотация : @Id
+      аннотация : @EqualsAndHashCode.Include
+      аннотация : @GeneratedValue(strategy = GenerationType.IDENTITY)
+    ПОЛЕ  : private Long id
+      аннотация : @Column(nullable = false, unique = true)
+    ПОЛЕ  : private String name
+      аннотация : @Column(nullable = false)
+    ПОЛЕ  : private String host
+      аннотация : @Column(name = "prog_id_or_clsid", nullable = false)
+    ПОЛЕ  : private String progIdOrClsid
+    ПОЛЕ  : private String username
+      аннотация : @Column(name = "domain", nullable = false, columnDefinition = "VARCHAR(255) DEFAULT ''")
+    ПОЛЕ  : private String domain
+      аннотация : @Column(name = "password_encrypted")
+    ПОЛЕ  : private String passwordEncrypted
+      аннотация : @Enumerated(EnumType.STRING)
+      аннотация : @Column(name = "default_read_mode", nullable = false)
+    ПОЛЕ  : private ReadMode defaultReadMode
+      аннотация : @Column(name = "default_refresh_period_ms", nullable = false)
+    ПОЛЕ  : private Integer defaultRefreshPeriodMs
+      аннотация : @Column(name = "reconnect_interval_ms", nullable = false)
+    ПОЛЕ  : private Integer reconnectIntervalMs
+      аннотация : @Column(nullable = false)
+    ПОЛЕ  : private Boolean enabled
+    ПОЛЕ  : private String description
+      аннотация : @Column(name = "created_at", updatable = false)
+    ПОЛЕ  : private LocalDateTime createdAt
+      аннотация : @Column(name = "updated_at")
+    ПОЛЕ  : private LocalDateTime updatedAt
+      аннотация : @PrePersist
+    МЕТОД : protected void onCreate()   # без аргументов
+      аннотация : @PreUpdate
+    МЕТОД : protected void onUpdate()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/entity/OpcDaConnectionUserOpc.java
+ПАКЕТ: package com.opcproxy.persistence.entity;
+
+КЛАСС : public class OpcDaConnectionUserOpc implements Auditable
+  АННОТАЦИЯ КЛАССА: @AllArgsConstructor
+  АННОТАЦИЯ КЛАССА: @NoArgsConstructor
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @EqualsAndHashCode(onlyExplicitlyIncluded = true)
+  АННОТАЦИЯ КЛАССА: @Entity
+  АННОТАЦИЯ КЛАССА: @Table(name = "opc_da_connection_user_opc",
+      аннотация : @Id
+      аннотация : @EqualsAndHashCode.Include
+      аннотация : @GeneratedValue(strategy = GenerationType.IDENTITY)
+    ПОЛЕ  : private Long id
+      аннотация : @OneToOne(fetch = FetchType.LAZY, optional = false)
+      аннотация : @JoinColumn(name = "opc_da_connection_id", nullable = false, unique = true)
+    ПОЛЕ  : private OpcDaConnection connection
+      аннотация : @ManyToOne(fetch = FetchType.EAGER, optional = false)
+      аннотация : @JoinColumn(name = "user_opc_id", nullable = false)
+    ПОЛЕ  : private UserOpc userOpc
+      аннотация : @Column(name = "domain_override", length = 255)
+    ПОЛЕ  : private String domainOverride
+      аннотация : @Column(name = "username_override", length = 128)
+    ПОЛЕ  : private String usernameOverride
+      аннотация : @Column(name = "password_override_encrypted", length = 512)
+    ПОЛЕ  : private String passwordOverrideEncrypted
+      аннотация : @Column(length = 500)
+    ПОЛЕ  : private String notes
+      аннотация : @Column(name = "last_verified_at")
+    ПОЛЕ  : private LocalDateTime lastVerifiedAt
+      аннотация : @Enumerated(EnumType.STRING)
+      аннотация : @Column(name = "last_verify_status", length = 16)
+    ПОЛЕ  : private VerifyStatus lastVerifyStatus
+      аннотация : @Column(name = "created_by", length = 128)
+    ПОЛЕ  : private String createdBy
+      аннотация : @Column(name = "updated_by", length = 128)
+    ПОЛЕ  : private String updatedBy
+      аннотация : @Column(name = "created_at", updatable = false)
+    ПОЛЕ  : private LocalDateTime createdAt
+      аннотация : @Column(name = "updated_at")
+    ПОЛЕ  : private LocalDateTime updatedAt
+
+КЛАСС : public enum VerifyStatus { OK, FAILED, UNKNOWN }
+  АННОТАЦИЯ КЛАССА: @PrePersist protected void onCreate() { createdAt = updatedAt = LocalDateTime.now(); }
+  АННОТАЦИЯ КЛАССА: @PreUpdate protected void onUpdate() { updatedAt = LocalDateTime.now(); }
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/entity/SystemSetting.java
+ПАКЕТ: package com.opcproxy.persistence.entity;
+
+КЛАСС : public class SystemSetting implements Auditable
+  АННОТАЦИЯ КЛАССА: @AllArgsConstructor
+  АННОТАЦИЯ КЛАССА: @NoArgsConstructor
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @Entity
+  АННОТАЦИЯ КЛАССА: @Table(name = "system_setting")
+      аннотация : @Id
+    ПОЛЕ  : private String key
+      аннотация : @Column(nullable = false, columnDefinition = "TEXT")
+    ПОЛЕ  : private String value
+      аннотация : @Column(name = "updated_at")
+    ПОЛЕ  : private LocalDateTime updatedAt
+      аннотация : @PrePersist @PreUpdate
+    МЕТОД : protected void onUpdate()   # без аргументов
+      аннотация : @Override
+    МЕТОД : public Long getId()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/entity/Tag.java
+ПАКЕТ: package com.opcproxy.persistence.entity;
+
+КЛАСС : public class Tag implements Auditable
+  АННОТАЦИЯ КЛАССА: @AllArgsConstructor
+  АННОТАЦИЯ КЛАССА: @NoArgsConstructor
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @EqualsAndHashCode(onlyExplicitlyIncluded = true)
+  АННОТАЦИЯ КЛАССА: @Entity
+  АННОТАЦИЯ КЛАССА: @Table(name = "tag")
+      аннотация : @Id
+      аннотация : @EqualsAndHashCode.Include
+      аннотация : @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "tag_seq_gen")
+      аннотация : @SequenceGenerator(name = "tag_seq_gen", sequenceName = "tag_seq", allocationSize = 50)
+    ПОЛЕ  : private Long id
+      аннотация : @Column(nullable = false, unique = true)
+    ПОЛЕ  : private String name
+      аннотация : @Enumerated(EnumType.STRING)
+      аннотация : @Column(name = "source_type", nullable = false)
+    ПОЛЕ  : private SourceType sourceType
+      аннотация : @ManyToOne(fetch = FetchType.EAGER)
+      аннотация : @JoinColumn(name = "connection_id")
+    ПОЛЕ  : private OpcDaConnection connection
+      аннотация : @Column(name = "source_item_id", length = 512)
+    ПОЛЕ  : private String sourceItemId
+      аннотация : @Column(columnDefinition = "TEXT")
+    ПОЛЕ  : private String expression
+      аннотация : @Enumerated(EnumType.STRING)
+      аннотация : @Column(name = "data_type", nullable = false)
+    ПОЛЕ  : private DataType dataType
+      аннотация : @Enumerated(EnumType.STRING)
+      аннотация : @Column(name = "read_mode", nullable = false)
+    ПОЛЕ  : private ReadMode readMode
+      аннотация : @Column(name = "refresh_period_ms", nullable = false)
+    ПОЛЕ  : private Integer refreshPeriodMs
+      аннотация : @Column(name = "ua_sampling_interval_ms")
+    ПОЛЕ  : private Integer uaSamplingIntervalMs
+      аннотация : @ManyToOne(fetch = FetchType.LAZY)
+      аннотация : @JoinColumn(name = "interval_profile_id")
+    ПОЛЕ  : private IntervalProfile intervalProfile
+      аннотация : @Column(name = "publish_mqtt", nullable = false)
+    ПОЛЕ  : private Boolean publishMqtt
+      аннотация : @Column(name = "mqtt_deadband")
+    ПОЛЕ  : private Float mqttDeadband
+      аннотация : @Column(name = "mqtt_topic_override")
+    ПОЛЕ  : private String mqttTopicOverride
+      аннотация : @Column(name = "use_default_value", nullable = false)
+    ПОЛЕ  : private Boolean useDefaultValue
+      аннотация : @Column(name = "default_value", columnDefinition = "TEXT")
+    ПОЛЕ  : private String defaultValue
+      аннотация : @Enumerated(EnumType.STRING)
+      аннотация : @Column(name = "default_quality_mode", nullable = false, length = 32)
+    ПОЛЕ  : private DefaultQualityMode defaultQualityMode
+      аннотация : @Column(name = "calc_variables", columnDefinition = "TEXT")
+    ПОЛЕ  : private String calcVariables
+      аннотация : @Column(name = "description", length = 1024)   // V3: путь узла при автоимпорте
+    ПОЛЕ  : private String description
+      аннотация : @Column(nullable = false)
+    ПОЛЕ  : private Boolean enabled
+      аннотация : @Version
+    ПОЛЕ  : private Integer version
+      аннотация : @Column(name = "created_at", updatable = false)
+    ПОЛЕ  : private LocalDateTime createdAt
+      аннотация : @Column(name = "updated_at")
+    ПОЛЕ  : private LocalDateTime updatedAt
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/entity/UserAccount.java
+ПАКЕТ: package com.opcproxy.persistence.entity;
+
+КЛАСС : public class UserAccount implements Auditable
+  АННОТАЦИЯ КЛАССА: @AllArgsConstructor
+  АННОТАЦИЯ КЛАССА: @NoArgsConstructor
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @EqualsAndHashCode(onlyExplicitlyIncluded = true)
+  АННОТАЦИЯ КЛАССА: @Entity
+  АННОТАЦИЯ КЛАССА: @Table(name = "user_account")
+      аннотация : @Id
+      аннотация : @GeneratedValue(strategy = GenerationType.IDENTITY)
+      аннотация : @EqualsAndHashCode.Include
+    ПОЛЕ  : private Long id
+      аннотация : @Column(nullable = false, unique = true)
+    ПОЛЕ  : private String username
+      аннотация : @Column(name = "password_hash", nullable = false)
+    ПОЛЕ  : private String passwordHash
+      аннотация : @Enumerated(EnumType.STRING)
+      аннотация : @Column(nullable = false)
+    ПОЛЕ  : private UserRole role
+      аннотация : @Column(nullable = false)
+    ПОЛЕ  : private Boolean enabled
+      аннотация : @Column(name = "created_at", updatable = false)
+    ПОЛЕ  : private LocalDateTime createdAt
+      аннотация : @Column(name = "updated_at")
+    ПОЛЕ  : private LocalDateTime updatedAt
+      аннотация : @Column(name = "force_password_change", nullable = false)
+    ПОЛЕ  : private Boolean forcePasswordChange
+      аннотация : @PrePersist
+    МЕТОД : protected void onCreate()   # без аргументов
+      аннотация : @PreUpdate
+    МЕТОД : protected void onUpdate()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/entity/UserOpc.java
+ПАКЕТ: package com.opcproxy.persistence.entity;
+
+КЛАСС : public class UserOpc implements Auditable
+  АННОТАЦИЯ КЛАССА: @AllArgsConstructor
+  АННОТАЦИЯ КЛАССА: @NoArgsConstructor
+  АННОТАЦИЯ КЛАССА: @Data
+  АННОТАЦИЯ КЛАССА: @EqualsAndHashCode(onlyExplicitlyIncluded = true)
+  АННОТАЦИЯ КЛАССА: @Entity
+  АННОТАЦИЯ КЛАССА: @Table(name = "user_opc",
+      аннотация : @Id
+      аннотация : @EqualsAndHashCode.Include
+      аннотация : @GeneratedValue(strategy = GenerationType.IDENTITY)
+    ПОЛЕ  : private Long id
+      аннотация : @Column(nullable = false, length = 128)
+    ПОЛЕ  : private String username
+      аннотация : @Column(name = "password_encrypted", nullable = false, length = 512)
+    ПОЛЕ  : private String passwordEncrypted
+      аннотация : @Enumerated(EnumType.STRING)
+      аннотация : @Column(name = "server_type", nullable = false, length = 16)
+    ПОЛЕ  : private ServerType serverType
+      аннотация : @Column(nullable = false, length = 255)
+    ПОЛЕ  : private String domain
+      аннотация : @Column(length = 500)
+    ПОЛЕ  : private String description
+      аннотация : @Column(nullable = false)
+    ПОЛЕ  : private Boolean enabled
+      аннотация : @Version
+    ПОЛЕ  : private Integer version
+      аннотация : @Column(name = "created_by", length = 128)
+    ПОЛЕ  : private String createdBy
+      аннотация : @Column(name = "updated_by", length = 128)
+    ПОЛЕ  : private String updatedBy
+      аннотация : @Column(name = "created_at", updatable = false)
+    ПОЛЕ  : private LocalDateTime createdAt
+      аннотация : @Column(name = "updated_at")
+    ПОЛЕ  : private LocalDateTime updatedAt
+      аннотация : @PrePersist
+    МЕТОД : protected void onCreate()   # без аргументов
+      аннотация : @PreUpdate
+    МЕТОД : protected void onUpdate()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/enums/DataType.java
+ПАКЕТ: package com.opcproxy.persistence.enums;
+
+КЛАСС : public enum DataType
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/enums/DefaultQualityMode.java
+ПАКЕТ: package com.opcproxy.persistence.enums;
+
+КЛАСС : public enum DefaultQualityMode
+    КОНСТАНТА ENUM : KEEP_ORIGINAL
+    КОНСТАНТА ENUM : FORCE_GOOD
+    КОНСТАНТА ENUM : UNCERTAIN_SUBSTITUTED
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/enums/ReadMode.java
+ПАКЕТ: package com.opcproxy.persistence.enums;
+
+КЛАСС : public enum ReadMode
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/enums/ServerType.java
+ПАКЕТ: package com.opcproxy.persistence.enums;
+
+КЛАСС : public enum ServerType { OPC_DA, OPC_UA }
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/enums/SourceType.java
+ПАКЕТ: package com.opcproxy.persistence.enums;
+
+КЛАСС : public enum SourceType
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/enums/UserRole.java
+ПАКЕТ: package com.opcproxy.persistence.enums;
+
+КЛАСС : public enum UserRole
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/repository/AuditLogRepository.java
+ПАКЕТ: package com.opcproxy.persistence.repository;
+
+КЛАСС : public interface AuditLogRepository extends JpaRepository<AuditLog, Long>, JpaSpecificationExecutor<AuditLog>
+  АННОТАЦИЯ КЛАССА: @Repository
+      аннотация : @org.springframework.data.jpa.repository.Query("select distinct a.action from AuditLog a order by a.action")
+    МЕТОД : java.util.List<String> findDistinctActions()   # без аргументов
+      аннотация : @org.springframework.data.jpa.repository.Query("select distinct a.entityType from AuditLog a order by a.entityType")
+    МЕТОД : java.util.List<String> findDistinctEntityTypes()   # без аргументов
+      аннотация : @org.springframework.data.jpa.repository.Query("select distinct a.actor from AuditLog a order by a.actor")
+    МЕТОД : java.util.List<String> findDistinctActors()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/repository/IntervalProfileRepository.java
+ПАКЕТ: package com.opcproxy.persistence.repository;
+
+КЛАСС : public interface IntervalProfileRepository extends JpaRepository<IntervalProfile, Long>
+  АННОТАЦИЯ КЛАССА: @Repository
+    МЕТОД : Optional<IntervalProfile> findByName(String name)   # аргументов: 1
+    МЕТОД : boolean existsByName(String name)   # аргументов: 1
+    МЕТОД : boolean existsByUaSamplingIntervalMs(Integer uaSamplingIntervalMs)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/repository/OpcDaConnectionRepository.java
+ПАКЕТ: package com.opcproxy.persistence.repository;
+
+КЛАСС : public interface OpcDaConnectionRepository extends JpaRepository<OpcDaConnection, Long>
+  АННОТАЦИЯ КЛАССА: @Repository
+    МЕТОД : Optional<OpcDaConnection> findByName(String name)   # аргументов: 1
+    МЕТОД : boolean existsByName(String name)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/repository/OpcDaConnectionUserOpcRepository.java
+ПАКЕТ: package com.opcproxy.persistence.repository;
+
+КЛАСС : public interface OpcDaConnectionUserOpcRepository
+  АННОТАЦИЯ КЛАССА: @Repository
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/repository/SystemSettingRepository.java
+ПАКЕТ: package com.opcproxy.persistence.repository;
+
+КЛАСС : public interface SystemSettingRepository extends JpaRepository<SystemSetting, String>
+  АННОТАЦИЯ КЛАССА: @Repository
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/repository/TagRepository.java
+ПАКЕТ: package com.opcproxy.persistence.repository;
+
+КЛАСС : public interface TagRepository extends JpaRepository<Tag, Long>,
+  АННОТАЦИЯ КЛАССА: @Repository
+
+КЛАСС : interface MqttConf
+  АННОТАЦИЯ КЛАССА: @Query("select t from Tag t")
+  АННОТАЦИЯ КЛАССА: @EntityGraph(attributePaths = {"connection", "intervalProfile"})
+  АННОТАЦИЯ КЛАССА: @EntityGraph(attributePaths = {"connection", "intervalProfile"})
+  АННОТАЦИЯ КЛАССА: @EntityGraph(attributePaths = {"connection", "intervalProfile"})
+  АННОТАЦИЯ КЛАССА: @EntityGraph(attributePaths = {"connection", "intervalProfile"})
+  АННОТАЦИЯ КЛАССА: @EntityGraph(attributePaths = {"connection", "intervalProfile"})
+  АННОТАЦИЯ КЛАССА: @Query("SELECT t FROM Tag t WHERE t.enabled = true")
+  АННОТАЦИЯ КЛАССА: @EntityGraph(attributePaths = {"connection", "intervalProfile"})
+  АННОТАЦИЯ КЛАССА: @Query("SELECT DISTINCT t FROM Tag t LEFT JOIN FETCH t.connection WHERE t.enabled = true")
+  АННОТАЦИЯ КЛАССА: @Query("select (count(t) > 0) from Tag t where t.intervalProfile.id = ?1")
+  АННОТАЦИЯ КЛАССА: @EntityGraph(attributePaths = {"connection", "intervalProfile"})
+  АННОТАЦИЯ КЛАССА: @EntityGraph(attributePaths = {"connection"})
+  АННОТАЦИЯ КЛАССА: @Query("""
+  АННОТАЦИЯ КЛАССА: @EntityGraph(attributePaths = {"connection"})
+  АННОТАЦИЯ КЛАССА: @Query("""
+  АННОТАЦИЯ КЛАССА: @Query("""
+    МЕТОД : Long getId()   # без аргументов
+    МЕТОД : String getName()   # без аргументов
+    МЕТОД : Float getMqttDeadband()   # без аргументов
+    МЕТОД : String getMqttTopicOverride()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/repository/UserAccountRepository.java
+ПАКЕТ: package com.opcproxy.persistence.repository;
+
+КЛАСС : public interface UserAccountRepository extends JpaRepository<UserAccount, Long>
+  АННОТАЦИЯ КЛАССА: @Repository
+    МЕТОД : Optional<UserAccount> findByUsername(String username)   # аргументов: 1
+      аннотация : @Query("select (count(u) > 0) from UserAccount u where u.username = ?1")
+    МЕТОД : boolean existsByUsername(String username)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/persistence/repository/UserOpcRepository.java
+ПАКЕТ: package com.opcproxy.persistence.repository;
+
+КЛАСС : public interface UserOpcRepository extends JpaRepository<UserOpc, Long>
+  АННОТАЦИЯ КЛАССА: @Repository
+    МЕТОД : Optional<UserOpc> findByUsernameAndDomainAndServerType( String username, String domain, ServerType type)   # аргументов: 3
+    МЕТОД : boolean existsByUsernameAndDomainAndServerType( String username, String domain, ServerType type)   # аргументов: 3
+    МЕТОД : List<UserOpc> findAllByServerTypeAndEnabled(ServerType type, Boolean enabled)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/rest/CsvApiController.java
+ПАКЕТ: package com.opcproxy.rest;
+
+КЛАСС : public class CsvApiController
+  АННОТАЦИЯ КЛАССА: @Tag(name = "CSV", description = "Импорт/экспорт тегов (ТЗ §5.7, §5.9)")
+  АННОТАЦИЯ КЛАССА: @RestController
+  АННОТАЦИЯ КЛАССА: @RequestMapping("/api/v1")
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final CsvTagService csvTagService
+      аннотация : @Operation(summary = "Экспорт всех тегов в CSV")
+      аннотация : @GetMapping(value = "/export/csv", produces = "text/csv;charset=UTF-8")
+    МЕТОД : public ResponseEntity<byte[]> exportCsv() throws Exception   # без аргументов
+      аннотация : @Operation(summary = "Скачать шаблон CSV")
+      аннотация : @GetMapping(value = "/export/template", produces = "text/csv;charset=UTF-8")
+    МЕТОД : public ResponseEntity<byte[]> template() throws Exception   # без аргументов
+      аннотация : @Operation(summary = "Импорт CSV (multipart; mode=merge|replace)")
+      аннотация : @PostMapping(value = "/import/csv", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    МЕТОД : public ImportResultDto importCsv(@RequestParam("") MultipartFile file, @RequestParam(defaultValue = "") String mode) throws Exception   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/rest/GatewayApiController.java
+ПАКЕТ: package com.opcproxy.rest;
+
+КЛАСС : public class GatewayApiController
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @io.swagger.v3.oas.annotations.tags.Tag(                          // <-- FQ-имя аннотации
+  АННОТАЦИЯ КЛАССА: @RestController
+  АННОТАЦИЯ КЛАССА: @RequestMapping("/api/v1")
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private static final DateTimeFormatter TS_FMT
+    ПОЛЕ  : private final ConnectionService connectionService
+    ПОЛЕ  : private final IntervalProfileService profileService
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private final OpcUaServerManager opcUaServerManager
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+      аннотация : @Operation(summary = "Сводный статус шлюза")
+      аннотация : @GetMapping("/status")
+    МЕТОД : public StatusDto status()   # без аргументов
+      аннотация : @Operation(summary = "Браузинг тегов OPC DA (плоский список с кэшированием 60с, ТЗ §5.2.6, §5.9.3)")
+      аннотация : @GetMapping("/connections/{id}/browse")
+    МЕТОД : public ResponseEntity<List<BrowseNodeDto>> browse(@PathVariable Long id)   # аргументов: 1
+      аннотация : @Operation(summary = "Теги (пагинация); /tags без параметров — deprecated при >1000 тегов")
+      аннотация : @GetMapping("/tags/page")
+    МЕТОД : public RestDtos.TagPageDto tagsPaged(@RequestParam(required = false) String connection, @RequestParam(defaultValue = "") int page, @RequestParam(defaultValue = "") int size)   # аргументов: 3
+      аннотация : @Operation(summary = "Список подключений со статусами")
+      аннотация : @GetMapping("/connections")
+    МЕТОД : public List<ConnectionDto> connections()   # без аргументов
+      аннотация : @Operation(summary = "Подключение по id")
+      аннотация : @GetMapping("/connections/{id}")
+    МЕТОД : public ConnectionDto connection(@PathVariable Long id)   # аргументов: 1
+      аннотация : @Operation(summary = "Создать подключение (пароль шифруется автоматически)")
+      аннотация : @PostMapping("/connections")
+    МЕТОД : public ResponseEntity<ConnectionDto> createConnection(@RequestBody ConnectionCreateRequest req)   # аргументов: 1
+      аннотация : @Operation(summary = "Изменить подключение",
+      аннотация : @PutMapping("/connections/{id}")
+    МЕТОД : public ConnectionDto updateConnection(@PathVariable Long id, @RequestBody ConnectionCreateRequest req)   # аргументов: 2
+      аннотация : @Operation(summary = "Удалить подключение")
+      аннотация : @DeleteMapping("/connections/{id}")
+      аннотация : @ResponseStatus(HttpStatus.NO_CONTENT)
+    МЕТОД : public void deleteConnection(@PathVariable Long id)   # аргументов: 1
+      аннотация : @Operation(summary = "Переподключить")
+      аннотация : @PostMapping("/connections/{id}/reconnect")
+    МЕТОД : public ConnectionDto reconnect(@PathVariable Long id)   # аргументов: 1
+      аннотация : @Operation(summary = "Список тегов с живыми значениями")
+      аннотация : @GetMapping("/tags")
+    МЕТОД : public List<TagDto> tags(@RequestParam(required = false) String connection)   # аргументов: 1
+      аннотация : @Operation(summary = "Тег по id")
+      аннотация : @GetMapping("/tags/{id}")
+    МЕТОД : public TagDto tag(@PathVariable Long id)   # аргументов: 1
+      аннотация : @Operation(summary = "Включить/выключить тег")
+      аннотация : @PostMapping("/tags/{id}/enabled")
+    МЕТОД : public TagDto setTagEnabled(@PathVariable Long id, @RequestParam boolean value)   # аргументов: 2
+      аннотация : @Operation(summary = "Профили интервалов OPC UA")
+      аннотация : @GetMapping("/interval-profiles")          // итоговый URL: /api/v1/interval-profiles ✅
+    МЕТОД : public List<IntervalProfile> profiles()   # без аргументов
+    МЕТОД : private void applyToEntity(OpcDaConnection c, ConnectionCreateRequest req)   # аргументов: 2
+    МЕТОД : private TagDto toDto(Tag t)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/rest/GlobalExceptionHandler.java
+ПАКЕТ: package com.opcproxy.rest;
+
+КЛАСС : public class GlobalExceptionHandler
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @RestControllerAdvice(basePackages = "com.opcproxy.rest")
+      аннотация : @ExceptionHandler(IllegalArgumentException.class)
+    МЕТОД : public ProblemDetail badRequest(IllegalArgumentException e)   # аргументов: 1
+      аннотация : @ExceptionHandler(java.util.NoSuchElementException.class)
+    МЕТОД : public ProblemDetail notFound(java.util.NoSuchElementException e)   # аргументов: 1
+      аннотация : @ExceptionHandler(IllegalStateException.class)
+    МЕТОД : public ProblemDetail conflict(IllegalStateException e)   # аргументов: 1
+      аннотация : @ExceptionHandler(Exception.class)
+    МЕТОД : public ProblemDetail internal(Exception e)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/rest/MaintenanceApiController.java
+ПАКЕТ: package com.opcproxy.rest;
+
+КЛАСС : public class MaintenanceApiController
+  АННОТАЦИЯ КЛАССА: @RestController
+  АННОТАЦИЯ КЛАССА: @RequestMapping("/api/v1/maintenance")
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+  АННОТАЦИЯ КЛАССА: @RolesAllowed("ADMIN")
+    ПОЛЕ  : private final AppRestartService restartService
+      аннотация : @PostMapping("/restart")
+    МЕТОД : public Map<String, String> restart()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/rest/MqttApiController.java
+ПАКЕТ: package com.opcproxy.rest;
+
+КЛАСС : public class MqttApiController
+  АННОТАЦИЯ КЛАССА: @Tag(name = "MQTT API", description = "Мониторинг и управление MQTT")
+  АННОТАЦИЯ КЛАССА: @RestController
+  АННОТАЦИЯ КЛАССА: @RequestMapping("/api/v1/mqtt")
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final MqttPublisherService mqttPublisherService
+    ПОЛЕ  : private final MqttMetrics mqttMetrics
+      аннотация : @Operation(summary = "Получить текущий статус и статистику MQTT")
+      аннотация : @GetMapping("/status")
+    МЕТОД : public Map<String, Object> getStatus()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/rest/SettingsApiController.java
+ПАКЕТ: package com.opcproxy.rest;
+
+КЛАСС : public class SettingsApiController
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @io.swagger.v3.oas.annotations.tags.Tag(name = "Settings API",
+  АННОТАЦИЯ КЛАССА: @RestController
+  АННОТАЦИЯ КЛАССА: @RequestMapping("/api/v1/settings")
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+  АННОТАЦИЯ КЛАССА: @RolesAllowed("ADMIN")
+    ПОЛЕ  : private static final Set<String> SECRET_KEYS
+    ПОЛЕ  : private final SettingsService settingsService
+      аннотация : @Operation(summary = "Получить настройки секции (секреты замаскированы)")
+      аннотация : @GetMapping("/{section}")
+    МЕТОД : public ResponseEntity<Map<String, String>> getSettings(@PathVariable String section)   # аргументов: 1
+      аннотация : @Operation(summary = "Сохранить настройки секции (секретные ключи запрещены)")
+      аннотация : @PutMapping("/{section}")
+    МЕТОД : public ResponseEntity<Void> saveSettings(@PathVariable String section, @RequestBody Map<String, String> settings)   # аргументов: 2
+      аннотация : @Operation(summary = "Удалить настройку (секретные ключи запрещены)")
+      аннотация : @DeleteMapping("/{section}/{key}")
+    МЕТОД : public ResponseEntity<Void> deleteSetting(@PathVariable String section, @PathVariable String key)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/rest/dto/RestDtos.java
+ПАКЕТ: package com.opcproxy.rest.dto;
+
+КЛАСС : public final class RestDtos
+    МЕТОД : private RestDtos() {}   # без аргументов
+
+КЛАСС : public record TagPageDto(List<TagDto> items, int page, int totalPages, long totalElements) {}
+
+КЛАСС : public record ConnectionDto(Long id, String name, String host, String progIdOrClsid,
+    ПОЛЕ  : String username, String domain, boolean enabled
+
+КЛАСС : public record ConnectionCreateRequest(String name, String host, String progIdOrClsid,
+    ПОЛЕ  : String username, String password, String domain
+
+КЛАСС : public record TagDto(Long id, String name, String sourceType, String connectionName,
+    ПОЛЕ  : String sourceItemId, String expression, String dataType
+
+КЛАСС : public record StatusDto(int connectionsTotal, int connectionsConnected,
+
+КЛАСС : public record ImportResultDto(int total, int created, int updated, int errors) {}
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/security/CertificateGenerator.java
+ПАКЕТ: package com.opcproxy.security;
+
+КЛАСС : public final class CertificateGenerator
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private static final int APPLICATION_TYPE_SERVER
+    МЕТОД : private CertificateGenerator() {}   # без аргументов
+    МЕТОД : public static KeyPairAndCertificate generate( String cn, String organization, String applicationUri, String hostname, String ipAddress, int validityDays, int keySize ) throws Exception   # аргументов: 7
+    МЕТОД : public static void saveCertificateDer(X509Certificate certificate, File file) throws Exception   # аргументов: 2
+    МЕТОД : public static void saveKeyStorePfx(KeyPair keyPair, X509Certificate certificate, File file, String password) throws Exception   # аргументов: 4
+
+КЛАСС : public record KeyPairAndCertificate(KeyPair keyPair, X509Certificate certificate) {}
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/security/CertificateService.java
+ПАКЕТ: package com.opcproxy.security;
+
+КЛАСС : public class CertificateService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final SystemSettingRepository settingRepository
+    ПОЛЕ  : private final AuditService auditService
+    ПОЛЕ  : private final UaCertificateManager uaCertificateManager
+    ПОЛЕ  : public static final String DEFAULT_ACTIVE
+      аннотация : @Getter
+      аннотация : @Value("${app.opcua.pki-dir:pki}")
+    ПОЛЕ  : private String pkiDir
+      аннотация : @Value("${app.opcua.application-uri:urn:opcproxy:ua:application}")
+    ПОЛЕ  : private String applicationUri
+      аннотация : @Value("${app.opcua.hostname:localhost}")
+    ПОЛЕ  : private String hostname
+      аннотация : @Value("${app.opcua.keystore-password:changeit}")
+    ПОЛЕ  : private String keystorePassword
+
+КЛАСС : public record CertificateInfo(
+    ПОЛЕ  : String fileName
+    ПОЛЕ  : String cn
+    ПОЛЕ  : String subject
+    ПОЛЕ  : String issuer
+    ПОЛЕ  : LocalDate validFrom
+    ПОЛЕ  : LocalDate validTo
+    ПОЛЕ  : String keyAlgorithm
+    ПОЛЕ  : int keySize
+    ПОЛЕ  : List<String> sans
+    ПОЛЕ  : boolean isExpired
+    ПОЛЕ  : boolean expiresSoon
+    МЕТОД : public List<CertificateInfo> getCertificates(String folder)   # аргументов: 1
+    МЕТОД : public List<CertificateInfo> getOwnCertificates()   # без аргументов
+    МЕТОД : public List<CertificateInfo> getTrustedCertificates()   # без аргументов
+    МЕТОД : public List<CertificateInfo> getRejectedCertificates()   # без аргументов
+    МЕТОД : private CertificateInfo parseCertificate(Path file)   # аргументов: 1
+    МЕТОД : private String extractCN(String subject)   # аргументов: 1
+    МЕТОД : private List<String> extractSANs(X509Certificate cert)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public CertificateInfo uploadCertificate(String fileName, byte[] content, String folder) throws Exception   # аргументов: 3
+    МЕТОД : private String currentActor()   # без аргументов
+      аннотация : @Transactional
+    МЕТОД : public void deleteCertificate(String folder, String fileName) throws Exception   # аргументов: 2
+    МЕТОД : public String getActiveCertificateFileName()   # без аргументов
+    МЕТОД : public java.util.Optional<String> getActiveOwnFileName()   # без аргументов
+      аннотация : @Transactional
+    МЕТОД : public void setActiveOwnCertificate(String fileNameInOwn)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public void resetActiveToDefault()   # без аргументов
+    МЕТОД : private void saveActivePath(String relPath, String humanReadable)   # аргументов: 2
+      аннотация : @Transactional
+    МЕТОД : public void acceptCertificate(String fileName) throws Exception   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public CertificateInfo createSelfSignedCertificate() throws Exception   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/security/CustomUserDetailsService.java
+ПАКЕТ: package com.opcproxy.security;
+
+КЛАСС : public class CustomUserDetailsService implements UserDetailsService
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+  АННОТАЦИЯ КЛАССА: @Primary
+    ПОЛЕ  : private final UserAccountRepository userRepository
+      аннотация : @Override
+    МЕТОД : public UserDetails loadUserByUsername(String username) throws UsernameNotFoundException   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/security/PasswordCipher.java
+ПАКЕТ: package com.opcproxy.security;
+
+КЛАСС : public class PasswordCipher
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : public static final String PREFIX
+    ПОЛЕ  : public static final String SUFFIX
+    ПОЛЕ  : private final StringEncryptor encryptor
+    МЕТОД : public String encrypt(String plain)   # аргументов: 1
+    МЕТОД : public String decrypt(String stored)   # аргументов: 1
+    МЕТОД : public boolean isEncrypted(String stored)   # аргументов: 1
+    МЕТОД : public String mask(String stored)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/security/PasswordMigrationRunner.java
+ПАКЕТ: package com.opcproxy.security;
+
+КЛАСС : public class PasswordMigrationRunner implements ApplicationRunner
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final OpcDaConnectionRepository repository
+    ПОЛЕ  : private final PasswordCipher cipher
+      аннотация : @Override
+      аннотация : @Transactional
+    МЕТОД : public void run(ApplicationArguments args)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/security/UserSeeder.java
+ПАКЕТ: package com.opcproxy.security;
+
+КЛАСС : public class UserSeeder
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Component
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final UserAccountRepository userRepository
+    ПОЛЕ  : private final PasswordEncoder passwordEncoder
+      аннотация : @EventListener(ApplicationReadyEvent.class)
+      аннотация : @Transactional
+    МЕТОД : public void seedDefaultAdmin()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/tags/TagRegistry.java
+ПАКЕТ: package com.opcproxy.tags;
+
+КЛАСС : public class TagRegistry
+  АННОТАЦИЯ КЛАССА: @Component
+    ПОЛЕ  : private static final Logger log
+    ПОЛЕ  : public static final String STATUS_SUFFIX
+    ПОЛЕ  : private final ApplicationEventPublisher eventPublisher
+    ПОЛЕ  : private final TagRepository tagRepository
+    ПОЛЕ  : private final Map<Long, TagValue> tagValues
+    ПОЛЕ  : private final Map<String, TagValue> tagValuesByName
+    ПОЛЕ  : private final Map<Long, Tag> tagConfigCache
+    МЕТОД : public TagRegistry(ApplicationEventPublisher eventPublisher, TagRepository tagRepository)   # аргументов: 2
+    ПОЛЕ  : private volatile boolean initialized
+      аннотация : @EventListener(ApplicationReadyEvent.class)
+    МЕТОД : public void init()   # без аргументов
+    МЕТОД : private boolean shouldApplyDefaultValue(String quality)   # аргументов: 1
+    МЕТОД : public void updateTagValue(Long tagId, Object value, String quality, Instant timestamp)   # аргументов: 4
+    МЕТОД : private boolean isBadOrUncertain(String quality)   # аргументов: 1
+    МЕТОД : private String applyQualityMode(com.opcproxy.persistence.enums.DefaultQualityMode mode, String original)   # аргументов: 2
+    МЕТОД : private Object parseDefaultValue(String raw, DataType type)   # аргументов: 2
+      аннотация : @TransactionalEventListener(
+    ПОЛЕ  : phase
+    МЕТОД : public void onTagConfigChanged(com.opcproxy.opcda.async.TagConfigChangedEvent e)   # аргументов: 1
+    МЕТОД : private void updateStatusTag(Long parentId, TagValue parent, Instant timestamp)   # аргументов: 3
+    МЕТОД : public void registerTag(Tag tag)   # аргументов: 1
+    МЕТОД : public void unregisterTag(Long tagId)   # аргументов: 1
+    МЕТОД : public Optional<TagValue> getTagValue(Long tagId)   # аргументов: 1
+    МЕТОД : public Optional<TagValue> getTagValueByName(String tagName)   # аргументов: 1
+    МЕТОД : public Map<Long, TagValue> getAllTagValues()   # без аргументов
+    МЕТОД : public java.util.Set<String> getAllTagNames()   # без аргументов
+    МЕТОД : public static boolean isStatusTag(String name)   # аргументов: 1
+    МЕТОД : public static String parentNameOf(String statusName)   # аргументов: 1
+
+КЛАСС : public static class TagValue
+  АННОТАЦИЯ КЛАССА: @Data
+    ПОЛЕ  : private final String name
+    ПОЛЕ  : private volatile Object value
+    ПОЛЕ  : private volatile String quality
+    ПОЛЕ  : private volatile Instant timestamp
+    МЕТОД : public TagValue(String name) { this.name = name; }   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/tags/TagValueUpdatedEvent.java
+ПАКЕТ: package com.opcproxy.tags;
+
+КЛАСС : public class TagValueUpdatedEvent extends ApplicationEvent
+  АННОТАЦИЯ КЛАССА: @Getter
+    ПОЛЕ  : private final Long tagId
+    ПОЛЕ  : private final Object value
+    ПОЛЕ  : private final String quality
+    ПОЛЕ  : private final Instant sourceTimestamp
+    ПОЛЕ  : private final String tagName
+    МЕТОД : public TagValueUpdatedEvent(Object source, Long tagId, Object value, String quality, Instant sourceTimestamp)   # аргументов: 5
+    МЕТОД : public TagValueUpdatedEvent(Object source, Long tagId, Object value, String quality, Instant sourceTimestamp, String tagName)   # аргументов: 6
+    МЕТОД : public Instant getEventTimestamp()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/MainLayout.java
+ПАКЕТ: package com.opcproxy.ui;
+
+КЛАСС : public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterObserver
+  АННОТАЦИЯ КЛАССА: @Layout
+  АННОТАЦИЯ КЛАССА: @PermitAll
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private final UserService userService
+    МЕТОД : public MainLayout(UserService userService)   # аргументов: 1
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createDrawer()   # без аргументов
+      аннотация : @Override
+    МЕТОД : public void beforeEnter(BeforeEnterEvent event)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/UiPollRegistry.java
+ПАКЕТ: package com.opcproxy.ui;
+
+КЛАСС : public final class UiPollRegistry
+    ПОЛЕ  : private static final Map<UI, AtomicInteger> COUNTERS
+    МЕТОД : private UiPollRegistry() {}   # без аргументов
+    МЕТОД : public static void acquire(UI ui, int intervalMs)   # аргументов: 2
+    МЕТОД : public static void release(UI ui)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/BrowseService.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class BrowseService
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+    МЕТОД : public List<BrowseNodeDto> getNodes(Long connectionId, BrowseNodeDto parent)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/ConnectionService.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class ConnectionService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    ПОЛЕ  : private final ApplicationEventPublisher eventPublisher
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final OpcDaConnectionUserOpcRepository bindingRepository
+    МЕТОД : public List<OpcDaConnection> findAll()   # без аргументов
+    МЕТОД : public Optional<OpcDaConnection> findById(Long id)   # аргументов: 1
+    МЕТОД : public boolean existsByName(String name)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public OpcDaConnection save(OpcDaConnection connection)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public OpcDaConnection saveWithBinding(OpcDaConnection connection, UserOpc userOpc)   # аргументов: 2
+      аннотация : @Transactional
+    МЕТОД : public void delete(Long id)   # аргументов: 1
+    МЕТОД : public void reconnect(Long id)   # аргументов: 1
+    МЕТОД : public ConnectionState getStatus(Long id)   # аргументов: 1
+    МЕТОД : public int getErrorCount(Long id)   # аргументов: 1
+    МЕТОД : public java.util.Optional<OpcDaConnectionUserOpc> findUserBinding(Long connectionId)   # аргументов: 1
+    МЕТОД : public String uniqueConnectionName(String base)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public OpcDaConnection copyServer(Long sourceId, boolean withTags)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/ConnectionStatusBroadcaster.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class ConnectionStatusBroadcaster
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+    МЕТОД : public Runnable subscribe(Consumer<ConnectionStateChangedEvent> listener)   # аргументов: 1
+      аннотация : @EventListener
+    МЕТОД : public void onStateChanged(ConnectionStateChangedEvent event)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/DashboardService.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class DashboardService
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+    ПОЛЕ  : private final OpcUaServerManager opcUaServerManager
+    ПОЛЕ  : private final TagRepository tagRepository
+    ПОЛЕ  : private final TagRegistry tagRegistry
+
+КЛАСС : public record ConnectionStatusDto(
+    ПОЛЕ  : Long id
+    ПОЛЕ  : String name
+    ПОЛЕ  : String host
+    ПОЛЕ  : String state
+    МЕТОД : public List<ConnectionStatusDto> getConnectionStatuses()   # без аргументов
+
+КЛАСС : public record TagStatsDto(
+    ПОЛЕ  : long total
+    ПОЛЕ  : long good
+    ПОЛЕ  : long bad
+    МЕТОД : public TagStatsDto getTagStats()   # без аргументов
+    МЕТОД : public boolean isOpcUaServerRunning()   # без аргументов
+    МЕТОД : public int getOpcUaServerPort()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/IntervalProfileService.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class IntervalProfileService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final IntervalProfileRepository repository
+    ПОЛЕ  : private final TagRepository tagRepository
+      аннотация : @EventListener(ApplicationReadyEvent.class)   // PostConstruct может отработать раньше Flyway — берём ready-событие
+      аннотация : @Transactional
+    МЕТОД : public void seedDefaults()   # без аргументов
+    МЕТОД : private void createIfAbsent(String name, int samplingMs, String desc)   # аргументов: 3
+    МЕТОД : public List<IntervalProfile> findAll()   # без аргументов
+    МЕТОД : public IntervalProfile findById(Long id)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public IntervalProfile save(IntervalProfile p)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public void delete(Long id)   # аргументов: 1
+    МЕТОД : private void validate(IntervalProfile p)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/SettingsService.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class SettingsService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final SystemSettingRepository repository
+    МЕТОД : public Map<String, String> getSettings(String section)   # аргументов: 1
+    МЕТОД : public Optional<String> getSetting(String key)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public void saveSettings(String section, Map<String, String> settings)   # аргументов: 2
+      аннотация : @Transactional
+    МЕТОД : public void deleteSetting(String key)   # аргументов: 1
+    МЕТОД : public Map<String, String> getOpcUaSettings()   # без аргументов
+    МЕТОД : public Map<String, String> getMqttSettings()   # без аргументов
+    МЕТОД : public Map<String, String> getOpcDaSettings()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/TagConfigBroadcaster.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class TagConfigBroadcaster
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+    ПОЛЕ  : private final Map<UUID, Consumer<TagConfigChangedEvent>> listeners
+    МЕТОД : public Runnable subscribe(Consumer<TagConfigChangedEvent> listener)   # аргументов: 1
+      аннотация : @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    МЕТОД : public void onTagConfigChanged(TagConfigChangedEvent event)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/TagService.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class TagService
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final TagRepository tagRepository
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private final SpelCalcEngine calcEngine
+    ПОЛЕ  : private final ApplicationEventPublisher eventPublisher
+    МЕТОД : public List<Tag> findAll()   # без аргументов
+    МЕТОД : public Optional<Tag> findById(Long id)   # аргументов: 1
+    МЕТОД : public boolean existsByName(String name)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public Tag save(Tag tag)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public List<Tag> saveAll(List<Tag> tags)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public void delete(Long id)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public int deleteAll()   # без аргументов
+      аннотация : @Transactional
+    МЕТОД : public void setEnabled(Long id, boolean enabled)   # аргументов: 2
+      аннотация : @Transactional
+    МЕТОД : public int setEnabledByConnection(Long connectionId, boolean enabled)   # аргументов: 2
+      аннотация : @Transactional
+    МЕТОД : public int setEnabledMany(Collection<Long> ids, boolean enabled)   # аргументов: 2
+    МЕТОД : private int applyEnabledBulk(List<Tag> tags, boolean enabled, Long connIdForEvent)   # аргументов: 3
+    МЕТОД : public String uniqueTagName(String base)   # аргументов: 1
+    МЕТОД : private boolean applyEnabled(Tag tag, boolean enabled)   # аргументов: 2
+    МЕТОД : public String copyTagName(String base)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public Tag copyTag(Long tagId)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public int deleteByConnection(Long connectionId)   # аргументов: 1
+      аннотация : @Transactional(readOnly = true)
+    МЕТОД : public Page<Tag> findPage(String connectionName, Pageable pageable)   # аргументов: 2
+    МЕТОД : public List<String> findAllNames()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/UserOpcService.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class UserOpcService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final UserOpcRepository repository
+    ПОЛЕ  : private final OpcDaConnectionUserOpcRepository bindingRepository
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    ПОЛЕ  : private final ApplicationEventPublisher eventPublisher
+    МЕТОД : public List<UserOpc> findAll() { return repository.findAll(); }   # без аргументов
+    МЕТОД : public List<UserOpc> findAllEnabledByType(ServerType type)   # аргументов: 1
+    МЕТОД : public java.util.Optional<UserOpc> findById(Long id) { return repository.findById(id); }   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public UserOpc save(UserOpc user, String rawPasswordPlain)   # аргументов: 2
+    МЕТОД : public boolean verifyCredentials(String username, String domain, ServerType type, String plainPassword)   # аргументов: 4
+      аннотация : @Transactional
+    МЕТОД : public void delete(Long id)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public void setEnabled(Long id, boolean enabled)   # аргументов: 2
+    МЕТОД : private String currentActor()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/services/UserService.java
+ПАКЕТ: package com.opcproxy.ui.services;
+
+КЛАСС : public class UserService
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @Service
+  АННОТАЦИЯ КЛАССА: @RequiredArgsConstructor
+    ПОЛЕ  : private final UserAccountRepository userRepository
+    ПОЛЕ  : private final PasswordEncoder passwordEncoder
+    МЕТОД : public List<UserAccount> findAll()   # без аргументов
+    МЕТОД : public Optional<UserAccount> findById(Long id)   # аргументов: 1
+    МЕТОД : public Optional<UserAccount> findByUsername(String username)   # аргументов: 1
+    МЕТОД : public boolean existsByUsername(String username)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public UserAccount save(UserAccount user, String rawPassword)   # аргументов: 2
+    МЕТОД : public boolean needsPasswordChange(String username)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public void delete(Long id)   # аргументов: 1
+      аннотация : @Transactional
+    МЕТОД : public void setEnabled(Long id, boolean enabled)   # аргументов: 2
+      аннотация : @Transactional
+    МЕТОД : public void changePassword(String username, String oldPassword, String newPassword)   # аргументов: 3
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/AuditView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class AuditView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @PageTitle("Audit")
+  АННОТАЦИЯ КЛАССА: @Route(value = "audit", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @RolesAllowed("ADMIN")
+    МЕТОД : DateTimeFormatter.ofPattern("")   # аргументов: 1
+    ПОЛЕ  : private final AuditService auditService
+    ПОЛЕ  : private final ComboBox<String> entityTypeBox
+    ПОЛЕ  : private final ComboBox<String> actionBox
+    ПОЛЕ  : private final ComboBox<String> actorBox
+    ПОЛЕ  : private final DatePicker fromDate
+    ПОЛЕ  : private final DatePicker toDate
+    ПОЛЕ  : private final Span totalLabel
+    ПОЛЕ  : private final Grid<AuditLog> grid
+    ПОЛЕ  : private final DataProvider<AuditLog, Void> provider
+    МЕТОД : public AuditView(AuditService auditService)   # аргументов: 1
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createFilters()   # без аргументов
+    МЕТОД : private void createGrid()   # без аргументов
+    МЕТОД : private Button detailsButton(AuditLog a)   # аргументов: 1
+    МЕТОД : private void openDetails(AuditLog a)   # аргументов: 1
+    МЕТОД : private VerticalLayout labeled(String caption, String value)   # аргументов: 2
+    МЕТОД : private void loadFilterDictionaries()   # без аргументов
+    МЕТОД : private void updateTotal()   # без аргументов
+    МЕТОД : private String entityType() { return trimToNull(entityTypeBox.getValue()); }   # без аргументов
+    МЕТОД : private String action() { return trimToNull(actionBox.getValue()); }   # без аргументов
+    МЕТОД : private String actor() { return trimToNull(actorBox.getValue()); }   # без аргументов
+    МЕТОД : private LocalDateTime fromTs()   # без аргументов
+    МЕТОД : private LocalDateTime toTs()   # без аргументов
+    МЕТОД : private static String trimToNull(String v)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/AutoImportDialog.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class AutoImportDialog extends Dialog
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private static final int BATCH
+    ПОЛЕ  : private static final int TYPE_BATCH
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+    ПОЛЕ  : private final OpcDaExecutorService executor
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final OpcDaConnection connection
+    ПОЛЕ  : private final Runnable onDone
+    ПОЛЕ  : private final TreeGrid<BrowseItem> treeGrid
+    ПОЛЕ  : private final ProgressBar progressBar
+    ПОЛЕ  : private final Span progressLabel
+    ПОЛЕ  : private final Span statusLine
+    ПОЛЕ  : private final Button retryButton
+    ПОЛЕ  : private final Button importButton
+    ПОЛЕ  : private final Button cancelButton
+    ПОЛЕ  : private final RadioButtonGroup<String> mode
+    ПОЛЕ  : private final Map<String, List<BrowseItem>> childrenByPath
+    ПОЛЕ  : private List<BrowseItem> rootItems
+    ПОЛЕ  : private int totalLeaves
+    ПОЛЕ  : private final AtomicBoolean cancelled
+    ПОЛЕ  : private volatile boolean timerRunning
+    МЕТОД : public AutoImportDialog(OpcDaConnectionManager connectionManager, OpcDaExecutorService executor, TagService tagService, OpcDaConnection connection, Runnable onDone)   # аргументов: 5
+
+КЛАСС : record BrowseItem(String path, String name, String itemId,
+    МЕТОД : private void buildContent()   # без аргументов
+    МЕТОД : private void updateImportButton()   # без аргументов
+    МЕТОД : private void startBrowse()   # без аргументов
+    МЕТОД : private void onBrowseDone(List<BrowseNodeDto> roots, Throwable ex)   # аргументов: 2
+    МЕТОД : private void showStatus(String text)   # аргументов: 1
+    МЕТОД : private void buildIndex(List<BrowseNodeDto> roots)   # аргументов: 1
+    МЕТОД : private BrowseItem toItem(BrowseNodeDto node, String path)   # аргументов: 2
+    МЕТОД : private void collectLeaves(BrowseItem node, Set<BrowseItem> out)   # аргументов: 2
+
+КЛАСС : private class LazyBrowseProvider
+      аннотация : @Override
+      аннотация : @Override
+      аннотация : @Override
+    МЕТОД : private void startTimer(String base)   # аргументов: 1
+    МЕТОД : private void stopTimer()   # без аргументов
+    МЕТОД : private void doImport()   # без аргументов
+    МЕТОД : private Map<String, Object> readTypeSamples(OpcDaClient client, List<BrowseItem> leaves)   # аргументов: 2
+    МЕТОД : private DataType mapDataType(Object v)   # аргументов: 1
+    МЕТОД : private String leafName(BrowseItem leaf)   # аргументов: 1
+    МЕТОД : private String uniqueName(String base, Set<String> used)   # аргументов: 2
+
+КЛАСС : private static final class Notify
+    МЕТОД : static void show(String text)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/BrowseView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class BrowseView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @PageTitle("OPC DA Browse")
+  АННОТАЦИЯ КЛАССА: @Route(value = "browse", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    ПОЛЕ  : private final ConnectionService connectionService
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final TagDialog tagDialog
+    ПОЛЕ  : private final OpcDaExecutorService executor
+    ПОЛЕ  : private boolean browseInFlight
+    ПОЛЕ  : private final ComboBox<OpcDaConnection> connectionBox
+    ПОЛЕ  : private final TextField searchField
+    ПОЛЕ  : private final Button refreshButton
+    ПОЛЕ  : private final Button addTagButton
+    ПОЛЕ  : private final TreeGrid<BrowseNodeDto> treeGrid
+    ПОЛЕ  : private TreeData<BrowseNodeDto> treeData
+    ПОЛЕ  : private OpcDaConnection selectedConnection
+    ПОЛЕ  : private List<BrowseNodeDto> currentBrowseResult
+    МЕТОД : public BrowseView(ConnectionService connectionService, OpcDaConnectionManager connectionManager, TagService tagService, OpcDaConnectionRepository connectionRepository, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator, com.opcproxy.opcda.async.OpcDaExecutorService executor)   # аргументов: 7
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createControls()   # без аргументов
+    МЕТОД : private void createTreeGrid()   # без аргументов
+    МЕТОД : private void refreshConnections()   # без аргументов
+    МЕТОД : private void loadBrowseData()   # без аргументов
+    МЕТОД : private void refreshBrowse()   # без аргументов
+    МЕТОД : private void buildTreeData(List<BrowseNodeDto> roots)   # аргументов: 1
+    МЕТОД : private void addRecursive(TreeData<BrowseNodeDto> treeData, BrowseNodeDto node, BrowseNodeDto parent)   # аргументов: 3
+    МЕТОД : private void clearTree()   # без аргументов
+    МЕТОД : private void applyFilter(String filterText)   # аргументов: 1
+    МЕТОД : private void collectMatching(BrowseNodeDto node, String filter, Set<BrowseNodeDto> matching, Set<BrowseNodeDto> parents, BrowseNodeDto parent)   # аргументов: 5
+    МЕТОД : private BrowseNodeDto findParent(BrowseNodeDto target, List<BrowseNodeDto> nodes, BrowseNodeDto parent)   # аргументов: 3
+    МЕТОД : private void addFilteredRecursive(TreeData<BrowseNodeDto> treeData, BrowseNodeDto node, BrowseNodeDto parent, String filter, Set<BrowseNodeDto> matching, Set<BrowseNodeDto> parents)   # аргументов: 6
+    МЕТОД : private void addSelectedAsTag()   # без аргументов
+    МЕТОД : private String generateUniqueTagName(String baseName)   # аргументов: 1
+    МЕТОД : private int countLeaves(List<BrowseNodeDto> nodes)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/CalcVariablesEditDialog.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class CalcVariablesEditDialog extends Dialog
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    МЕТОД : IntStream.rangeClosed("", "").mapToObj(c -> String.valueOf((char) c)).toList()   # аргументов: 2
+    ПОЛЕ  : private final Tag currentTag
+    ПОЛЕ  : private final List<String> allTagNames
+    ПОЛЕ  : private final ComboBox<String> tagCombo
+    ПОЛЕ  : private final Consumer<String> onSave
+    ПОЛЕ  : private final ObjectMapper mapper
+    ПОЛЕ  : private final List<CalcVarRow> rows
+    ПОЛЕ  : private String varFilterValue
+    ПОЛЕ  : private String valFilterValue
+    ПОЛЕ  : private final TextField filterField
+    ПОЛЕ  : private final Checkbox autoSelectCheckbox
+    ПОЛЕ  : private final ComboBox<String> varCombo
+    ПОЛЕ  : private final TextField valueField
+    ПОЛЕ  : private final Button actionBtn
+    ПОЛЕ  : private final Button secondaryBtn
+    ПОЛЕ  : private final Grid<CalcVarRow> grid
+    ПОЛЕ  : private CalcVarRow editingRow
+    МЕТОД : public CalcVariablesEditDialog(Tag currentTag, List<String> allTagNames, Consumer<String> onSave)   # аргументов: 3
+    МЕТОД : private void loadRows()   # без аргументов
+    МЕТОД : private void buildUI()   # без аргументов
+    МЕТОД : private void buildGrid()   # без аргументов
+    МЕТОД : private void handleAction()   # без аргументов
+    МЕТОД : private void handleSecondary()   # без аргументов
+    МЕТОД : private void loadRowIntoForm(CalcVarRow row)   # аргументов: 1
+    МЕТОД : private void clearForm()   # без аргументов
+    МЕТОД : private void updateActionState()   # без аргументов
+    МЕТОД : private String resolveValue()   # без аргументов
+    МЕТОД : private Span statusBadge(CalcVarRow row)   # аргументов: 1
+    МЕТОД : private boolean isValidValue(String v)   # аргументов: 1
+    МЕТОД : private HorizontalLayout actionButtons(CalcVarRow row)   # аргументов: 1
+    МЕТОД : private void refreshGrid()   # без аргументов
+    МЕТОД : private void applyGridFilter()   # без аргументов
+    МЕТОД : private void refreshTagCombo()   # без аргументов
+    МЕТОД : private String getNextFreeVar()   # без аргументов
+    МЕТОД : private void autoNumber()   # без аргументов
+    МЕТОД : private void doSave()   # без аргументов
+
+КЛАСС : private static class CalcVarRow
+    ПОЛЕ  : private String variable
+    ПОЛЕ  : private String value
+    МЕТОД : CalcVarRow(String variable, String value)   # аргументов: 2
+    МЕТОД : public String getVariable() { return variable; }   # без аргументов
+    МЕТОД : public void setVariable(String variable) { this.variable = variable; }   # аргументов: 1
+    МЕТОД : public String getValue() { return value; }   # без аргументов
+    МЕТОД : public void setValue(String value) { this.value = value; }   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/CalcView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class CalcView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @PageTitle("Calculations")
+  АННОТАЦИЯ КЛАССА: @Route(value = "calc", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private final CalcDependencyValidator calcValidator
+    ПОЛЕ  : private final Grid<Tag> grid
+    ПОЛЕ  : private final TextField filterField
+    ПОЛЕ  : private final Map<Long, Span> valueSpans
+    ПОЛЕ  : private final Map<Long, Span> qualitySpans
+    ПОЛЕ  : private Registration pollRegistration
+    ПОЛЕ  : private final TagDialog tagDialog
+    МЕТОД : public CalcView(TagService tagService, TagRegistry tagRegistry, CalcDependencyValidator calcValidator, OpcDaConnectionRepository connectionRepository, IntervalProfileRepository profileRepository)   # аргументов: 5
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createFilters()   # без аргументов
+    МЕТОД : private void createGrid()   # без аргументов
+    МЕТОД : private void validateAllFormulas()   # без аргументов
+    МЕТОД : private Span createValueSpan(Tag tag)   # аргументов: 1
+    МЕТОД : private Span createQualityBadge(Tag tag)   # аргументов: 1
+    МЕТОД : private HorizontalLayout createActions(Tag tag)   # аргументов: 1
+    МЕТОД : private void applyValue(Long tagId)   # аргументов: 1
+    МЕТОД : private void applyQuality(Long tagId)   # аргументов: 1
+    МЕТОД : private String getColorForQuality(String q)   # аргументов: 1
+    МЕТОД : private String getBgColorForQuality(String q)   # аргументов: 1
+    МЕТОД : private void refreshGrid()   # без аргументов
+      аннотация : @Override
+    МЕТОД : protected void onAttach(AttachEvent event)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : protected void onDetach(DetachEvent event)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/CertificateDetailsDialog.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class CertificateDetailsDialog extends Dialog
+    МЕТОД : public CertificateDetailsDialog(CertificateInfo cert)   # аргументов: 1
+    МЕТОД : private Div createSection(String title, Component... items)   # аргументов: 2
+    МЕТОД : private Div createRow(String label, String value)   # аргументов: 2
+    МЕТОД : private String getStatusText(CertificateInfo cert)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/CertificateManagerView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class CertificateManagerView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private final CertificateService certificateService
+    ПОЛЕ  : private final Tabs tabs
+    ПОЛЕ  : private final VerticalLayout content
+    ПОЛЕ  : private boolean suppressActiveChange
+    ПОЛЕ  : private final ComboBox<CertificateInfo> ownCertBox
+    ПОЛЕ  : private final Button createCertButton
+    ПОЛЕ  : private final Button refreshOwnButton
+    ПОЛЕ  : private final Grid<CertificateInfo> trustedGrid
+    ПОЛЕ  : private final Upload uploadTrusted
+    ПОЛЕ  : private final Button refreshTrustedButton
+    ПОЛЕ  : private final Grid<CertificateInfo> rejectedGrid
+    ПОЛЕ  : private final Button refreshRejectedButton
+    МЕТОД : public CertificateManagerView(CertificateService certificateService)   # аргументов: 1
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createTabs()   # без аргументов
+    МЕТОД : private void showOwnCertificates()   # без аргументов
+    МЕТОД : private Div activeInfoDiv()   # без аргументов
+    МЕТОД : private void refreshActiveInfo()   # без аргументов
+    МЕТОД : private void loadOwnCertificates()   # без аргументов
+    МЕТОД : private void createCertificate()   # без аргументов
+    МЕТОД : private void showTrustedCertificates()   # без аргументов
+    МЕТОД : private void loadTrustedCertificates()   # без аргументов
+    МЕТОД : private void showRejectedCertificates()   # без аргументов
+    МЕТОД : private void loadRejectedCertificates()   # без аргументов
+    МЕТОД : private void acceptCertificate(CertificateInfo cert)   # аргументов: 1
+    МЕТОД : private void confirmDelete(String folder, CertificateInfo cert)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/ChangePasswordView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class ChangePasswordView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @PageTitle("Смена пароля")
+  АННОТАЦИЯ КЛАССА: @Route("change-password")
+  АННОТАЦИЯ КЛАССА: @AnonymousAllowed // Разрешаем доступ, но логика внутри проверит аутентификацию
+    ПОЛЕ  : private final UserService userService
+    ПОЛЕ  : private final PasswordField oldPasswordField
+    ПОЛЕ  : private final PasswordField newPasswordField
+    ПОЛЕ  : private final PasswordField confirmPasswordField
+    МЕТОД : public ChangePasswordView(UserService userService)   # аргументов: 1
+    МЕТОД : private void handleChangePassword()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/ConnectionCsvImportDialog.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class ConnectionCsvImportDialog extends Dialog
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private final CsvConnectionService csvService
+    ПОЛЕ  : private final Runnable onDone
+    ПОЛЕ  : private byte[] csvBytes
+    ПОЛЕ  : private final Map<String, PasswordField> passwordFields
+    ПОЛЕ  : private final VerticalLayout reviewPanel
+    ПОЛЕ  : private final Button importButton
+    МЕТОД : public ConnectionCsvImportDialog(CsvConnectionService csvService, Runnable onDone)   # аргументов: 2
+    МЕТОД : private void validateAndShow()   # без аргументов
+    МЕТОД : private void doImport()   # без аргументов
+    МЕТОД : private Span errorSpan(String text)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/ConnectionsDialog.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class ConnectionsDialog extends Dialog
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private static final Pattern CLSID_PATTERN
+    ПОЛЕ  : "")
+    ПОЛЕ  : private final ConnectionService connectionService
+    ПОЛЕ  : private final ConnectionTestService connectionTestService
+    ПОЛЕ  : private final UserOpcService userOpcService
+    ПОЛЕ  : private final Runnable onSaveCallback
+    ПОЛЕ  : private final OpcDaDiscoveryService discoveryService
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    ПОЛЕ  : private final TextField progIdField
+    ПОЛЕ  : private final TextField clsidField
+    ПОЛЕ  : private final Span mismatchWarning
+    ПОЛЕ  : private final Checkbox checkIdsCheckbox
+    ПОЛЕ  : private final Button searchButton
+    ПОЛЕ  : private List<OpcDaDiscoveryService.OpcServerDescriptor> lastFoundServers
+    ПОЛЕ  : private boolean discoveryInFlight
+    ПОЛЕ  : private final Span hostDomainHint
+    ПОЛЕ  : private final TextField nameField
+    ПОЛЕ  : private final Checkbox autoNameCheckbox
+    ПОЛЕ  : private final TextField hostField
+    ПОЛЕ  : private final ComboBox<UserOpc> userOpcBox
+    ПОЛЕ  : private final ComboBox<ReadMode> readModeBox
+    ПОЛЕ  : private final IntegerField refreshPeriodField
+    ПОЛЕ  : private final IntegerField reconnectIntervalField
+    ПОЛЕ  : private final Checkbox enabledCheckbox
+    ПОЛЕ  : private final TextArea descriptionArea
+    ПОЛЕ  : private final Button testButton
+    ПОЛЕ  : private final Binder<OpcDaConnection> binder
+    ПОЛЕ  : private OpcDaConnection currentConnection
+    МЕТОД : public ConnectionsDialog(ConnectionService connectionService, ConnectionTestService connectionTestService, UserOpcService userOpcService, Runnable onSaveCallback, OpcDaDiscoveryService discoveryService, PasswordCipher passwordCipher)   # аргументов: 6
+    МЕТОД : private void configureFields()   # без аргументов
+    МЕТОД : private void runDiscovery()   # без аргументов
+    МЕТОД : private void invalidateDiscovery()   # без аргументов
+    МЕТОД : private void checkProgIdClsidMatch()   # без аргументов
+    МЕТОД : private void showMismatch(String text)   # аргументов: 1
+    МЕТОД : private String normalizedClsid()   # без аргументов
+    МЕТОД : private String combineIds()   # без аргументов
+    МЕТОД : private void applyIdsToFields(String combined)   # аргументов: 1
+    МЕТОД : private void userOpcBoxHelperLayout(Button add, Button refresh)   # аргументов: 2
+    ПОЛЕ  : private HorizontalLayout userOpcBoxRow
+    МЕТОД : private void refreshUserList()   # без аргументов
+    МЕТОД : private void updateAutoName()   # без аргументов
+    МЕТОД : private void maybeResolveDomain()   # без аргументов
+    МЕТОД : private void configureBinder()   # без аргументов
+    МЕТОД : private void buildLayout()   # без аргументов
+    МЕТОД : public void edit(OpcDaConnection connection)   # аргументов: 1
+    МЕТОД : private String validatedCombinedIds()   # без аргументов
+    МЕТОД : private void save()   # без аргументов
+    МЕТОД : private void testConnection()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/ConnectionsView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class ConnectionsView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @PageTitle("OPC DA Connections")
+  АННОТАЦИЯ КЛАССА: @Route(value = "connections", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    ПОЛЕ  : private final ConnectionService connectionService
+    ПОЛЕ  : private final ConnectionTestService connectionTestService
+    ПОЛЕ  : private final ConnectionStatusBroadcaster statusBroadcaster
+    ПОЛЕ  : private final Grid<OpcDaConnection> grid
+    ПОЛЕ  : private final ConnectionsDialog dialog
+    ПОЛЕ  : private final UserOpcService userOpcService
+    ПОЛЕ  : private final OpcDaDiscoveryService discoveryService
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    ПОЛЕ  : private Runnable statusUnsubscribe
+    МЕТОД : public ConnectionsView(ConnectionService connectionService, ConnectionTestService connectionTestService, ConnectionStatusBroadcaster statusBroadcaster, UserOpcService userOpcService, OpcDaDiscoveryService discoveryService, PasswordCipher passwordCipher)   # аргументов: 6
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createGrid()   # без аргументов
+    МЕТОД : private void createContextMenu()   # без аргументов
+    МЕТОД : private Span createStatusBadge(OpcDaConnection connection)   # аргументов: 1
+    МЕТОД : private void editConnection(OpcDaConnection connection)   # аргументов: 1
+    МЕТОД : private void testConnection(OpcDaConnection connection)   # аргументов: 1
+    МЕТОД : private void reconnect(OpcDaConnection connection)   # аргументов: 1
+    МЕТОД : private void confirmDelete(OpcDaConnection connection)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : protected void onAttach(AttachEvent event)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : protected void onDetach(DetachEvent event)   # аргументов: 1
+    МЕТОД : private void refreshGrid()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/DashboardView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class DashboardView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @PageTitle("Dashboard")
+  АННОТАЦИЯ КЛАССА: @Route(value = "", layout = MainLayout.class) // Пустая строка "" означает корень "/"
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    ПОЛЕ  : private final DashboardService dashboardService
+    ПОЛЕ  : private final Span opcUaStatus
+    ПОЛЕ  : private final Span totalTags
+    ПОЛЕ  : private final Span goodTags
+    ПОЛЕ  : private final Span badTags
+    ПОЛЕ  : private final Grid<DashboardService.ConnectionStatusDto> connectionGrid
+    МЕТОД : public DashboardView(DashboardService dashboardService)   # аргументов: 1
+    МЕТОД : private void createOpcUaStatusCard()   # без аргументов
+    МЕТОД : private void createTagStatsCard()   # без аргументов
+    МЕТОД : private void createConnectionsGrid()   # без аргументов
+      аннотация : @Override
+    МЕТОД : protected void onAttach(AttachEvent attachEvent)   # аргументов: 1
+    МЕТОД : public void refreshData()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/ImportExportView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class ImportExportView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @PageTitle("Import / Export")
+  АННОТАЦИЯ КЛАССА: @Route(value = "importexport", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    ПОЛЕ  : private final CsvTagService csvTagService
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final CsvConnectionService csvConnectionService
+    ПОЛЕ  : private final RadioButtonGroup<String> mode
+    ПОЛЕ  : private String modeValue
+    МЕТОД : public ImportExportView(CsvTagService csvTagService, TagService tagService, CsvConnectionService csvConnectionService)   # аргументов: 3
+    МЕТОД : private void show(CsvTagService.ImportReport r)   # аргументов: 1
+      аннотация : @SuppressWarnings("removal")
+    МЕТОД : private StreamResource streamResource(String name, java.util.function.Supplier<byte[]> bytes)   # аргументов: 2
+    МЕТОД : private byte[] safeExport()   # без аргументов
+    МЕТОД : private byte[] safeTemplate()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/LoginView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class LoginView extends VerticalLayout implements BeforeEnterObserver
+  АННОТАЦИЯ КЛАССА: @PageTitle("Login")
+  АННОТАЦИЯ КЛАССА: @Route(value = "login")
+  АННОТАЦИЯ КЛАССА: @AnonymousAllowed // Обязательно! Иначе Vaadin заблокирует саму страницу логина
+    ПОЛЕ  : private final LoginForm loginForm
+    МЕТОД : public LoginView()   # без аргументов
+      аннотация : @Override
+    МЕТОД : public void beforeEnter(BeforeEnterEvent event)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/MasterDetailView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class MasterDetailView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @PageTitle("Servers & Tags")
+  АННОТАЦИЯ КЛАССА: @Route(value = "masterdetail", layout = com.opcproxy.ui.MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    ПОЛЕ  : private final TagConfigBroadcaster tagConfigBroadcaster
+    ПОЛЕ  : private volatile boolean snapshotDirty
+    ПОЛЕ  : private Runnable tagConfigUnsubscribe
+    ПОЛЕ  : private volatile List<Tag> tagSnapshot
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+    ПОЛЕ  : private final CsvConnectionService csvConnectionService
+    ПОЛЕ  : private final CsvTagService csvTagService
+    ПОЛЕ  : private final CsvFormatService csvFormatService
+    ПОЛЕ  : private static final DateTimeFormatter TS_FMT
+    ПОЛЕ  : private final ConnectionService connectionService
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final ConnectionsDialog connectionsDialog
+    ПОЛЕ  : private final TagDialog tagDialog
+    ПОЛЕ  : private final UserOpcService userOpcService
+    ПОЛЕ  : private final ConnectionStatusBroadcaster statusBroadcaster
+    ПОЛЕ  : private final ConnectionTestService connectionTestService
+    ПОЛЕ  : private Runnable statusUnsubscribe
+    ПОЛЕ  : private final Grid<OpcDaConnection> masterGrid
+    ПОЛЕ  : private final Grid<Tag> detailGrid
+    ПОЛЕ  : private final TextField serverFilter
+    ПОЛЕ  : private final TextField tagFilter
+    ПОЛЕ  : private final Checkbox onlyActiveServers
+    ПОЛЕ  : private final Checkbox onlyGoodTags
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private final Button disableAllServers
+    ПОЛЕ  : private final Button enableAllServers
+    ПОЛЕ  : private final Button detailDisableAll
+    ПОЛЕ  : private final Button detailEnableAll
+    ПОЛЕ  : private OpcDaConnection selectedServer
+    ПОЛЕ  : private ListDataProvider<Tag> detailProvider
+    ПОЛЕ  : private ListDataProvider<OpcDaConnection> masterProvider
+    ПОЛЕ  : private final OpcDaExecutorService executor
+    ПОЛЕ  : private final OpcDaDiscoveryService discoveryService
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    ПОЛЕ  : private final IntervalProfileRepository profileRepository
+    ПОЛЕ  : private final CalcDependencyValidator calcValidator
+    ПОЛЕ  : private final Map<Long, Span> tagValueSpans
+    ПОЛЕ  : private Registration pollRegistration
+    ПОЛЕ  : private volatile int lastQualitySignature
+    МЕТОД : public MasterDetailView(TagConfigBroadcaster tagConfigBroadcaster, OpcDaConnectionManager connectionManager, CsvConnectionService csvConnectionService, CsvTagService csvTagService, CsvFormatService csvFormatService, ConnectionService connectionService, TagService tagService, TagRegistry tagRegistry, OpcDaConnectionRepository connectionRepository, ConnectionStatusBroadcaster statusBroadcaster, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator, ConnectionTestService connectionTestService, UserOpcService userOpcService, OpcDaExecutorService executor, OpcDaDiscoveryService discoveryService, PasswordCipher passwordCipher)   # аргументов: 17
+    МЕТОД : private void refreshTagSnapshot()   # без аргументов
+    МЕТОД : private HorizontalLayout createHeader()   # без аргументов
+    МЕТОД : private HorizontalLayout createFilters()   # без аргументов
+    МЕТОД : private SplitLayout createSplit()   # без аргументов
+    МЕТОД : private void setAllServers(boolean enabled)   # аргументов: 1
+    МЕТОД : private Button iconBtn(VaadinIcon icon, String tooltip, ButtonVariant variant)   # аргументов: 3
+    МЕТОД : private void styleToolbar(HorizontalLayout toolbar, Span spacer)   # аргументов: 2
+    МЕТОД : private void withSelectedMaster(java.util.function.Consumer<OpcDaConnection> action)   # аргументов: 1
+    МЕТОД : private void withSelectedTag(java.util.function.Consumer<Tag> action)   # аргументов: 1
+    МЕТОД : private void createMasterContextMenu()   # без аргументов
+    МЕТОД : private void downloadCsv(String filename, byte[] bytes)   # аргументов: 2
+    МЕТОД : private void exportServersCsv()   # без аргументов
+    МЕТОД : private void exportTagsOfServerCsv(OpcDaConnection c) { exportTagsCsv(c); }   # аргументов: 1
+    МЕТОД : private void exportAllTagsCsv() { exportTagsCsv(null); }   # без аргументов
+    МЕТОД : private void exportTagsCsv(OpcDaConnection server)   # аргументов: 1
+    МЕТОД : private void confirmDeleteAllTagsOfServer(OpcDaConnection c)   # аргументов: 1
+    МЕТОД : private void confirmDeleteAllServers()   # без аргументов
+    МЕТОД : private void copyTagAction(Tag source)   # аргументов: 1
+    МЕТОД : private void copyServerDialog(OpcDaConnection source)   # аргументов: 1
+    МЕТОД : private void doCopyServer(OpcDaConnection source, boolean withTags)   # аргументов: 2
+    МЕТОД : private void confirmDeleteServer(OpcDaConnection connection)   # аргументов: 1
+    МЕТОД : private void openServerImportDialog()   # без аргументов
+    МЕТОД : private void openTagImportForServer(OpcDaConnection c)   # аргументов: 1
+    МЕТОД : private void openAutoImportDialog(OpcDaConnection c)   # аргументов: 1
+    МЕТОД : private void openTagSearchDialog()   # без аргументов
+    МЕТОД : private void setAllVisibleTags(boolean enabled)   # аргументов: 1
+    МЕТОД : private void buildMasterGrid()   # без аргументов
+    МЕТОД : private String masterRowClass(OpcDaConnection conn)   # аргументов: 1
+    МЕТОД : private String detailRowClass(Tag tag)   # аргументов: 1
+    МЕТОД : private void buildDetailGrid()   # без аргументов
+    МЕТОД : private void editTag(Long tagId)   # аргументов: 1
+    МЕТОД : private void toggleTag(Tag tag, boolean enabled)   # аргументов: 2
+    МЕТОД : private void confirmDeleteTag(Tag tag)   # аргументов: 1
+    МЕТОД : private void selectServer(OpcDaConnection conn)   # аргументов: 1
+    МЕТОД : private void clearServerSelection()   # без аргументов
+    МЕТОД : private void refreshDetail()   # без аргументов
+    МЕТОД : private List<Tag> currentTags()   # без аргументов
+    МЕТОД : private List<Tag> visibleTags()   # без аргументов
+    МЕТОД : private String connectionNameOf(Tag tag)   # аргументов: 1
+    МЕТОД : private void refreshMaster()   # без аргументов
+    МЕТОД : private static boolean contains(String s, String lower)   # аргументов: 2
+    МЕТОД : private String qualityOf(Tag tag)   # аргументов: 1
+    МЕТОД : private Span statusBadge(OpcDaConnection conn)   # аргументов: 1
+    МЕТОД : private Span tagCountBadge(OpcDaConnection conn)   # аргументов: 1
+    МЕТОД : private Span tagValueSpan(Tag tag)   # аргументов: 1
+    МЕТОД : private void applyValue(Long tagId)   # аргументов: 1
+    МЕТОД : private String colorForQuality(String q)   # аргументов: 1
+    МЕТОД : private Span qualityBadge(Tag tag)   # аргументов: 1
+    МЕТОД : private HorizontalLayout serverActions(OpcDaConnection conn)   # аргументов: 1
+    МЕТОД : private int qualitySignature()   # без аргументов
+      аннотация : @Override
+    МЕТОД : protected void onAttach(AttachEvent event)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : protected void onDetach(DetachEvent event)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/MqttDashboardView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class MqttDashboardView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @PageTitle("MQTT Dashboard")
+  АННОТАЦИЯ КЛАССА: @Route(value = "mqtt-dashboard", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    ПОЛЕ  : private final MqttPublisherService mqttPublisherService
+    ПОЛЕ  : private final MqttMetrics mqttMetrics
+    ПОЛЕ  : private final EmbeddedMqttBrokerService embeddedBrokerService
+    ПОЛЕ  : private final Span connectionStatus
+    ПОЛЕ  : private final Span successCount
+    ПОЛЕ  : private final Span errorCount
+    ПОЛЕ  : private final Span droppedCount
+    ПОЛЕ  : private final Span bufferSize
+    ПОЛЕ  : private final Span avgLatency
+    ПОЛЕ  : private final Span lastPublish
+    ПОЛЕ  : private final Span embeddedBrokerStatus
+    ПОЛЕ  : private final Span clientsPlaceholder
+    ПОЛЕ  : "")
+    ПОЛЕ  : private List<EmbeddedMqttBrokerService.ClientInfo> lastClients
+    ПОЛЕ  : private Registration pollRegistration
+    ПОЛЕ  : private static final DateTimeFormatter TS_FMT
+    МЕТОД : public MqttDashboardView(MqttPublisherService mqttPublisherService, MqttMetrics mqttMetrics, EmbeddedMqttBrokerService embeddedBrokerService)   # аргументов: 3
+    МЕТОД : private void createClientsPanel()   # без аргументов
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createStatusCards()   # без аргументов
+    МЕТОД : private VerticalLayout createCard(String titleText, Span valueSpan)   # аргументов: 2
+    МЕТОД : private void updateData()   # без аргументов
+      аннотация : @Override
+    МЕТОД : protected void onAttach(AttachEvent event)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : protected void onDetach(DetachEvent event)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/MqttSettingsView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class MqttSettingsView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private final SettingsService settingsService
+    ПОЛЕ  : private final MqttPublisherService mqttPublisherService
+    ПОЛЕ  : private final PasswordCipher passwordCipher
+    ПОЛЕ  : private final MqttSettingsApplier settingsApplier
+    ПОЛЕ  : private final Icon statusIcon
+    ПОЛЕ  : private final EmbeddedMqttBrokerService embeddedBrokerService
+    ПОЛЕ  : private final Checkbox embeddedEnabledCheckbox
+    ПОЛЕ  : private final IntegerField embeddedPortField
+    ПОЛЕ  : private final Checkbox enabledCheckbox
+    ПОЛЕ  : private final TextField brokerField
+    ПОЛЕ  : private final TextField clientIdField
+    ПОЛЕ  : private final TextField baseTopicField
+    ПОЛЕ  : private final ComboBox<Integer> qosBox
+    ПОЛЕ  : private final Checkbox retainCheckbox
+    ПОЛЕ  : private final TextField usernameField
+    ПОЛЕ  : private final PasswordField passwordField
+    ПОЛЕ  : private final IntegerField bufferCapacityField
+    ПОЛЕ  : private final IntegerField configRefreshField
+    МЕТОД : public MqttSettingsView(SettingsService settingsService, MqttPublisherService mqttPublisherService, PasswordCipher passwordCipher, MqttSettingsApplier settingsApplier, EmbeddedMqttBrokerService embeddedBrokerService)   # аргументов: 5
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void refreshStatusIcon()   # без аргументов
+    МЕТОД : private void createForm()   # без аргументов
+    МЕТОД : private void loadSettings()   # без аргументов
+    МЕТОД : private void saveSettings()   # без аргументов
+    МЕТОД : private void testConnection()   # без аргументов
+    МЕТОД : private String getQosDescription(int qos)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/ProfileView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class ProfileView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @PageTitle("Profile")
+  АННОТАЦИЯ КЛАССА: @Route(value = "profile", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    МЕТОД : public ProfileView()   # без аргументов
+    МЕТОД : private void openSupportStub()   # без аргументов
+    МЕТОД : private void logout()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/SettingsView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class SettingsView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @PageTitle("Settings")
+  АННОТАЦИЯ КЛАССА: @Route(value = "settings", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    ПОЛЕ  : private final SettingsService settingsService
+    ПОЛЕ  : private final OpcUaConfig opcUaConfig
+    ПОЛЕ  : private final UaCertificateManager uaCertificateManager
+    ПОЛЕ  : private final MqttPublisherService mqttPublisherService
+    ПОЛЕ  : private final CertificateService certificateService
+    ПОЛЕ  : private final  PasswordCipher passwordCipher
+    ПОЛЕ  : private final MqttSettingsApplier mqttSettingsApplier
+    ПОЛЕ  : private final EmbeddedMqttBrokerService embeddedBrokerService
+    ПОЛЕ  : private final Tabs tabs
+    ПОЛЕ  : private final VerticalLayout content
+    ПОЛЕ  : private final IntegerField opcUaPortField
+    ПОЛЕ  : private final Button createCertButton
+    ПОЛЕ  : private final Checkbox opcUaAnonymousCheckbox
+    ПОЛЕ  : private final TextField opcUaUsernameField
+    ПОЛЕ  : private final PasswordField opcUaPasswordField
+    ПОЛЕ  : private final TextField opcUaCertPathField
+    ПОЛЕ  : private final Checkbox opcUaTrustAllCheckbox
+    ПОЛЕ  : private final CheckboxGroup<String> opcUaPoliciesGroup
+    ПОЛЕ  : private final TextField opcUaRootNodeField
+    ПОЛЕ  : private final IntegerField opcDaRefreshField
+    ПОЛЕ  : private final IntegerField opcDaReconnectField
+    ПОЛЕ  : private final IntegerField opcDaMaxConnField
+    ПОЛЕ  : private final IntegerField opcDaTimeoutField
+    ПОЛЕ  : private final VerticalLayout opcUaContent
+    ПОЛЕ  : private final VerticalLayout mqttContent
+    ПОЛЕ  : private final VerticalLayout opcDaContent
+    ПОЛЕ  : private final VerticalLayout certContent
+    ПОЛЕ  : private final VerticalLayout securityContent
+    ПОЛЕ  : private final VerticalLayout logsContent
+    ПОЛЕ  : private final VerticalLayout restartContent
+    ПОЛЕ  : private final VerticalLayout csvContent
+    ПОЛЕ  : private final CsvFormatService csvFormatService
+    ПОЛЕ  : private final AppRestartService restartService
+    МЕТОД : public SettingsView(SettingsService settingsService, OpcUaConfig opcUaConfig, UaCertificateManager uaCertificateManager, MqttPublisherService mqttPublisherService, CertificateService certificateService, PasswordCipher passwordCipher, MqttSettingsApplier mqttSettingsApplier, EmbeddedMqttBrokerService embeddedBrokerService, CsvFormatService csvFormatService, AppRestartService restartService)   # аргументов: 10
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createTabs()   # без аргументов
+    МЕТОД : private void buildCsvContent()   # без аргументов
+    МЕТОД : private void buildOpcUaContent()   # без аргументов
+    МЕТОД : private void updateAuthFieldsVisibility()   # без аргументов
+    МЕТОД : private void buildMqttContent()   # без аргументов
+    МЕТОД : private void buildRestartContext()   # без аргументов
+    МЕТОД : private void buildOpcDaContent()   # без аргументов
+    МЕТОД : private void buildCertificatesContent()   # без аргументов
+    МЕТОД : private void buildSecurityContent()   # без аргументов
+    МЕТОД : private void buildLogsContent()   # без аргументов
+    МЕТОД : private static List<String> availablePolicies()   # без аргументов
+    МЕТОД : private void loadSettings()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/TagDialog.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class TagDialog extends Dialog
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final CalcDependencyValidator calcValidator
+    ПОЛЕ  : private final Runnable onSaveCallback
+    ПОЛЕ  : private final IntervalProfileRepository profileRepository
+    ПОЛЕ  : private final TextField nameField
+    ПОЛЕ  : private final ComboBox<SourceType> sourceTypeBox
+    ПОЛЕ  : private final ComboBox<OpcDaConnection> connectionBox
+    ПОЛЕ  : private final TextField sourceItemIdField
+    ПОЛЕ  : private final TextArea expressionArea
+    ПОЛЕ  : private final ComboBox<DataType> dataTypeBox
+    ПОЛЕ  : private final ComboBox<ReadMode> readModeBox
+    ПОЛЕ  : private final IntegerField refreshPeriodField
+    ПОЛЕ  : private final Checkbox enabledCheckbox
+    ПОЛЕ  : private final Checkbox publishMqttCheckbox
+    ПОЛЕ  : private final Checkbox useDefaultValueCheckbox
+    ПОЛЕ  : private final TextField defaultValueField
+    ПОЛЕ  : private final TextArea calcVariablesArea
+    ПОЛЕ  : private final NumberField mqttDeadbandField
+    ПОЛЕ  : private final TextArea descriptionArea
+    ПОЛЕ  : private final ComboBox<IntervalProfile> profileBox
+    ПОЛЕ  : private final HorizontalLayout calcVarsToolbar
+    ПОЛЕ  : private final Button editCalcVarsButton
+    ПОЛЕ  : private final Button clearCalcVarsButton
+    ПОЛЕ  : private final Binder<Tag> binder
+    ПОЛЕ  : private Tag currentTag
+    МЕТОД : public TagDialog(TagService tagService, OpcDaConnectionRepository connectionRepository, Runnable onSaveCallback, IntervalProfileRepository profileRepository)   # аргументов: 4
+    МЕТОД : public TagDialog(TagService tagService, OpcDaConnectionRepository connectionRepository, CalcDependencyValidator calcValidator, Runnable onSaveCallback, IntervalProfileRepository profileRepository)   # аргументов: 5
+    МЕТОД : private void configureFields()   # без аргументов
+    МЕТОД : private void updateFieldVisibility(SourceType type)   # аргументов: 1
+    МЕТОД : private void configureBinder()   # без аргументов
+    МЕТОД : private ValidationResult validateCalcVariables(String json, ValueContext ctx)   # аргументов: 2
+    МЕТОД : private ValidationResult validateConnectionForDA(OpcDaConnection conn, ValueContext ctx)   # аргументов: 2
+    МЕТОД : private ValidationResult validateItemIdForDA(String itemId, ValueContext ctx)   # аргументов: 2
+    МЕТОД : private ValidationResult validateExpression(String expr, ValueContext ctx)   # аргументов: 2
+    МЕТОД : private void buildLayout()   # без аргументов
+    МЕТОД : private void openCalcVariablesDialog()   # без аргументов
+    МЕТОД : public void edit(Tag tag)   # аргументов: 1
+    МЕТОД : public void edit(Tag tag, OpcDaConnection presetConnection)   # аргументов: 2
+    МЕТОД : private void save() throws ValidationException   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/TagSearchDialog.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class TagSearchDialog extends Dialog
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private final ConnectionService connectionService
+    ПОЛЕ  : private final OpcDaConnectionManager connectionManager
+    ПОЛЕ  : private final OpcDaExecutorService executor
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final ComboBox<OpcDaConnection> serverBox
+    ПОЛЕ  : private final Checkbox allServers
+    ПОЛЕ  : private final TextField patternField
+    ПОЛЕ  : "")
+    ПОЛЕ  : private final Grid<FoundTag> resultGrid
+    ПОЛЕ  : private final Button findButton
+    ПОЛЕ  : private final Button addButton
+
+КЛАСС : public record FoundTag(OpcDaConnection server, BrowseNodeDto node) {}
+    МЕТОД : public TagSearchDialog(ConnectionService connectionService, OpcDaConnectionManager connectionManager, OpcDaExecutorService executor, TagService tagService, OpcDaConnection preselected, Runnable onDone)   # аргументов: 6
+    МЕТОД : private Predicate<FoundTag> matcher()   # без аргументов
+    МЕТОД : private void findAsync()   # без аргументов
+    МЕТОД : private void collectLeaves(List<BrowseNodeDto> nodes, OpcDaConnection server, List<FoundTag> out)   # аргументов: 3
+    МЕТОД : private void addSelected(Runnable onDone)   # аргументов: 1
+    МЕТОД : private String lastSegment(String itemId)   # аргументов: 1
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/TagsView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class TagsView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @PageTitle("Tags Management")
+  АННОТАЦИЯ КЛАССА: @Route(value = "tags", layout = MainLayout .class)
+  АННОТАЦИЯ КЛАССА: @PermitAll
+    ПОЛЕ  : private final TagService tagService
+    ПОЛЕ  : private final TagRegistry tagRegistry
+    ПОЛЕ  : private final OpcDaConnectionRepository connectionRepository
+    ПОЛЕ  : private final IntervalProfileRepository profileRepository
+    ПОЛЕ  : private final CalcDependencyValidator calcValidator
+    ПОЛЕ  : private final Grid<Tag> grid
+    ПОЛЕ  : private final TagDialog dialog
+    ПОЛЕ  : private final Map<Long, Span> valueSpans
+    ПОЛЕ  : private Registration pollRegistration
+    МЕТОД : public TagsView(TagService tagService, TagRegistry tagRegistry, OpcDaConnectionRepository connectionRepository, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator)   # аргументов: 5
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createGrid()   # без аргументов
+    МЕТОД : private void applyValue(Long tagId)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : protected void onAttach(AttachEvent event)   # аргументов: 1
+      аннотация : @Override
+    МЕТОД : protected void onDetach(DetachEvent event)   # аргументов: 1
+    МЕТОД : private void createContextMenu()   # без аргументов
+    МЕТОД : private void addActionColumn()   # без аргументов
+    МЕТОД : private void editTag(Long tagId)   # аргументов: 1
+    МЕТОД : private Span createQualityBadge(Tag tag)   # аргументов: 1
+    МЕТОД : private void confirmDelete(Tag tag)   # аргументов: 1
+    МЕТОД : private void refreshGrid()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/UserDialog.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class UserDialog extends Dialog
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private final UserService userService
+    ПОЛЕ  : private final Runnable onSaveCallback
+    ПОЛЕ  : private final TextField usernameField
+    ПОЛЕ  : private final PasswordField passwordField
+    ПОЛЕ  : private final ComboBox<UserRole> roleBox
+    ПОЛЕ  : private final Checkbox enabledCheckbox
+    ПОЛЕ  : private final Binder<UserAccount> binder
+    ПОЛЕ  : private UserAccount currentUser
+    МЕТОД : public UserDialog(UserService userService, Runnable onSaveCallback)   # аргументов: 2
+    МЕТОД : private void configureFields()   # без аргументов
+    МЕТОД : private void configureBinder()   # без аргументов
+    МЕТОД : private void buildLayout()   # без аргументов
+    МЕТОД : public void edit(UserAccount user)   # аргументов: 1
+    МЕТОД : private void save()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/UserOpcDialog.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class UserOpcDialog extends Dialog
+  АННОТАЦИЯ КЛАССА: @Slf4j
+    ПОЛЕ  : private final UserOpcService userOpcService
+    ПОЛЕ  : private final java.util.function.Consumer<UserOpc> onSaveConsumer
+    ПОЛЕ  : private final TextField usernameField
+    ПОЛЕ  : private final PasswordField passwordField
+    ПОЛЕ  : private final TextField domainField
+    ПОЛЕ  : private final ComboBox<ServerType> serverTypeBox
+    ПОЛЕ  : private final TextArea descriptionArea
+    ПОЛЕ  : private final Checkbox enabledCheckbox
+    ПОЛЕ  : private final Binder<UserOpc> binder
+    ПОЛЕ  : private UserOpc currentUser
+    МЕТОД : public UserOpcDialog(UserOpcService userOpcService, java.util.function.Consumer<UserOpc> onSaveConsumer)   # аргументов: 2
+    МЕТОД : private void configureFields()   # без аргументов
+    МЕТОД : private void configureBinder()   # без аргументов
+    МЕТОД : private void buildLayout()   # без аргументов
+    МЕТОД : public void edit(UserOpc user)   # аргументов: 1
+    МЕТОД : private void save()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/UsersOpcView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class UsersOpcView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @PageTitle("Users OPC")
+  АННОТАЦИЯ КЛАССА: @Route(value = "users-opc", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @RolesAllowed("ADMIN")
+    ПОЛЕ  : private final UserOpcService userOpcService
+    ПОЛЕ  : private final Grid<UserOpc> grid
+    ПОЛЕ  : private final UserOpcDialog dialog
+    МЕТОД : public UsersOpcView(UserOpcService userOpcService)   # аргументов: 1
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createGrid()   # без аргументов
+    МЕТОД : private Span createEnabledBadge(UserOpc user)   # аргументов: 1
+    МЕТОД : private HorizontalLayout createActions(UserOpc user)   # аргументов: 1
+    МЕТОД : private void confirmDelete(UserOpc user)   # аргументов: 1
+    МЕТОД : private void refreshGrid()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/com/opcproxy/ui/views/UsersView.java
+ПАКЕТ: package com.opcproxy.ui.views;
+
+КЛАСС : public class UsersView extends VerticalLayout
+  АННОТАЦИЯ КЛАССА: @Slf4j
+  АННОТАЦИЯ КЛАССА: @PageTitle("User Management")
+  АННОТАЦИЯ КЛАССА: @Route(value = "users", layout = MainLayout.class)
+  АННОТАЦИЯ КЛАССА: @RolesAllowed("ADMIN")
+    ПОЛЕ  : private final UserService userService
+    ПОЛЕ  : private final Grid<UserAccount> grid
+    ПОЛЕ  : private final UserDialog dialog
+    МЕТОД : public UsersView(UserService userService)   # аргументов: 1
+    МЕТОД : private void createHeader()   # без аргументов
+    МЕТОД : private void createGrid()   # без аргументов
+    МЕТОД : private HorizontalLayout createActions(UserAccount user)   # аргументов: 1
+    МЕТОД : private void confirmDelete(UserAccount user)   # аргументов: 1
+    МЕТОД : private void refreshGrid()   # без аргументов
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/org/jinterop/dcom/core/JIComServer.java
+ПАКЕТ: package org.jinterop.dcom.core;
+
+КЛАСС : public final class JIComServer extends Stub
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/org/openscada/opc/lib/da/Server.java
+ПАКЕТ: package org.openscada.opc.lib.da;
+
+КЛАСС : public class Server
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/org/openscada/opc/lib/list/ServerList.java
+ПАКЕТ: package org.openscada.opc.lib.list;
+
+КЛАСС : public class ServerList
+
+──────────────────────────────────────────────────────────
+ФАЙЛ: src/main/java/rpc/security/ntlm/NTLMKeyFactory.java
+ПАКЕТ: package rpc.security.ntlm;
+
+КЛАСС : public class NTLMKeyFactory
+    ПОЛЕ  : private final Random random
+    МЕТОД : NTLMKeyFactory()   # без аргументов
+    МЕТОД : byte[] getNTLMUserSessionKey(final String password)   # аргументов: 1
+    МЕТОД : byte[] getNTLMv2UserSessionKey(final String target, final String user, final String password, final byte[] challenge, final byte[] blob) throws Exception   # аргументов: 5
+    МЕТОД : byte[] getNTLM2SessionResponseUserSessionKey(final String password, final byte[] servernonce)   # аргументов: 2
+    ПОЛЕ  : throws NoSuchAlgorithmException, UnsupportedEncodingException
+    МЕТОД : byte[] getSecondarySessionKey()   # без аргументов
+    МЕТОД : StreamCipher getRC4(final byte[] key)   # аргументов: 1
+    МЕТОД : byte[] applyRC4(final StreamCipher streamCipher, final byte[] data)   # аргументов: 2
+    МЕТОД : private void safeProcessBytes(StreamCipher cipher, byte[] in, int inOff, int len, byte[] out, int outOff)   # аргументов: 6
+    МЕТОД : byte[] decryptSecondarySessionKey(final byte[] encryptedData, final byte[] key)   # аргументов: 2
+    МЕТОД : byte[] encryptSecondarySessionKey(final byte[] plainData, final byte[] key)   # аргументов: 2
+    МЕТОД : byte[] generateClientSigningKeyUsingNegotiatedSecondarySessionKey( final byte[] secondarySessionKey)   # аргументов: 1
+    МЕТОД : byte[] generateClientSealingKeyUsingNegotiatedSecondarySessionKey( final byte[] secondarySessionKey)   # аргументов: 1
+    МЕТОД : byte[] generateServerSigningKeyUsingNegotiatedSecondarySessionKey( final byte[] secondarySessionKey)   # аргументов: 1
+    МЕТОД : public static byte[] digestMD5(final byte[] dataforhash)   # аргументов: 1
+    МЕТОД : public static byte[] digestMD4(final byte[] dataforhash)   # аргументов: 1
+    МЕТОД : byte[] generateServerSealingKeyUsingNegotiatedSecondarySessionKey( final byte[] secondarySessionKey)   # аргументов: 1
+    МЕТОД : byte[] signingPt1(final int sequenceNumber, final byte[] signingKey, final byte[] data, final int lengthOfBuffer)   # аргументов: 4
+    МЕТОД : void signingPt2(final byte[] verifier, final StreamCipher rc4)   # аргументов: 2
+    МЕТОД : boolean compareSignature(final byte[] src, final byte[] target)   # аргументов: 2
+
+──────────────────────────────────────────────────────────
+ИТОГО: проанализировано файлов: 128

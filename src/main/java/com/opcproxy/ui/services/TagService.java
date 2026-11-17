@@ -3,6 +3,8 @@ package com.opcproxy.ui.services;
 import com.opcproxy.calc.SpelCalcEngine;
 import com.opcproxy.opcda.async.TagConfigChangedEvent;
 import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.DefaultQualityMode;
+import com.opcproxy.persistence.enums.SourceType;
 import com.opcproxy.persistence.repository.TagRepository;
 import com.opcproxy.tags.TagRegistry;
 import io.swagger.v3.oas.annotations.Operation;
@@ -16,10 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 
-import java.util.Collection;
-import java.util.List;
-import java.util.Objects;
-import java.util.Optional;
+import java.util.*;
 
 @Service
 @RequiredArgsConstructor
@@ -45,9 +44,16 @@ public class TagService {
     /** ТЗ §11.3.6: сохранение + событие для немедленного wakeUp поллера. */
     @Transactional
     public Tag save(Tag tag) {
+        if (Boolean.TRUE.equals(tag.getSimulated())) {
+            tag.setSourceType(SourceType.DA);
+            tag.setUseDefaultValue(false);
+            tag.setDefaultValue(null);
+            tag.setDefaultQualityMode(DefaultQualityMode.KEEP_ORIGINAL);
+            tag.setCalcVariables(null);
+        } else {
+            tag.setSimulationConfig(null);
+        }
         Tag saved = tagRepository.save(tag);
-        tagRegistry.registerTag(saved);
-        calcEngine.invalidate(saved.getId());
         eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
                 saved.getId(),
                 saved.getConnection() != null ? saved.getConnection().getId() : null));
@@ -58,23 +64,22 @@ public class TagService {
     @Transactional
     public List<Tag> saveAll(List<Tag> tags) {
         List<Tag> saved = tagRepository.saveAll(tags);
-        saved.forEach(t -> {
-            tagRegistry.registerTag(t);
-            calcEngine.invalidate(t.getId());
-        });
-        saved.stream()
+        Set<Long> connIds = saved.stream()
                 .map(t -> t.getConnection() != null ? t.getConnection().getId() : null)
-                .filter(Objects::nonNull).distinct()
+                .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
+        boolean hasCalcOnly = connIds.contains(null);
+        connIds.stream().filter(Objects::nonNull).distinct()
                 .forEach(connId -> eventPublisher.publishEvent(
                         new com.opcproxy.opcda.async.TagConfigChangedEvent(null, connId)));
+        if (hasCalcOnly) {
+            eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(null, null));
+        }
         return saved;
     }
 
     @Transactional
     public void delete(Long id) {
         Tag tag = tagRepository.findById(id).orElse(null);
-        calcEngine.invalidate(id);
-        tagRegistry.unregisterTag(id);
         tagRepository.deleteById(id);
         if (tag != null) {
             eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
@@ -91,17 +96,13 @@ public class TagService {
     @Transactional
     public int deleteAll() {
         List<Tag> tags = tagRepository.findAll();
-        tags.forEach(t -> {
-            calcEngine.invalidate(t.getId());
-            tagRegistry.unregisterTag(t.getId());
-        });
         tagRepository.deleteAllInBatch();
         if (!tags.isEmpty()) {
-            eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
-                    null, null));
+            eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(null, null));
         }
         return tags.size();
     }
+
 
     @Transactional
     public void setEnabled(Long id, boolean enabled) {
@@ -124,28 +125,22 @@ public class TagService {
 
     private int applyEnabledBulk(List<Tag> tags, boolean enabled, Long connIdForEvent) {
         int changed = 0;
-        java.time.Instant now = java.time.Instant.now();
         for (Tag t : tags) {
             boolean cur = Boolean.TRUE.equals(t.getEnabled());
-            if (cur == enabled) {
-                if (!enabled) {
-                    tagRegistry.registerTag(t);
-                    tagRegistry.updateTagValue(t.getId(), null, "Bad_Disabled", now);
-                }
-                continue;
-            }
+            if (cur == enabled) continue;
             t.setEnabled(enabled);
-            tagRegistry.registerTag(t);
-            if (!enabled) tagRegistry.updateTagValue(t.getId(), null, "Bad_Disabled", now);
             changed++;
         }
         if (changed > 0) {
             tagRepository.saveAll(tags);
+            // «Bad_Disabled» проставит TagRegistry.onTagConfigChanged → registerTag.
+            // Для уже включённых/выключенных тегов (cur==enabled) — ничего не делаем.
             eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
-                    null, connIdForEvent));       // null tagId => syncAll-дебаунс + wakeUp поллеров
+                    null, connIdForEvent));
         }
         return changed;
     }
+
     /** Этап 3 (ТЗ 4.2 §4.5, T-05): уникальное имя копии — base, base_1, base_2… */
     public String uniqueTagName(String base) {
         String name = base;
@@ -158,23 +153,14 @@ public class TagService {
     /** П.1.2 + ТЗ §11.3.6: изменение enabled меняет набор подписки — событие поллеру. */
     private boolean applyEnabled(Tag tag, boolean enabled) {
         boolean cur = Boolean.TRUE.equals(tag.getEnabled());
-        if (cur == enabled) {
-            if (!enabled) {
-                tagRegistry.registerTag(tag);
-                tagRegistry.updateTagValue(tag.getId(), null, "Bad_Disabled", java.time.Instant.now());
-            }
-            return false;
-        }
+        if (cur == enabled) return false;
         tag.setEnabled(enabled);
         tagRepository.save(tag);
-        tagRegistry.registerTag(tag);
-        if (!enabled) {
-            tagRegistry.updateTagValue(tag.getId(), null, "Bad_Disabled", java.time.Instant.now());
-        }
         eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
                 tag.getId(), tag.getConnection() != null ? tag.getConnection().getId() : null));
         return true;
     }
+
     /**
      * A-п.1: имя копии тега — X_copy, X_copy1, X_copy2… (без "_1" через подчёркивание).
      */
@@ -211,6 +197,9 @@ public class TagService {
         copy.setPublishMqtt(false);                          // копия не публикуется
         copy.setMqttDeadband(src.getMqttDeadband());
         copy.setMqttTopicOverride(null);                     // не публикуется — override не нужен
+        copy.setSimulated(src.getSimulated());
+        copy.setSimulationConfig(src.getSimulationConfig());
+        copy.setSimulationQualityMode(src.getSimulationQualityMode());
         // === ФИКС: переносим критичные поля ===
         copy.setUseDefaultValue(src.getUseDefaultValue());
         copy.setDefaultValue(src.getDefaultValue());
@@ -230,17 +219,13 @@ public class TagService {
     @Transactional
     public int deleteByConnection(Long connectionId) {
         List<Tag> tags = tagRepository.findByConnectionId(connectionId);
-        tags.forEach(t -> {
-            calcEngine.invalidate(t.getId());
-            tagRegistry.unregisterTag(t.getId());
-            tagRepository.delete(t);
-        });
+        tags.forEach(tagRepository::delete);
         if (!tags.isEmpty()) {
-            eventPublisher.publishEvent(new TagConfigChangedEvent(
-                    null, connectionId));
+            eventPublisher.publishEvent(new TagConfigChangedEvent(null, connectionId));
         }
         return tags.size();
     }
+
     /** Пагинируемый список для REST (7000 тегов одним ответом — не вариант, НФТ-06). */
     @Transactional(readOnly = true)
     public Page<Tag> findPage(String connectionName,

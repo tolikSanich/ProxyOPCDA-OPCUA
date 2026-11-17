@@ -1,6 +1,7 @@
 package com.opcproxy.ui.views;
 
 import com.opcproxy.opcda.ConnectionState;
+import com.opcproxy.opcda.OpcDaConnectionManager;
 import com.opcproxy.opcda.async.ConnectionTestService;
 import com.opcproxy.opcda.discovery.OpcDaDiscoveryService;
 import com.opcproxy.persistence.entity.OpcDaConnection;
@@ -35,19 +36,6 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
 
-/**
- * Экран списка OPC DA-подключений.
- *
- * Этап 0 (ТЗ §11): все операции с DCOM — только асинхронно:
- *  - Test Connection -> ConnectionTestService (фоновый VT, кнопка не блокирует UI);
- *  - Reconnect/Delete/Enable -> ConnectionService публикует событие,
- *   LifecycleService выполняет DCOM в фоне;
- *  - статусы обновляются событием через ConnectionStatusBroadcaster
- *    (подписка живёт строго между onAttach/onDetach).
- *
- * Легаси-метод testConnection(OpcDaClient напрямую) удалён — View больше
- * не зависит от DCOM-клиента (T-33: в ui/views нет прямых вызовов OpcDaClient).
- */
 @Slf4j
 @PageTitle("OPC DA Connections")
 @Route(value = "connections", layout = MainLayout.class)
@@ -59,32 +47,27 @@ public class ConnectionsView extends VerticalLayout {
     private final ConnectionStatusBroadcaster statusBroadcaster;
     private final Grid<OpcDaConnection> grid = new Grid<>();
     private final ConnectionsDialog dialog;
-    private final UserOpcService userOpcService;
-    private final OpcDaDiscoveryService discoveryService;
-    private final PasswordCipher passwordCipher;
-
-    /** Отписка от broadcaster; null = не подписаны. */
+    private final OpcDaConnectionManager opcDaConnectionManager;
     private Runnable statusUnsubscribe;
 
     public ConnectionsView(ConnectionService connectionService,
                            ConnectionTestService connectionTestService,
-                           ConnectionStatusBroadcaster statusBroadcaster, UserOpcService userOpcService, OpcDaDiscoveryService discoveryService, PasswordCipher passwordCipher) {
+                           ConnectionStatusBroadcaster statusBroadcaster,
+                           UserOpcService userOpcService,
+                           OpcDaDiscoveryService discoveryService,
+                           PasswordCipher passwordCipher,
+                           OpcDaConnectionManager opcDaConnectionManager) {
         this.connectionService = connectionService;
         this.connectionTestService = connectionTestService;
         this.statusBroadcaster = statusBroadcaster;
-        this.userOpcService = userOpcService;
-        this.discoveryService = discoveryService;
-        this.passwordCipher = passwordCipher;
-        this.dialog = new ConnectionsDialog(connectionService, connectionTestService,
-                userOpcService, this::refreshGrid, discoveryService,passwordCipher);
+        this.opcDaConnectionManager = opcDaConnectionManager;
+        this.dialog = new ConnectionsDialog(connectionService, connectionTestService, userOpcService, this::refreshGrid, discoveryService, passwordCipher);
 
         addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         setWidthFull();
-
         createHeader();
         createGrid();
         createContextMenu();
-
         refreshGrid();
     }
 
@@ -104,7 +87,6 @@ public class ConnectionsView extends VerticalLayout {
         header.setWidthFull();
         header.setAlignItems(FlexComponent.Alignment.CENTER);
         header.expand(title);
-
         add(header);
     }
 
@@ -113,74 +95,57 @@ public class ConnectionsView extends VerticalLayout {
         grid.setHeight("500px");
         grid.setSelectionMode(Grid.SelectionMode.SINGLE);
 
-        grid.addColumn(OpcDaConnection::getName)
-                .setHeader("Name")
-                .setFlexGrow(2)
-                .setSortable(true)
-                .setResizable(true);
-
-        grid.addColumn(OpcDaConnection::getHost)
-                .setHeader("Host")
-                .setFlexGrow(1)
-                .setResizable(true);
-
-        grid.addColumn(OpcDaConnection::getProgIdOrClsid)
-                .setHeader("ProgID / CLSID")
-                .setFlexGrow(1)
-                .setResizable(true);
-
-        grid.addComponentColumn(this::createStatusBadge)
-                .setHeader("Status")
-                .setFlexGrow(1);
-
-        grid.addColumn(conn -> conn.getDefaultReadMode().name())
-                .setHeader("Mode")
-                .setFlexGrow(1)
-                .setResizable(true);
-
-        grid.addColumn(conn -> conn.getDefaultRefreshPeriodMs() + " ms")
-                .setHeader("Polling")
-                .setFlexGrow(1)
-                .setResizable(true);
-
+        grid.addColumn(OpcDaConnection::getName).setHeader("Name").setFlexGrow(2).setSortable(true).setResizable(true);
+        grid.addColumn(OpcDaConnection::getHost).setHeader("Host").setFlexGrow(1).setResizable(true);
+        grid.addColumn(OpcDaConnection::getProgIdOrClsid).setHeader("ProgID / CLSID").setFlexGrow(1).setResizable(true);
+        grid.addComponentColumn(this::createStatusBadge).setHeader("Status").setFlexGrow(1);
+        grid.addColumn(conn -> conn.getDefaultReadMode().name()).setHeader("Mode").setFlexGrow(1).setResizable(true);
+        grid.addColumn(conn -> conn.getDefaultRefreshPeriodMs() + " ms").setHeader("Polling").setFlexGrow(1).setResizable(true);
         grid.addColumn(conn -> {
-                    int errors = connectionService.getErrorCount(conn.getId());
-                    return errors > 0 ? String.valueOf(errors) : "-";
-                })
-                .setHeader("Errors")
-                .setFlexGrow(1)
-                .setResizable(true);
+            int errors = connectionService.getErrorCount(conn.getId());
+            return errors > 0 ? String.valueOf(errors) : "-";
+        }).setHeader("Errors").setFlexGrow(1).setResizable(true);
 
         grid.addComponentColumn(conn -> {
-                    Span badge = new Span(Boolean.TRUE.equals(conn.getEnabled()) ? "YES" : "NO");
-                    badge.addClassNames(
-                            LumoUtility.Padding.Horizontal.SMALL,
-                            LumoUtility.Padding.Vertical.XSMALL,
-                            LumoUtility.BorderRadius.MEDIUM,
-                            LumoUtility.FontSize.XSMALL,
-                            LumoUtility.FontWeight.BOLD
-                    );
-                    if (Boolean.TRUE.equals(conn.getEnabled())) {
-                        badge.getStyle().set("background-color", "var(--lumo-success-contrast-color)");
-                        badge.getStyle().set("color", "var(--lumo-success-color)");
-                    } else {
-                        badge.getStyle().set("background-color", "var(--lumo-error-contrast-color)");
-                        badge.getStyle().set("color", "var(--lumo-error-color)");
-                    }
-                    return badge;
-                })
-                .setHeader("Enabled")
-                .setFlexGrow(1);
+            Span badge = new Span(Boolean.TRUE.equals(conn.getEnabled()) ? "YES" : "NO");
+            badge.addClassNames(LumoUtility.Padding.Horizontal.SMALL, LumoUtility.Padding.Vertical.XSMALL, LumoUtility.BorderRadius.MEDIUM, LumoUtility.FontSize.XSMALL, LumoUtility.FontWeight.BOLD);
+            if (Boolean.TRUE.equals(conn.getEnabled())) {
+                badge.getStyle().set("background-color", "var(--lumo-success-contrast-color)");
+                badge.getStyle().set("color", "var(--lumo-success-color)");
+            } else {
+                badge.getStyle().set("background-color", "var(--lumo-error-contrast-color)");
+                badge.getStyle().set("color", "var(--lumo-error-color)");
+            }
+            return badge;
+        }).setHeader("Enabled").setFlexGrow(1);
+
+        grid.addComponentColumn(conn -> {
+            boolean isForced = opcDaConnectionManager.isForceDisconnected(conn.getId());
+            Icon icon = new Icon(isForced ? VaadinIcon.PLUG : VaadinIcon.POWER_OFF);
+            icon.setSize("20px");
+            icon.setColor(isForced ? "var(--lumo-success-color)" : "var(--lumo-error-color)");
+
+            Button forceDiscBtn = new Button(icon);
+            forceDiscBtn.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
+            forceDiscBtn.setTooltipText(isForced ? "Восстановить DCOM-связь" : "Разорвать DCOM-связь");
+            forceDiscBtn.addClickListener(e -> {
+                opcDaConnectionManager.toggleForceDisconnect(conn.getId());
+                refreshGrid();
+            });
+            return forceDiscBtn;
+        }).setHeader("Detach").setFlexGrow(1);
 
         add(grid);
     }
 
     private void createContextMenu() {
-        GridContextMenu<OpcDaConnection> contextMenu = grid.addContextMenu();
 
+        GridContextMenu<OpcDaConnection> contextMenu = grid.addContextMenu();
         GridMenuItem<OpcDaConnection> editItem = contextMenu.addItem("Edit");
         editItem.addMenuItemClickListener(e -> e.getItem().ifPresent(this::editConnection));
 
+
+        contextMenu.addComponent(new Hr());
         GridMenuItem<OpcDaConnection> testItem = contextMenu.addItem("Test Connection");
         testItem.addMenuItemClickListener(e -> e.getItem().ifPresent(this::testConnection));
 
@@ -190,18 +155,18 @@ public class ConnectionsView extends VerticalLayout {
 
         GridMenuItem<OpcDaConnection> deleteItem = contextMenu.addItem("Delete");
         deleteItem.addMenuItemClickListener(e -> e.getItem().ifPresent(this::confirmDelete));
+
+        GridMenuItem<OpcDaConnection> forceDiscItem = contextMenu.addItem("Force Disconnect / Reconnect");
+        forceDiscItem.addMenuItemClickListener(e -> e.getItem().ifPresent(conn -> {
+            opcDaConnectionManager.toggleForceDisconnect(conn.getId());
+            refreshGrid();
+        }));
     }
 
     private Span createStatusBadge(OpcDaConnection connection) {
         ConnectionState state = connectionService.getStatus(connection.getId());
         Span badge = new Span(state.name());
-        badge.addClassNames(
-                LumoUtility.Padding.Horizontal.SMALL,
-                LumoUtility.Padding.Vertical.XSMALL,
-                LumoUtility.BorderRadius.MEDIUM,
-                LumoUtility.FontSize.XSMALL,
-                LumoUtility.FontWeight.BOLD
-        );
+        badge.addClassNames(LumoUtility.Padding.Horizontal.SMALL, LumoUtility.Padding.Vertical.XSMALL, LumoUtility.BorderRadius.MEDIUM, LumoUtility.FontSize.XSMALL, LumoUtility.FontWeight.BOLD);
 
         switch (state) {
             case CONNECTED -> {
@@ -220,39 +185,20 @@ public class ConnectionsView extends VerticalLayout {
         return badge;
     }
 
-    private void editConnection(OpcDaConnection connection) {
-        dialog.edit(connection);
-    }
+    private void editConnection(OpcDaConnection connection) { dialog.edit(connection); }
 
-    /**
-     * ТЗ §11.2.4: асинхронный тест из контекстного меню. Entity из Grid несёт
-     * passwordEncrypted = ENC(...) из БД — decrypt выполнится внутри OpcDaClient.
-     * Эксклюзивный слот executor'а защищает от параллельного test+connect:
-     * при занятом слоте пользователь сразу получит отказ, а не второй DCOM-вызов.
-     */
     private void testConnection(OpcDaConnection connection) {
-        Notification.show("Проверка подключения запущена...",
-                2000, Notification.Position.BOTTOM_END);
+        Notification.show("Проверка подключения запущена...", 2000, Notification.Position.BOTTOM_END);
         connectionTestService.testAsync(connection)
                 .whenComplete((result, ex) -> getUI().ifPresent(ui -> ui.access(() -> {
-                    if (ex != null) {
-                        Notification.show("Ошибка: " + ex.getMessage(),
-                                5000, Notification.Position.MIDDLE);
-                    } else {
-                        Notification.show(result.message(),
-                                result.success() ? 3000 : 6000,
-                                Notification.Position.MIDDLE);
-                    }
+                    if (ex != null) Notification.show("Ошибка: " + ex.getMessage(), 5000, Notification.Position.MIDDLE);
+                    else Notification.show(result.message(), result.success() ? 3000 : 6000, Notification.Position.MIDDLE);
                 })));
     }
 
-    /** ТЗ §11.3.4: RECONNECT — событие; disconnect+connect в фоне. */
     private void reconnect(OpcDaConnection connection) {
         connectionService.reconnect(connection.getId());
-        Notification.show("Reconnecting to " + connection.getName(),
-                2000, Notification.Position.BOTTOM_END);
-        // Статус придёт событием через broadcaster (accessLater-«костыль» удалён:
-        // reconnect асинхронный, через 1 сек результата ещё не будет)
+        Notification.show("Reconnecting to " + connection.getName(), 2000, Notification.Position.BOTTOM_END);
     }
 
     private void confirmDelete(OpcDaConnection connection) {
@@ -262,37 +208,25 @@ public class ConnectionsView extends VerticalLayout {
         dialog.setConfirmText("Delete");
         dialog.setConfirmButtonTheme("error primary");
         dialog.addConfirmListener(e -> {
-            connectionService.delete(connection.getId());   // запись сразу, DCOM-disconnect в фоне
+            connectionService.delete(connection.getId());
             refreshGrid();
             Notification.show("Connection deleted", 2000, Notification.Position.BOTTOM_END);
         });
         dialog.open();
     }
 
-    // ------------------------------------------------------------------
-    // Broadcaster: мгновенное обновление статусов (Этап 0)
-    // ------------------------------------------------------------------
-
     @Override
     protected void onAttach(AttachEvent event) {
         super.onAttach(event);
         UI ui = event.getUI();
-        // ФИКС: раньше здесь был скопированный код MasterDetailView (tagValueSpans,
-        // qualitySignature, masterGrid...) — несуществующие члены. Этот View не
-        // показывает теги: единственное, что нужно, — перерисовать бейджи статусов.
         statusUnsubscribe = statusBroadcaster.subscribe(ev -> {
-            try {
-                ui.access(this::refreshGrid);
-            } catch (Exception ignore) { /* UI закрыт — broadcaster отпишет */ }
+            try { ui.access(this::refreshGrid); } catch (Exception ignore) { }
         });
     }
 
     @Override
     protected void onDetach(DetachEvent event) {
-        if (statusUnsubscribe != null) {
-            statusUnsubscribe.run();
-            statusUnsubscribe = null;
-        }
+        if (statusUnsubscribe != null) { statusUnsubscribe.run(); statusUnsubscribe = null; }
         super.onDetach(event);
     }
 

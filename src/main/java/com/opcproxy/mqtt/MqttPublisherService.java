@@ -1,8 +1,9 @@
 package com.opcproxy.mqtt;
 
-import com.opcproxy.persistence.entity.Tag;
-import com.opcproxy.persistence.enums.SourceType;
+import com.opcproxy.core.Quality;
+import com.opcproxy.core.SubscriptionState;
 import com.opcproxy.persistence.repository.TagRepository;
+import com.opcproxy.simulation.SimulationConfig;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.tags.TagValueUpdatedEvent;
 import jakarta.annotation.PreDestroy;
@@ -71,7 +72,10 @@ public class MqttPublisherService implements MqttCallbackExtended {
     /**
      * Снапшот настроек публикации: tagId -> TagConf.
      */
-    private record TagConf(String name, boolean publish, Double deadband, boolean enabled, String mqttTopicOverride) {
+    private record TagConf(String name, boolean publish,
+                           Double deadband, boolean enabled,
+                           String mqttTopicOverride, boolean useDefaultValue,
+                           boolean simulated, String simulationMode) {
     }
 
     /**
@@ -243,16 +247,16 @@ public class MqttPublisherService implements MqttCallbackExtended {
         String statusName = event.getTagName();
         String parentName = TagRegistry.parentNameOf(statusName);
         TagConf parentConf = tagConfigsByName.get(parentName);
-        if (parentConf == null) return;   // родитель не публикуется — _status тоже
+        if (parentConf == null || !parentConf.useDefaultValue()) return; // P-Status: публикуем только если галочка стоит
 
         String topic = (parentConf.mqttTopicOverride() != null
                 && !parentConf.mqttTopicOverride().isBlank())
                 ? parentConf.mqttTopicOverride() + "_status"
                 : props.getBaseTopic() + "/tags/" + statusName;
 
-        byte[] payload = buildJson(statusName, event.getValue(), "Good")
-                .getBytes(StandardCharsets.UTF_8);
-        BufferedMessage msg = new BufferedMessage(topic, payload, props.getQos(), false);
+        byte[] payload = buildJson(statusName, event.getValue(), "Good",
+                SubscriptionState.CONNECTED).getBytes(StandardCharsets.UTF_8);
+        BufferedMessage msg = new BufferedMessage(topic, payload, props.getQos(), props.isRetain());
         if (!batchBuffer.offer(msg)) {
             metrics.recordMessageDropped();
             log.warn("MQTT batch buffer full, _status message dropped: {}", statusName);
@@ -291,7 +295,9 @@ public class MqttPublisherService implements MqttCallbackExtended {
             }
 
             // Формируем payload и кладём в batchBuffer
-            byte[] payload = buildJson(conf.name(), value, quality).getBytes(StandardCharsets.UTF_8);
+            byte[] payload = buildJson(conf.name(), value, quality,
+                    event.getSubscriptionState(), conf.simulated(), conf.simulationMode())
+                    .getBytes(StandardCharsets.UTF_8);
 
             // ИСПОЛЬЗУЕМ ПЕРЕОПРЕДЕЛЕННЫЙ ТОПИК (Этап 4)
             String topic = resolveTopic(conf);
@@ -329,10 +335,14 @@ public class MqttPublisherService implements MqttCallbackExtended {
     // ------------------------------------------------------------------
     @Scheduled(fixedDelayString = "${app.mqtt.batch-interval-ms:100}")
     public void publishBatch() {
-        if (!props.isEnabled() || batchBuffer.isEmpty()) return;
-        MqttClient c = this.client;                    // рестарт может занулить поле
-        if (c == null || !c.isConnected()) return;     // между проверкой и publish
+        if (!props.isEnabled()) return;
+        MqttClient c = this.client;
+        if (c == null || !c.isConnected()) return;
 
+        // P0-9: дрен outbox при каждом тике, если непуст (страховка от «залипания»)
+        if (!outbox.isEmpty()) drainOutbox(c);
+
+        if (batchBuffer.isEmpty()) return;
         List<BufferedMessage> batch = new ArrayList<>();
         batchBuffer.drainTo(batch, props.getBatchSize());
         if (batch.isEmpty()) return;
@@ -371,16 +381,24 @@ public class MqttPublisherService implements MqttCallbackExtended {
             Map<Long, TagConf> newById = new ConcurrentHashMap<>();
             Map<String, TagConf> newByName = new ConcurrentHashMap<>();
             for (TagRepository.MqttConf c : tagRepository.findMqttConfigs()) {
+                String simMode = null;
+                if (Boolean.TRUE.equals(c.getSimulated())) {
+                    simMode = SimulationConfig.parse(c.getSimulationConfig()).mode().name();
+                }
+
                 TagConf conf = new TagConf(
                         c.getName(),
                         true,
                         c.getMqttDeadband() != null ? c.getMqttDeadband().doubleValue() : null,
                         true,
-                        c.getMqttTopicOverride());
+                        c.getMqttTopicOverride(),
+                        Boolean.TRUE.equals(c.getUseDefaultValue()),
+                        Boolean.TRUE.equals(c.getSimulated()),
+                        simMode);
                 newById.put(c.getId(), conf);
                 newByName.put(c.getName(), conf);
             }
-            this.tagConfigs = newById;                    // D4: атомарная подмена
+            this.tagConfigs = newById;
             this.tagConfigsByName = newByName;
 
             if (lastPublishedNumeric.size() > newById.size() * 2) {
@@ -405,9 +423,14 @@ public class MqttPublisherService implements MqttCallbackExtended {
     @Override
     public void connectComplete(boolean reconnect, String serverURI) {
         log.info("MQTT connectComplete (reconnect={}) to {}", reconnect, serverURI);
-        if (!reconnect) return;               // при первом старте outbox пуст
-        MqttClient c = this.client;           // ФИКС: рестарт клиента может занулить поле
-        if (c == null) return;
+        // P0-9: дрен на ЛЮБОМ успешном коннекте. При ручном restartClient
+        // Paho даёт reconnect=false, но outbox мог накопиться с прошлого раза.
+        MqttClient c = this.client;
+        if (c == null || !c.isConnected()) return;
+        drainOutbox(c);
+    }
+
+    private void drainOutbox(MqttClient c) {
         int drained = 0;
         BufferedMessage msg;
         while ((msg = outbox.poll()) != null) {
@@ -417,7 +440,7 @@ public class MqttPublisherService implements MqttCallbackExtended {
                     drained++;
                     metrics.recordPublishSuccess();
                 } else {
-                    outbox.offer(msg);        // связь снова порвалась — вернуть и выйти
+                    outbox.offer(msg);
                     break;
                 }
             } catch (Exception e) {
@@ -426,29 +449,48 @@ public class MqttPublisherService implements MqttCallbackExtended {
                 break;
             }
         }
-        if (drained > 0) log.info("MQTT outbox drained: {} messages after reconnect", drained);
+        if (drained > 0) log.info("MQTT outbox drained: {} messages", drained);
         metrics.updateBufferSize(batchBuffer.size() + outbox.size());
     }
 
-    /**
-     * Компактный JSON без внешних зависимостей.
-     */
-    private String buildJson(String tag, Object value, String quality) {
+    private String buildJson(String tag, Object value, String quality,
+                             SubscriptionState sub, boolean simulated, String simulationMode) {
+        quality = Quality.of(quality).baseLabel();
+
         String v;
         if (value == null) {
             v = "null";
         } else if (value instanceof Number || value instanceof Boolean) {
             v = value.toString();
         } else if (value instanceof org.eclipse.milo.opcua.stack.core.types.builtin.DateTime dt) {
-            // ФИКС: явный ISO-8601 UTC — формат toString() Milo зависит от версии SDK
             v = "\"" + TS_FMT.format(dt.getJavaDate().toInstant()) + "\"";
         } else {
-            v = "\"" + value.toString()
-                    .replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+            v = "\"" + value.toString().replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
         }
-        return "{\"tag\":\"" + tag + "\",\"value\":" + v
-                + ",\"quality\":\"" + quality + "\""
-                + ",\"timestamp\":\"" + TS_FMT.format(Instant.now()) + "\"}";
+
+        StringBuilder sb = new StringBuilder(128);
+        sb.append("{\"tag\":\"").append(tag).append("\"")
+                .append(",\"value\":").append(v)
+                .append(",\"quality\":\"").append(quality).append("\"");
+        if (sub != null) {
+            sb.append(",\"subscription\":\"").append(sub.name()).append("\"");
+        }
+        if (simulated) {
+            sb.append(",\"simulated\":true");
+            if (simulationMode != null) {
+                sb.append(",\"simulationMode\":\"").append(simulationMode).append("\"");
+            }
+        }
+        sb.append(",\"timestamp\":\"").append(TS_FMT.format(Instant.now())).append("\"}");
+        return sb.toString();
+    }
+
+    // Совместимость
+    private String buildJson(String tag, Object value, String quality, SubscriptionState sub) {
+        return buildJson(tag, value, quality, sub, false, null);
+    }
+    private String buildJson(String tag, Object value, String quality) {
+        return buildJson(tag, value, quality, null);
     }
 
     // ------------------------------------------------------------------

@@ -1,13 +1,17 @@
-// src/main/java/com/opcproxy/tags/TagRegistry.java
 package com.opcproxy.tags;
 
+import com.opcproxy.core.*;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.enums.SourceType;
 import com.opcproxy.persistence.repository.TagRepository;
-import lombok.Data;
+import com.opcproxy.tags.chain.ChainItem;
+import com.opcproxy.tags.chain.ChainProcessEntry;
+import com.opcproxy.tags.chain.item.LevelAlarmChainItem;
+import com.opcproxy.tags.chain.item.ScaleInputItem;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
@@ -16,25 +20,24 @@ import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.time.Instant;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Optional;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
 
 @Component
 public class TagRegistry {
     private static final Logger log = LoggerFactory.getLogger(TagRegistry.class);
-    /** Суффикс для виртуальных _status тегов. */
     public static final String STATUS_SUFFIX = "_status";
 
     private final ApplicationEventPublisher eventPublisher;
     private final TagRepository tagRepository;
 
-    private final Map<Long, TagValue> tagValues = new ConcurrentHashMap<>();
-    /** Имя -> значение; включает виртуальные _status теги. */
-    private final Map<String, TagValue> tagValuesByName = new ConcurrentHashMap<>();
+    @Value("${app.opcda.ignore-timestamp-only-change:true}")
+    private boolean ignoreTimestampOnlyChange;
 
-    // Кэш конфигурации тегов (инвалидируется при TagConfigChangedEvent)
+    private final Map<Long, TagValue> tagValues = new ConcurrentHashMap<>();
+    private final Map<String, TagValue> tagValuesByName = new ConcurrentHashMap<>();
     private final Map<Long, Tag> tagConfigCache = new ConcurrentHashMap<>();
 
     public TagRegistry(ApplicationEventPublisher eventPublisher, TagRepository tagRepository) {
@@ -44,61 +47,108 @@ public class TagRegistry {
 
     private volatile boolean initialized = false;
 
+    public TagValueSnapshot getSnapshot(Long tagId) {
+        TagValue tv = tagValues.get(tagId);
+        return tv != null ? tv.snapshot() : null;
+    }
+
     @EventListener(ApplicationReadyEvent.class)
     public void init() {
         if (initialized) return;
         initialized = true;
         log.info("Initializing Tag Registry");
-        tagRepository.findAllEnabled().forEach(this::registerTag);
-        log.info("Tag Registry initialized with {} tags (+ {} _status virtual)",
-                tagValues.size(), tagValues.size());
+        Instant now = Instant.now();
+        int disabled = 0;
+        for (Tag t : tagRepository.findAll()) {
+            registerTag(t);
+            if (!Boolean.TRUE.equals(t.getEnabled())) {
+                updateTagValue(t.getId(), null, "Bad_Disabled", now);
+                disabled++;
+            }
+        }
+        log.info("Tag Registry initialized: {} tags (+{} _status virtual, {} disabled)",
+                tagValues.size(), tagValues.size(), disabled);
+    }
+
+    private boolean shouldApplyDefaultValue(String quality) {
+        Quality q = Quality.of(quality);
+        return (q.isBad() || q.isUncertain()) && q != Quality.BAD_DISABLED;
     }
 
     // ====================================================================
     // Обновление значения тега (реального + виртуального _status)
     // ====================================================================
-// TagRegistry.java — updateTagValue()
+    /** Совместимость: трактуем как DA. */
     public void updateTagValue(Long tagId, Object value, String quality, Instant timestamp) {
+        updateTagValue(tagId, value, quality, timestamp, TagUpdateSource.DA);
+    }
+    /**
+     * P0-22: обновление значения с указанием источника.
+     * При {@code simulated=true} и source=DA/CALC — пишется только underlying,
+     * видимое значение остаётся за TagSimulationService.
+     */
+    public void updateTagValue(Long tagId, Object value, String quality, Instant timestamp,
+                               TagUpdateSource source) {
         TagValue tagValue = tagValues.get(tagId);
         if (tagValue == null) return;
 
         Object effectiveValue = value;
         String effectiveQuality = quality;
 
-        if (isBadOrUncertain(quality)) {
-            Tag tagConfig = tagConfigCache.get(tagId);
-            if (tagConfig == null) {
-                tagConfig = tagRepository.findById(tagId).orElse(null);
-                if (tagConfig != null) tagConfigCache.put(tagId, tagConfig);
-            }
-            if (tagConfig != null
-                    && tagConfig.getSourceType() == SourceType.DA          // ← DA-only
-                    && Boolean.TRUE.equals(tagConfig.getUseDefaultValue())) {
-                effectiveValue = parseDefaultValue(tagConfig.getDefaultValue(), tagConfig.getDataType());
-                effectiveQuality = applyQualityMode(tagConfig.getDefaultQualityMode(), quality);
-                log.debug("Tag '{}': applied default value {} (quality {} -> {})",
-                        tagConfig.getName(), effectiveValue, quality, effectiveQuality);
-            }
+        // Default value применяется только для DA и не для simulated
+        Tag tagConfig = tagConfigCache.get(tagId);
+        if (tagConfig == null) {
+            tagConfig = tagRepository.findById(tagId).orElse(null);
+            if (tagConfig != null) tagConfigCache.put(tagId, tagConfig);
+        }
+        boolean isSimulated = tagConfig != null && Boolean.TRUE.equals(tagConfig.getSimulated());
+
+        // P0-22: при симуляции DA/CALC-источники пишут только в underlying
+        if (isSimulated && (source == TagUpdateSource.DA || source == TagUpdateSource.CALC)) {
+            Object variantInput = (effectiveValue instanceof
+                    org.eclipse.milo.opcua.stack.core.types.builtin.DateTime dt)
+                    ? dt.getJavaDate().toInstant() : effectiveValue;
+            tagValue.updateUnderlying(Variant.valueOf(variantInput),
+                    effectiveQuality != null ? effectiveQuality : "Bad", timestamp);
+            return;
         }
 
-        // === ИСПРАВЛЕНО: используем effective* ===
-        boolean changed = !Objects.equals(tagValue.getValue(), effectiveValue)
-                || !Objects.equals(tagValue.getQuality(), effectiveQuality);
+        if (!isSimulated && shouldApplyDefaultValue(quality)
+                && tagConfig != null
+                && tagConfig.getSourceType() == SourceType.DA
+                && Boolean.TRUE.equals(tagConfig.getUseDefaultValue())) {
+            effectiveValue = parseDefaultValue(tagConfig.getDefaultValue(), tagConfig.getDataType());
+            effectiveQuality = applyQualityMode(tagConfig.getDefaultQualityMode(), quality);
+        }
 
-        tagValue.setValue(effectiveValue);
-        tagValue.setQuality(effectiveQuality);
-        tagValue.setTimestamp(timestamp);
+        TagValueSnapshot old = tagValue.snapshot();
 
-        if (changed) {
-            // Публикуем событие с ФАКТИЧЕСКИМИ значениями (после подмены)
+        Object variantInput = (effectiveValue instanceof
+                org.eclipse.milo.opcua.stack.core.types.builtin.DateTime dt)
+                ? dt.getJavaDate().toInstant() : effectiveValue;
+
+        Variant newValue = Variant.valueOf(variantInput);
+        SubscriptionState newSub = SubscriptionState.fromQuality(effectiveQuality);
+
+        tagValue.updatePrimary(newValue, effectiveQuality, timestamp, newSub);
+        TagValueSnapshot updated = tagValue.snapshot();
+
+        boolean valueChanged = !old.value().equals(updated.value());
+        boolean qualityChanged = !old.quality().equals(updated.quality());
+        boolean subChanged = old.subscriptionState() != updated.subscriptionState();
+        boolean attrsChanged = !old.attributes().equals(updated.attributes());
+        boolean timestampChanged = !old.timestamp().equals(updated.timestamp());
+
+        boolean publish = valueChanged || qualityChanged || subChanged || attrsChanged
+                || (!ignoreTimestampOnlyChange && timestampChanged);
+
+        if (publish) {
+            Object eventValue = updated.value().isNull() ? null : updated.value().getValue();
             eventPublisher.publishEvent(new TagValueUpdatedEvent(
-                    this, tagId, effectiveValue, effectiveQuality, timestamp));
+                    this, tagId, eventValue, updated.quality(), timestamp, null,
+                    updated.subscriptionState(), updated.attributes()));
             updateStatusTag(tagId, tagValue, timestamp);
         }
-    }
-
-    private boolean isBadOrUncertain(String quality) {
-        return quality != null && (quality.startsWith("Bad") || quality.startsWith("Uncertain"));
     }
 
     private String applyQualityMode(com.opcproxy.persistence.enums.DefaultQualityMode mode, String original) {
@@ -110,7 +160,6 @@ public class TagRegistry {
     }
 
     private Object parseDefaultValue(String raw, DataType type) {
-
         if (raw == null || raw.isBlank()) return null;
         try {
             return switch (type) {
@@ -119,6 +168,13 @@ public class TagRegistry {
                 case FLOAT -> Float.parseFloat(raw);
                 case DOUBLE -> Double.parseDouble(raw);
                 case STRING -> raw;
+                case DATETIME -> {
+                    String v = raw.trim();
+                    try { yield java.time.Instant.parse(v); }
+                    catch (Exception ignore) {}
+                    try { yield java.time.LocalDateTime.parse(v).toInstant(java.time.ZoneOffset.UTC); }
+                    catch (Exception ignore) { yield v; }
+                }
                 default -> raw;
             };
         } catch (Exception e) {
@@ -127,88 +183,168 @@ public class TagRegistry {
         }
     }
 
-
-
-    @TransactionalEventListener(
-            phase = TransactionPhase.AFTER_COMMIT,
-            fallbackExecution = true)
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onTagConfigChanged(com.opcproxy.opcda.async.TagConfigChangedEvent e) {
-        if (e.tagId() != null) tagConfigCache.remove(e.tagId());
-        else tagConfigCache.clear();
+        if (e.tagId() != null) {
+            // P0-19: mutation реестра ТОЛЬКО после коммита — иначе при откате
+            // транзакции runtime расходится с БД (особенно CSV replace).
+            tagConfigCache.remove(e.tagId());
+            tagRepository.findById(e.tagId()).ifPresentOrElse(
+                    this::registerTag,
+                    () -> unregisterTag(e.tagId()));   // тег удалён — снять из реестра
+        } else {
+            tagConfigCache.clear();
+            // Полная перерегистрация: удалить то, чего нет в БД, и зарегистрировать новое
+            Set<Long> dbIds = tagRepository.findAll().stream().map(Tag::getId).collect(Collectors.toSet());
+            new HashSet<>(tagValues.keySet()).stream()
+                    .filter(id -> !dbIds.contains(id))
+                    .forEach(this::unregisterTag);
+            tagRepository.findAll().forEach(this::registerTag);
+        }
     }
-    /**
-     * Обновление виртуального _status тега.
-     * Значение = boolean (true если Good, false иначе).
-     * Качество всегда Good (сам _status всегда доступен).
-     */
+
+    private void syncStatusTag(Tag tag) {
+        if (tag == null) return;
+        boolean needStatus = Boolean.TRUE.equals(tag.getUseDefaultValue())
+                && tag.getSourceType() != null;   // DA + CALC оба
+        String statusName = tag.getName() + STATUS_SUFFIX;
+
+        if (needStatus && !tagValuesByName.containsKey(statusName)) {
+            TagValue statusValue = new TagValue(statusName);
+            statusValue.updatePrimary(
+                    Variant.valueOf(Quality.of(tagQualityOf(tag.getId())).isGood()),
+                    "Good", Instant.now(), SubscriptionState.CONNECTED);
+            tagValuesByName.put(statusName, statusValue);
+        } else if (!needStatus && tagValuesByName.containsKey(statusName)) {
+            tagValuesByName.remove(statusName);
+        }
+    }
+
+    private String tagQualityOf(Long tagId) {
+        TagValue tv = tagValues.get(tagId);
+        return tv != null ? tv.getQuality() : "Bad";
+    }
+
     private void updateStatusTag(Long parentId, TagValue parent, Instant timestamp) {
+        Tag tagConfig = tagConfigCache.get(parentId);
+        if (tagConfig == null) {
+            tagConfig = tagRepository.findById(parentId).orElse(null);
+            if (tagConfig != null) tagConfigCache.put(parentId, tagConfig);
+        }
+        if (tagConfig == null || !Boolean.TRUE.equals(tagConfig.getUseDefaultValue())) return;
+
         String statusName = parent.getName() + STATUS_SUFFIX;
         TagValue statusValue = tagValuesByName.get(statusName);
-        if (statusValue == null) return;
+        if (statusValue == null) {
+            statusValue = new TagValue(statusName);
+            tagValuesByName.put(statusName, statusValue);
+        }
 
-        boolean isGood = parent.getQuality() != null
-                && parent.getQuality().startsWith("Good");
-        boolean changed = !Objects.equals(statusValue.getValue(), isGood);
-        statusValue.setValue(isGood);
-        statusValue.setQuality("Good");
-        statusValue.setTimestamp(timestamp);
+        boolean isGood = Quality.of(parent.getQuality()).isGood();
+        Variant newValue = Variant.valueOf(isGood);
+        TagValueSnapshot old = statusValue.snapshot();
+        boolean changed = !old.value().equals(newValue);
+
+        statusValue.updatePrimary(newValue, "Good", timestamp, SubscriptionState.CONNECTED);
 
         if (changed) {
             eventPublisher.publishEvent(new TagValueUpdatedEvent(
-                    this, parentId, isGood, "Good", timestamp, statusName));
+                    this, parentId, isGood, "Good", timestamp, statusName,
+                    SubscriptionState.CONNECTED, Map.of()));
         }
     }
 
     // ====================================================================
-    // Регистрация тега (реальный + виртуальный _status)
+    // Регистрация тега (реальный + виртуальный _status + chain из attributes)
     // ====================================================================
     public void registerTag(Tag tag) {
         TagValue old = tagValues.get(tag.getId());
-
         TagValue fresh = new TagValue(tag.getName());
         TagValue oldStatus = null;
         if (old != null) {
-            fresh.setValue(old.getValue());
-            fresh.setQuality(old.getQuality());
-            fresh.setTimestamp(old.getTimestamp());
+            fresh.copyPrimaryFrom(old);
             tagValuesByName.remove(old.getName(), old);
             oldStatus = tagValuesByName.remove(old.getName() + STATUS_SUFFIX);
         }
         tagValues.put(tag.getId(), fresh);
         tagValuesByName.put(fresh.getName(), fresh);
 
-        String statusName = fresh.getName() + STATUS_SUFFIX;
-        TagValue statusValue = new TagValue(statusName);
-        if (oldStatus != null) {
-            statusValue.setValue(oldStatus.getValue());
-            statusValue.setQuality(oldStatus.getQuality());
-            statusValue.setTimestamp(oldStatus.getTimestamp());
-        } else {
-            statusValue.setValue(false);
-            statusValue.setQuality("Good");
-            statusValue.setTimestamp(Instant.now());
+        configureChain(tag, fresh);
+        fresh.setSimulatedFlag(Boolean.TRUE.equals(tag.getSimulated()));
+
+        if (Boolean.TRUE.equals(tag.getUseDefaultValue())) {
+            String statusName = fresh.getName() + STATUS_SUFFIX;
+            TagValue statusValue = new TagValue(statusName);
+            if (oldStatus != null) {
+                statusValue.copyPrimaryFrom(oldStatus);
+            } else {
+                // ФИКС п.1: стартуем из качества родителя, а не с FALSE
+                boolean parentGood = Quality.of(fresh.getQuality()).isGood();
+                statusValue.updatePrimary(Variant.valueOf(parentGood), "Good",
+                        Instant.now(), SubscriptionState.CONNECTED);
+            }
+            tagValuesByName.put(statusName, statusValue);
         }
-        tagValuesByName.put(statusName, statusValue);
+    }
+
+    private void configureChain(Tag tag, TagValue tagValue) {
+        TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
+
+        // Промышленный дефолт: Scale → LevelAlarm (уставки в EU).
+        // alarmOnScaledValue=false → LevelAlarm → Scale (алармы на «сыром» сигнале).
+        if (cfg.effectiveAlarmOnScaledValue()) {
+            addScaleIfPresent(cfg, tagValue);
+            addAlarmIfPresent(cfg, tagValue);
+        } else {
+            addAlarmIfPresent(cfg, tagValue);
+            addScaleIfPresent(cfg, tagValue);
+        }
+    }
+    private void addScaleIfPresent(TagAttributesConfig cfg, TagValue tagValue) {
+        if (!cfg.hasScale()) return;
+        ScaleInputItem item = new ScaleInputItem(null);
+        item.setAttributes(Map.of(
+                "org.openscada.da.scale.input.factor", Variant.valueOf(cfg.scaleFactor())));
+        tagValue.addChainElement(IODirection.INPUT, item);
+    }
+
+    private void addAlarmIfPresent(TagAttributesConfig cfg, TagValue tagValue) {
+        if (!cfg.hasLevelAlarm()) return;
+        LevelAlarmChainItem item = new LevelAlarmChainItem(null);
+        Map<String, Variant> bind = new HashMap<>();
+        if (cfg.highPreset() != null)
+            bind.put(LevelAlarmChainItem.HIGH_PRESET, Variant.valueOf(cfg.highPreset()));
+        if (cfg.highActive() != null)
+            bind.put(LevelAlarmChainItem.HIGH_ACTIVE, Variant.valueOf(cfg.highActive()));
+        if (cfg.lowPreset() != null)
+            bind.put(LevelAlarmChainItem.LOW_PRESET, Variant.valueOf(cfg.lowPreset()));
+        if (cfg.lowActive() != null)
+            bind.put(LevelAlarmChainItem.LOW_ACTIVE, Variant.valueOf(cfg.lowActive()));
+        if (cfg.highHighPreset() != null)
+            bind.put(LevelAlarmChainItem.HIGHHIGH_PRESET, Variant.valueOf(cfg.highHighPreset()));
+        if (cfg.highHighActive() != null)
+            bind.put(LevelAlarmChainItem.HIGHHIGH_ACTIVE, Variant.valueOf(cfg.highHighActive()));
+        if (cfg.lowLowPreset() != null)
+            bind.put(LevelAlarmChainItem.LOWLOW_PRESET, Variant.valueOf(cfg.lowLowPreset()));
+        if (cfg.lowLowActive() != null)
+            bind.put(LevelAlarmChainItem.LOWLOW_ACTIVE, Variant.valueOf(cfg.lowLowActive()));
+        item.setAttributes(bind);
+        tagValue.addChainElement(IODirection.INPUT, item);
     }
 
     public void unregisterTag(Long tagId) {
         TagValue removed = tagValues.remove(tagId);
         if (removed != null) {
             tagValuesByName.remove(removed.getName(), removed);
-            // === НОВОЕ: удаляем виртуальный _status ===
             tagValuesByName.remove(removed.getName() + STATUS_SUFFIX);
             log.debug("Unregistered tag: {} (+ {})", tagId, removed.getName() + STATUS_SUFFIX);
         }
     }
 
-    // ====================================================================
-    // Геттеры
-    // ====================================================================
     public Optional<TagValue> getTagValue(Long tagId) {
         return Optional.ofNullable(tagValues.get(tagId));
     }
 
-    /** Поиск по имени (включая виртуальные _status). */
     public Optional<TagValue> getTagValueByName(String tagName) {
         return Optional.ofNullable(tagValuesByName.get(tagName));
     }
@@ -217,29 +353,157 @@ public class TagRegistry {
         return Map.copyOf(tagValues);
     }
 
-    /** Все имена (реальные + виртуальные _status) — для AddressSpaceBuilder. */
     public java.util.Set<String> getAllTagNames() {
         return java.util.Set.copyOf(tagValuesByName.keySet());
     }
 
-    /** Является ли имя виртуальным _status тегом. */
     public static boolean isStatusTag(String name) {
         return name != null && name.endsWith(STATUS_SUFFIX);
     }
 
-    /** Имя родительского тега из имени _status. */
     public static String parentNameOf(String statusName) {
         if (!isStatusTag(statusName)) return statusName;
         return statusName.substring(0, statusName.length() - STATUS_SUFFIX.length());
     }
 
-    @Data
-    public static class TagValue {
+    // ====================================================================
+    // TagValue — immutable snapshot + chain + DataItem
+    // ====================================================================
+    public static class TagValue implements DataItem {
+
         private final String name;
-        private volatile Object value;
+        private final DataItemInformation info;
+
+        // chain
+        private final List<ChainProcessEntry> chain = new CopyOnWriteArrayList<>();
+        private final Map<String, Variant> primaryAttributes = new HashMap<>();
+
+        // P0-22: underlying (реальный DA), отображается в UA-property при simulated=true
+        private volatile Variant underlyingValue = Variant.NULL;
+        private volatile String underlyingQuality = "Bad";
+        private volatile Instant underlyingTimestamp = Instant.now();
+
+        // primary (входные) — от источника
+        private volatile Variant primaryValue = Variant.NULL;
         private volatile String quality = "Bad";
         private volatile Instant timestamp = Instant.now();
+        private volatile SubscriptionState subscriptionState = SubscriptionState.NOT_REGISTERED;
+        private volatile boolean simulatedFlag = false;
+        // secondary snapshot (после chain)
+        private volatile TagValueSnapshot snapshot;
 
-        public TagValue(String name) { this.name = name; }
+        public TagValue(String name) {
+            this.name = name;
+            this.info = new DataItemInformationBase(name);
+            this.snapshot = TagValueSnapshot.initial(name);
+        }
+
+        public String getName() { return name; }
+
+        /** Атомарный снимок. */
+        public TagValueSnapshot snapshot() { return snapshot; }
+
+        public Object getValue() {
+            Variant v = snapshot.value();
+            return v.isNull() ? null : v.getValue();
+        }
+        public String getQuality() { return snapshot.quality(); }
+        public Instant getTimestamp() { return snapshot.timestamp(); }
+
+        // -------- chain --------
+
+        public void addChainElement(IODirection when, ChainItem item) {
+            ChainProcessEntry entry = new ChainProcessEntry(EnumSet.of(when), item);
+            if (chain.add(entry)) {
+                item.dataItemChanged(this);
+                process();
+            }
+        }
+
+        public void removeChainElement(IODirection when, ChainItem item) {
+            chain.removeIf(e -> e.getWhen().contains(when) && e.getWhat() == item);
+            process();
+        }
+
+        // -------- mutation --------
+
+        /** Основная точка входа: primary → chain → snapshot. */
+        synchronized void updatePrimary(Variant value, String newQuality, Instant ts,
+                                        SubscriptionState sub) {
+            this.primaryValue = value;
+            this.quality = newQuality;
+            this.timestamp = ts;
+            this.subscriptionState = sub;
+            process();
+        }
+        /** P0-22: записать underlying (реальный DA) без изменения видимого значения. */
+        synchronized void updateUnderlying(Variant value, String quality, Instant ts) {
+            this.underlyingValue = value;
+            this.underlyingQuality = quality;
+            this.underlyingTimestamp = ts;
+            // Если simulated=false — просто обновить snapshot-поля и уведомить
+            // (для UI-панели underlying, но невидимый путь — не эмитим TagValueUpdatedEvent)
+            // Если simulated=true — тоже: видимое значение изменит только TagSimulationService
+            refreshSnapshotOnly();
+        }
+
+        private synchronized void refreshSnapshotOnly() {
+            this.snapshot = new TagValueSnapshot(
+                    name, snapshot.value(), snapshot.quality(), snapshot.timestamp(),
+                    snapshot.subscriptionState(), snapshot.attributes(),
+                    snapshot.simulated(), underlyingValue, underlyingQuality);
+        }
+
+        synchronized void copyPrimaryFrom(TagValue other) {
+            this.primaryValue = other.primaryValue;
+            this.quality = other.quality;
+            this.timestamp = other.timestamp;
+            this.subscriptionState = other.subscriptionState;
+            this.snapshot = other.snapshot;
+            this.underlyingValue = other.underlyingValue;
+            this.underlyingQuality = other.underlyingQuality;
+            this.underlyingTimestamp = other.underlyingTimestamp;
+            this.simulatedFlag = other.simulatedFlag;
+        }
+
+        /** P-E: прогон chain + пересборка snapshot. */
+        private synchronized void process() {
+            Variant currentValue = primaryValue;
+            Map<String, Variant> currentAttrs = new HashMap<>(primaryAttributes);
+            for (ChainProcessEntry entry : chain) {
+                if (entry.getWhen().contains(IODirection.INPUT)) {
+                    Variant nv = entry.getWhat().process(currentValue, currentAttrs);
+                    if (nv != null) currentValue = nv;
+                }
+            }
+            boolean sim = this.simulatedFlag;
+            this.snapshot = new TagValueSnapshot(
+                    name, currentValue, quality, timestamp, subscriptionState, currentAttrs,
+                    sim, underlyingValue, underlyingQuality);
+        }
+
+        // новое поле:
+
+
+        synchronized void setSimulatedFlag(boolean sim) {
+            this.simulatedFlag = sim;
+            process();
+        }
+
+        // -------- DataItem (формально) --------
+
+        @Override public DataItemInformation getInformation() { return info; }
+        @Override public Map<String, Variant> getAttributes() { return snapshot.attributes(); }
+
+        @Override
+        public void notifyData(Variant value, Map<String, Variant> diff) {
+            // no-op: нотификация идёт через TagValueUpdatedEvent в updateTagValue.
+        }
+
+        @Override
+        public String toString() {
+            return "TagValue{name='" + name + "', value=" + snapshot.value()
+                    + ", quality='" + snapshot.quality() + "', attrs=" + snapshot.attributes() + "}";
+        }
     }
 }

@@ -4,6 +4,7 @@ import com.opcproxy.ui.services.UserService;
 import com.opcproxy.ui.views.*;
 import com.vaadin.flow.component.applayout.AppLayout;
 import com.vaadin.flow.component.html.H1;
+import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.component.orderedlayout.FlexComponent;
 import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
@@ -59,6 +60,8 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         drawerLayout.addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         SideNav nav = new SideNav();
         nav.addItem(new SideNavItem("Servers & Tags", MasterDetailView.class));
+        nav.addItem(new SideNavItem("Иерархия", HierarchyView.class, VaadinIcon.SITEMAP.create()));
+
         nav.addItem(new SideNavItem("Import/Export", ImportExportView.class));
         nav.addItem(new SideNavItem("MQTT Dashboard", MqttDashboardView.class));
         nav.addItem(new SideNavItem("Users", UsersView.class));          // ADMIN

@@ -19,10 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
 
 import org.jinterop.dcom.common.JIException;
-import org.jinterop.dcom.core.JIClsid;
-import org.jinterop.dcom.core.JIComServer;
-import org.jinterop.dcom.core.JIProgId;
-import org.jinterop.dcom.core.JISession;
+import org.jinterop.dcom.core.*;
 import org.openscada.opc.dcom.da.OPCNAMESPACETYPE;
 import org.openscada.opc.dcom.da.OPCSERVERSTATUS;
 import org.openscada.opc.dcom.da.impl.OPCBrowseServerAddressSpace;
@@ -46,9 +43,14 @@ public class Server
 
     private JIComServer comServer;
 
+    private IJIComObject comObject;
+
     private OPCServer server;
 
     private boolean defaultActive = true;
+    /** true (default, как в оригинале Utgard). false — для DeltaV/AIM.OPC, где NTLM session security ломает активацию. */
+    private boolean useSessionSecurity = true;
+
 
     private int defaultUpdateRate = 1000;
 
@@ -72,7 +74,9 @@ public class Server
         this.connectionInformation = connectionInformation;
         this.scheduler = scheduler;
     }
-
+    public void setUseSessionSecurity(boolean value) {
+        this.useSessionSecurity = value;
+    }
     /**
      * Gets the scheduler for the server. Note that this scheduler might get blocked for
      * a short time if the connection breaks. It should not be used for time critical
@@ -104,7 +108,7 @@ public class Server
             if ( this.connectionInformation.getClsid () != null )
             {
                 this.session = JISession.createSession ( this.connectionInformation.getDomain (), this.connectionInformation.getUser (), this.connectionInformation.getPassword () );
-                this.session.useSessionSecurity(true);
+                this.session.useSessionSecurity(this.useSessionSecurity);
                 this.session.useNTLMv2(true);
                 this.session.setGlobalSocketTimeout ( socketTimeout );
                 this.comServer = new JIComServer ( JIClsid.valueOf ( this.connectionInformation.getClsid () ), this.connectionInformation.getHost (), this.session );
@@ -112,7 +116,7 @@ public class Server
             else if ( this.connectionInformation.getProgId () != null )
             {
                 this.session = JISession.createSession ( this.connectionInformation.getDomain (), this.connectionInformation.getUser (), this.connectionInformation.getPassword () );
-                this.session.useSessionSecurity(true);
+                this.session.useSessionSecurity(this.useSessionSecurity);
                 this.session.useNTLMv2(true);
                 this.session.setGlobalSocketTimeout ( socketTimeout );
                 this.comServer = new JIComServer ( JIProgId.valueOf ( this.connectionInformation.getProgId () ), this.connectionInformation.getHost (), this.session );
@@ -125,7 +129,8 @@ public class Server
                 throw new IllegalArgumentException ( "Neither clsid nor progid is valid!" );
             }
 
-            this.server = new OPCServer ( this.comServer.createInstance () );
+            this.comObject = this.comServer.createInstance();
+            this.server = new OPCServer(this.comObject);
             this.errorMessageResolver = new ErrorMessageResolver ( this.server.getCommon (), this.defaultLocaleID );
         }
         catch ( final UnknownHostException e )
@@ -373,6 +378,12 @@ public class Server
         this.defaultActive = defaultActive;
     }
 
+    public org.openscada.opc.dcom.da.impl.OPCItemProperties getProperties() throws JIException, UnknownHostException {
+        if (this.comObject == null) {
+            throw new JIException(0, "Not connected");
+        }
+        return new org.openscada.opc.dcom.da.impl.OPCItemProperties(this.comObject);
+    }
     /**
      * Get the flat browser
      * @return The flat browser or <code>null</code> if the functionality is not supported

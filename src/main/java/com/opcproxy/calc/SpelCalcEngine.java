@@ -2,28 +2,17 @@ package com.opcproxy.calc;
 
 import org.springframework.expression.Expression;
 import org.springframework.expression.ExpressionParser;
-import org.springframework.expression.TypeLocator;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
-import org.springframework.expression.spel.support.StandardEvaluationContext;
+import org.springframework.expression.spel.support.DataBindingPropertyAccessor;
+import org.springframework.expression.spel.support.SimpleEvaluationContext;
 import org.springframework.stereotype.Component;
 
-import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Component
 public class SpelCalcEngine {
 
-    private static final Set<String> ALLOWED_TYPES = Set.of(
-            "java.lang.Math",
-            "java.lang.Double",
-            "java.lang.Integer",
-            "java.lang.Long",
-            "java.lang.Boolean",
-            "java.lang.String",
-            "java.time.Duration",
-            "java.time.Instant");
 
     private static final int MAX_EXPRESSION_LENGTH = 2000;
 
@@ -69,7 +58,6 @@ public class SpelCalcEngine {
     public Object evaluate(Long tagId, String expression,
                            Map<String, Object> values,
                            Map<String, String> aliasToTag) {
-
         Expression expr = compiledCache.get(tagId);
         String cachedSrc = cacheSources.get(tagId);
         if (expr == null || !expression.equals(cachedSrc)) {
@@ -78,53 +66,40 @@ public class SpelCalcEngine {
             cacheSources.put(tagId, expression);
         }
 
-        StandardEvaluationContext ctx = new StandardEvaluationContext();
+        // P0-7: SimpleEvaluationContext без reflective method resolver / type locator —
+// устраняет RCE (#A.getClass().forName('java.lang.Runtime')...).
+// Breaking change: T(java.lang.Math).abs(...) больше не работает — используйте #abs(...).
+        SimpleEvaluationContext ctx = SimpleEvaluationContext
+                .forPropertyAccessors(DataBindingPropertyAccessor.forReadOnlyAccess())
+                .build();
+
         values.forEach(ctx::setVariable);
 
         try {
             Class<CalcFunctionHolder> cls = CalcFunctionHolder.class;
-            // registerFunction(name, static Method) — единственный API SpEL 7,
-            // который ГАРАНТИРОВАННО вызывает функцию как #name(args).
-            ctx.registerFunction("abs",         cls.getMethod("abs", double.class));
-            ctx.registerFunction("min",         cls.getMethod("min", double.class, double.class));
-            ctx.registerFunction("max",         cls.getMethod("max", double.class, double.class));
-            ctx.registerFunction("round1",      cls.getMethod("round", double.class));
-            ctx.registerFunction("round",       cls.getMethod("round", double.class, int.class));
-            ctx.registerFunction("xor",         cls.getMethod("xor", boolean.class, boolean.class));
-            ctx.registerFunction("quality",     cls.getMethod("quality", String.class));
-            ctx.registerFunction("isGood",      cls.getMethod("isGood", String.class));
-            ctx.registerFunction("isBad",       cls.getMethod("isBad", String.class));
-            ctx.registerFunction("isUncertain", cls.getMethod("isUncertain", String.class));
-            ctx.registerFunction("timestamp",   cls.getMethod("timestamp", String.class));
+            // Функции регистрируем как переменные с Method — SpEL вызовет их как #abs(...).
+            ctx.setVariable("abs", cls.getMethod("abs", double.class));
+            ctx.setVariable("min", cls.getMethod("min", double.class, double.class));
+            ctx.setVariable("max", cls.getMethod("max", double.class, double.class));
+            ctx.setVariable("round1", cls.getMethod("round", double.class));
+            ctx.setVariable("round", cls.getMethod("round", double.class, int.class));
+            ctx.setVariable("xor", cls.getMethod("xor", boolean.class, boolean.class));
+            ctx.setVariable("quality", cls.getMethod("quality", String.class));
+            ctx.setVariable("isGood", cls.getMethod("isGood", String.class));
+            ctx.setVariable("isBad", cls.getMethod("isBad", String.class));
+            ctx.setVariable("isUncertain", cls.getMethod("isUncertain", String.class));
+            ctx.setVariable("timestamp", cls.getMethod("timestamp", String.class));
         } catch (NoSuchMethodException e) {
             throw new IllegalStateException("Calc functions registration failed", e);
         }
 
-        ctx.setTypeLocator(new SpelWhitelistTypeLocator());
-        ctx.setConstructorResolvers(List.of());
-
         try {
-            CalcFunctionHolder.setAlias(aliasToTag);   // A → Tank1 для #quality('A')
+            CalcFunctionHolder.setAlias(aliasToTag);
             return expr.getValue(ctx);
         } finally {
             CalcFunctionHolder.clearAlias();
         }
     }
 
-    private static String str(Object a) { return a == null ? null : a.toString(); }
 
-    private static class SpelWhitelistTypeLocator implements TypeLocator {
-        @Override
-        public Class<?> findType(String typeName) {
-            if (ALLOWED_TYPES.contains(typeName)) {
-                try { return Class.forName(typeName); }
-                catch (ClassNotFoundException e) {
-                    throw new IllegalArgumentException("Класс не найден: " + typeName);
-                }
-            }
-            throw new IllegalArgumentException(
-                    "Класс '" + typeName + "' не входит в белый список формул. " +
-                            "Разрешены: " + ALLOWED_TYPES);
-        }
-    }
 }

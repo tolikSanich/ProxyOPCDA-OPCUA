@@ -58,16 +58,37 @@ public class AuditService {
     }
 
     private void enqueue(AuditEvent event) {
-        if (!buffer.offer(event)) {              // переполнение: терять молча нельзя
+        if (!buffer.offer(event)) {
             log.error("Audit buffer full ({}), запись потеряна: {} {}",
                     QUEUE_CAPACITY, event.action(), event.entityType());
         }
+        ensureFlusher();   // ← NEW: поднять поток, если он умер
     }
-
+    private synchronized void ensureFlusher() {
+        if (flusher == null || !flusher.isAlive()) {
+            flusher = Thread.ofVirtual().name("audit-flusher").unstarted(this::flushLoop);
+            flusher.start();
+        }
+    }
+    private void flushLoop() {
+        long idleDeadline = System.currentTimeMillis() + 30_000;
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                int written = flushOnce();
+                if (written > 0) idleDeadline = System.currentTimeMillis() + 30_000;
+                else if (System.currentTimeMillis() > idleDeadline) return;   // поток завершается, enqueue поднимет
+                TimeUnit.MILLISECONDS.sleep(FLUSH_WINDOW_MS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Exception e) {
+                log.warn("Audit flusher error: {}", e.getMessage());
+            }
+        }
+    }
     /** Flusher-жизненный цикл: стартует лениво, гаснет при простое 30 c. */
     private volatile Thread flusher;
 
-    @Transactional
     public int flushOnce() {
         List<AuditEvent> drained = new ArrayList<>(BATCH_MAX);
         buffer.drainTo(drained, BATCH_MAX);
@@ -100,27 +121,9 @@ public class AuditService {
 
     @jakarta.annotation.PostConstruct
     public void startFlusher() {
-        flusher = Thread.ofVirtual().name("audit-flusher").unstarted(() -> {
-            long idleDeadline = System.currentTimeMillis() + 30_000;
-            while (!Thread.currentThread().isInterrupted()) {
-                try {
-                    int written = flushOnce();
-                    if (written > 0) {
-                        idleDeadline = System.currentTimeMillis() + 30_000;
-                    } else if (System.currentTimeMillis() > idleDeadline) {
-                        break;                    // 30 c тишины — поток завершается
-                    }
-                    TimeUnit.MILLISECONDS.sleep(FLUSH_WINDOW_MS);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
-                } catch (Exception e) {
-                    log.warn("Audit flusher error: {}", e.getMessage());
-                }
-            }
-        });
-        flusher.start();
+        ensureFlusher();
     }
+
 
     @PreDestroy
     public void shutdown() {

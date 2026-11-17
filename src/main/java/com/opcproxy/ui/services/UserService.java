@@ -91,6 +91,14 @@ public class UserService {
     @Transactional
     public void setEnabled(Long id, boolean enabled) {
         userRepository.findById(id).ifPresent(user -> {
+            if (!enabled && user.getRole() == UserRole.ADMIN) {
+                long activeAdmins = userRepository.findAll().stream()
+                        .filter(u -> u.getRole() == UserRole.ADMIN && Boolean.TRUE.equals(u.getEnabled()))
+                        .count();
+                if (activeAdmins <= 1) {
+                    throw new IllegalStateException("Нельзя отключить последнего активного администратора");
+                }
+            }
             user.setEnabled(enabled);
             userRepository.save(user);
             log.info("User {} {}", user.getUsername(), enabled ? "enabled" : "disabled");

@@ -77,7 +77,9 @@ public class DashboardView extends VerticalLayout {
 
         connectionGrid.addColumn(DashboardService.ConnectionStatusDto::name).setHeader("Name");
         connectionGrid.addColumn(DashboardService.ConnectionStatusDto::host).setHeader("Host");
-        connectionGrid.addColumn(DashboardService.ConnectionStatusDto::state).setHeader("State");
+        connectionGrid.addColumn(DashboardService.ConnectionStatusDto::serverState)
+                .setHeader("Server Status")
+                .setFlexGrow(1);
         connectionGrid.addColumn(DashboardService.ConnectionStatusDto::errorCount).setHeader("Errors");
 
         connectionGrid.setWidthFull();

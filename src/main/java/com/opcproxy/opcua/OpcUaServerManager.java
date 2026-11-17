@@ -13,6 +13,8 @@ import org.eclipse.milo.opcua.sdk.server.identity.AnonymousIdentityValidator;
 import org.eclipse.milo.opcua.sdk.server.identity.CompositeValidator;
 import org.eclipse.milo.opcua.sdk.server.identity.UsernameIdentityValidator;
 import org.eclipse.milo.opcua.stack.core.NodeIds;
+import org.eclipse.milo.opcua.stack.core.StatusCodes;
+import org.eclipse.milo.opcua.stack.core.UaException;
 import org.eclipse.milo.opcua.stack.core.security.*;
 import org.eclipse.milo.opcua.stack.core.transport.TransportProfile;
 import org.eclipse.milo.opcua.stack.core.types.builtin.ByteString;
@@ -34,6 +36,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.KeyPair;
+import java.security.MessageDigest;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.*;
 
@@ -47,7 +51,8 @@ import java.util.*;
     private final UaCertificateManager uaCertificateManager;  // Lombok подхватит
     @Getter
     private volatile OpcUaServer server;
-
+    private final Set<X509Certificate> trustedCertificates =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
     private volatile boolean started = false;
 
     @EventListener(ApplicationReadyEvent.class)
@@ -99,10 +104,22 @@ import java.util.*;
             certificateStore.set(NodeIds.RsaSha256ApplicationCertificateType, entry);
 
             var trustListManager = new MemoryTrustListManager();
-            var certificateValidator = new CertificateValidator.InsecureCertificateValidator();
-
             loadTrustedCertificates(trustListManager);
-            log.info("Trusted certificates loaded");
+
+            var certificateValidator = config.isTrustAllClients()
+                    ? new CertificateValidator.InsecureCertificateValidator()
+                    : new TrustListCertificateValidator(trustedCertificates);
+
+
+            if (config.isTrustAllClients()) {
+                log.warn("OPC UA: trustAllClients=true — сертификаты клиентов НЕ проверяются "
+                        + "(режим стенда). Для прода выключите в Settings → OPC UA.");
+            }
+            if (!config.isTrustAllClients() && trustedCertificates.isEmpty()) {
+                log.warn("OPC UA: trustAllClients=false, но pki/trusted ПУСТ — все клиенты "
+                        + "будут отклонены. Доверьте сертификаты клиентов "
+                        + "(Settings → Сертификаты → Trusted) и перезапустите приложение.");
+            }
 
             CertificateFactory certificateFactory = new CertificateFactory() {
                 @Override public java.security.KeyPair createKeyPair(NodeId certificateTypeId) {
@@ -119,10 +136,14 @@ import java.util.*;
                 }
             };
 
-            var group = DefaultApplicationGroup.createAndInitialize(
-                    trustListManager, certificateStore, certificateFactory, certificateValidator);
-            var certificateManager = new DefaultCertificateManager(
-                    new MemoryCertificateQuarantine(), group);
+            var quarantine = new MemoryCertificateQuarantine();
+            var group = new DefaultCertificateGroup(trustListManager,
+                    certificateStore, quarantine, certificateValidator);
+
+            certificateFactory.createMissingCertificates(group);
+
+            // === ИСПРАВЛЕНИЕ: Конструктор DefaultCertificateManager теперь принимает только group ===
+            var certificateManager = new DefaultCertificateManager(group);
 
             java.util.List<org.eclipse.milo.opcua.sdk.server.identity.IdentityValidator> validators =
                     new java.util.ArrayList<>();
@@ -193,20 +214,17 @@ import java.util.*;
     private void loadTrustedCertificates(MemoryTrustListManager trustListManager) {
         Path trustedDir = Paths.get(config.getTrustStoreDir());
         if (!Files.exists(trustedDir)) return;
-
         try {
             Files.list(trustedDir)
                     .filter(p -> p.toString().endsWith(".der") || p.toString().endsWith(".cer"))
                     .forEach(p -> {
                         try {
-                            // ИСПРАВЛЕНО: Явное указание java.security.cert.CertificateFactory
-                            // во избежание конфликта с org.eclipse.milo...CertificateFactory
                             java.security.cert.CertificateFactory cf =
                                     java.security.cert.CertificateFactory.getInstance("X.509");
-                            try (java.io.InputStream is = Files.newInputStream(p)) {
-                                java.security.cert.X509Certificate cert =
-                                        (java.security.cert.X509Certificate) cf.generateCertificate(is);
+                            try (InputStream is = Files.newInputStream(p)) {
+                                X509Certificate cert = (X509Certificate) cf.generateCertificate(is);
                                 trustListManager.addTrustedCertificate(cert);
+                                trustedCertificates.add(cert);          // FIX §2.4
                                 log.info("Loaded trusted certificate: {}", p.getFileName());
                             }
                         } catch (Exception e) {
@@ -304,4 +322,66 @@ import java.util.*;
         try { return InetAddress.getLocalHost().getHostName(); }
         catch (Exception e) { return "localhost"; }
     }
+// ==================================================================
+    // FIX §2.4 (FR-UA-02/FR-UA-03): валидация клиентских сертификатов
+    // по pki/trusted. Контракт сверен с Milo 1.1.6 (исходник интерфейса):
+    //   void validateCertificateChain(List<X509Certificate>,
+    //           @Nullable String applicationUri,
+    //           @Nullable String[] validHostnames) throws UaException
+    // Сравнение — по SHA-1 thumbprint (стандартный идентификатор
+    // сертификата в OPC UA): сертификат с диска и сертификат из
+    // SecureChannel — разные реализации X509Certificate, equals() между
+    // ними ненадёжен.
+    // ==================================================================
+    static final class TrustListCertificateValidator implements CertificateValidator {
+
+        private final Set<String> trustedThumbprints = new HashSet<>();
+
+        TrustListCertificateValidator(Set<X509Certificate> trusted) {
+            for (X509Certificate c : trusted) {
+                String tp = thumbprint(c);
+                if (tp != null) trustedThumbprints.add(tp);
+            }
+        }
+
+        @Override
+        public void validateCertificateChain(
+                List<X509Certificate> certificateChain,
+                String applicationUri,
+                String[] validHostnames) throws UaException {
+
+            // Контракт (javadoc интерфейса): end-entity — индекс 0
+            X509Certificate certificate = certificateChain.get(0);
+
+            try {
+                certificate.checkValidity();   // просроченный/недействующий — отказ
+            } catch (CertificateException e) {
+                throw new UaException(StatusCodes.Bad_CertificateInvalid,
+                        "Сертификат клиента недействителен по времени: "
+                                + certificate.getSubjectX500Principal().getName()
+                                + " (" + e.getMessage() + ")");
+            }
+
+            String tp = thumbprint(certificate);
+            if (tp == null || !trustedThumbprints.contains(tp)) {
+                throw new UaException(StatusCodes.Bad_CertificateUntrusted,
+                        "Сертификат клиента НЕ доверенный: "
+                                + certificate.getSubjectX500Principal().getName()
+                                + ". Добавьте его в pki/trusted "
+                                + "(Settings → Сертификаты) и перезапустите приложение.");
+            }
+        }
+
+        /** SHA-1 thumbprint DER-представления, hex. */
+        private static String thumbprint(X509Certificate cert) {
+            try {
+                return HexFormat.of().formatHex(
+                        MessageDigest.getInstance("SHA-1").digest(cert.getEncoded()));
+            } catch (Exception e) {
+                log.warn("Thumbprint computation failed: {}", e.getMessage());
+                return null;
+            }
+        }
+    }
 }
+

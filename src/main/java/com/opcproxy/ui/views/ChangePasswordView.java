@@ -16,6 +16,7 @@ import com.vaadin.flow.spring.security.VaadinAwareSecurityContextHolderStrategy;
 import com.vaadin.flow.theme.lumo.LumoUtility;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
 
 @PageTitle("Смена пароля")
@@ -58,7 +59,8 @@ public class ChangePasswordView extends VerticalLayout {
     }
 
     private void handleChangePassword() {
-        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        SecurityContext ctx = new VaadinAwareSecurityContextHolderStrategy().getContext();
+        Authentication auth = ctx.getAuthentication();
         if (auth == null || !auth.isAuthenticated() || "anonymousUser".equals(auth.getName())) {
             getUI().ifPresent(ui -> ui.getPage().setLocation("/login"));
             return;

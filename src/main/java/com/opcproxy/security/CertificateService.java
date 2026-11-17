@@ -42,6 +42,10 @@ import java.util.stream.Collectors;
 @Service
 @RequiredArgsConstructor
 public class CertificateService {
+    private static final java.util.Set<String> ALLOWED_FOLDERS =
+            java.util.Set.of("own", "trusted", "rejected");
+    private static final java.util.regex.Pattern SAFE_NAME =
+            java.util.regex.Pattern.compile("[A-Za-z0-9._\\-]+\\.(der|cer)");
 
     private final SystemSettingRepository settingRepository;
     private final AuditService auditService;
@@ -83,7 +87,24 @@ public class CertificateService {
             return cn + " (expires " + validTo + ")" + expStr;
         }
     }
-
+    /**
+     * Безопасный резолв пути сертификата: только own|trusted|rejected, только
+     * имя файла без слэшей/точек-обхода, только .der/.cer.
+     */
+    private java.nio.file.Path safeCertPath(String folder, String fileName) {
+        if (folder == null || !ALLOWED_FOLDERS.contains(folder)) {
+            throw new IllegalArgumentException("Недопустимая папка: " + folder);
+        }
+        if (fileName == null || !SAFE_NAME.matcher(fileName).matches()) {
+            throw new IllegalArgumentException("Недопустимое имя файла: " + fileName);
+        }
+        // На всякий случай — отрезаем любой путь, оставляя только имя
+        String clean = java.nio.file.Path.of(fileName).getFileName().toString();
+        if (!SAFE_NAME.matcher(clean).matches()) {
+            throw new IllegalArgumentException("Недопустимое имя файла: " + fileName);
+        }
+        return java.nio.file.Paths.get(pkiDir, folder, clean);
+    }
     /**
      * Получить список сертификатов из указанной папки.
      */
@@ -256,19 +277,23 @@ public class CertificateService {
         }
 
         // Сохранение файла
-        Path dir = Paths.get(pkiDir, folder);
-        Files.createDirectories(dir);
-        Path target = dir.resolve(fileName);
-        Files.write(target, content);
+//        Path dir = Paths.get(pkiDir, folder);
+//        Files.createDirectories(dir);
+//        Path target = dir.resolve(fileName);
+//        Files.write(target, content);
+        Path target = safeCertPath(folder, fileName);
 
         CertificateInfo info = parseCertificate(target);
+        // FIX §2.6: раньше actor=null, а currentActor() уходил в поле `entity` —
+        // журнал фиксировал "system" вместо реального пользователя.
         auditService.handleAuditEvent(new AuditEvent(
                 null,
                 "Certificate",
                 "UPLOAD",
                 null,
-                folder + ":" + fileName + " (CN: " + info.cn() + ")",null
-        , currentActor()));
+                folder + ":" + fileName + " (CN: " + info.cn() + ")",
+                currentActor(),   // ← actor
+                null));
         log.info("Certificate uploaded: {} -> {}/{}", fileName, folder, info.cn());
 
         return info;
@@ -286,7 +311,7 @@ public class CertificateService {
      */
     @Transactional
     public void deleteCertificate(String folder, String fileName) throws Exception {
-        Path file = Paths.get(pkiDir, folder, fileName);
+        Path file = safeCertPath(folder, fileName);
         if (!Files.exists(file)) {
             throw new IllegalArgumentException("Сертификат не найден: " + fileName);
         }
@@ -357,9 +382,8 @@ public class CertificateService {
      */
     @Transactional
     public void acceptCertificate(String fileName) throws Exception {
-        Path rejected = Paths.get(pkiDir, "rejected", fileName);
-        Path trusted = Paths.get(pkiDir, "trusted", fileName);
-
+        Path rejected = safeCertPath("rejected", fileName);
+        Path trusted = safeCertPath("trusted", fileName);
         if (!Files.exists(rejected)) {
             throw new IllegalArgumentException("Сертификат не найден в rejected: " + fileName);
         }

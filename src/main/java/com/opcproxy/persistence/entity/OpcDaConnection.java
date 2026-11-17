@@ -54,6 +54,26 @@ public class OpcDaConnection implements Auditable {
     private Boolean enabled = true;
 
     private String description;
+    // ---- DeltaV / AIM.OPC support ----
+
+    /**
+     * Отключить NTLM session security (sign/seal).
+     * <p>Для DeltaV/Honeywell — типичная причина NPE
+     * {@code JIRemActivation.getDualStringArrayForOxid() is null}.
+     * <p>{@code null} = не задано (используется дефолт Utgard = {@code true}).
+     * <p>Требует патча {@code Server.java}: {@code setUseSessionSecurity(boolean)}.
+     */
+    @Column(name = "disable_session_security")
+    private Boolean disableSessionSecurity = false;
+
+    /**
+     * Отключить Async20 — сразу использовать SyncAccess.
+     * <p>Для серверов, где {@code 0x800706BA} на Async20 стабильно (Kepware,
+     * InSAT и др.) — экономит время коннекта.
+     * <p>{@code null} = не задано (используется дефолт — сначала Async20).
+     */
+    @Column(name = "disable_async20")
+    private Boolean disableAsync20 = false;
 
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;

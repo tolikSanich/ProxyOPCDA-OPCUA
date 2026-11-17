@@ -5,6 +5,8 @@ import com.opcproxy.config.OpcUaConfig;
 import com.opcproxy.config.UaCertificateManager;
 import com.opcproxy.csv.CsvFormatService;
 import com.opcproxy.mqtt.EmbeddedMqttBrokerService;
+import org.springframework.boot.logging.LogLevel;
+import org.springframework.boot.logging.LoggerConfiguration;
 import com.opcproxy.mqtt.MqttPublisherService;
 import com.opcproxy.mqtt.MqttSettingsApplier;
 import com.opcproxy.security.CertificateService;
@@ -18,6 +20,7 @@ import com.vaadin.flow.component.checkbox.CheckboxGroup;
 import com.vaadin.flow.component.combobox.ComboBox;
 import com.vaadin.flow.component.confirmdialog.ConfirmDialog;
 import com.vaadin.flow.component.formlayout.FormLayout;
+import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.html.H2;
 import com.vaadin.flow.component.html.H3;
 import com.vaadin.flow.component.html.Span;
@@ -32,12 +35,14 @@ import com.vaadin.flow.component.tabs.Tabs;
 import com.vaadin.flow.component.textfield.IntegerField;
 import com.vaadin.flow.component.textfield.PasswordField;
 import com.vaadin.flow.component.textfield.TextField;
+import com.vaadin.flow.data.provider.ListDataProvider;
 import com.vaadin.flow.router.PageTitle;
 import com.vaadin.flow.router.Route;
 import com.vaadin.flow.theme.lumo.LumoUtility;
 import jakarta.annotation.security.PermitAll;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.milo.opcua.stack.core.security.SecurityPolicy;
+import org.springframework.boot.logging.LoggingSystem;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -56,7 +61,7 @@ public class SettingsView extends VerticalLayout {
     private final  PasswordCipher passwordCipher;
     private final MqttSettingsApplier mqttSettingsApplier;
     private final EmbeddedMqttBrokerService embeddedBrokerService;
-
+    private final LoggingSystem loggingSystem;
     private final Tabs tabs = new Tabs();
     private final VerticalLayout content = new VerticalLayout();
 
@@ -66,7 +71,6 @@ public class SettingsView extends VerticalLayout {
     private final Checkbox opcUaAnonymousCheckbox = new Checkbox("Анонимный");
     private final TextField opcUaUsernameField = new TextField("Логин");
     private final PasswordField opcUaPasswordField = new PasswordField("Пароль");
-    private final TextField opcUaCertPathField = new TextField("Путь к сертификату");
     private final Checkbox opcUaTrustAllCheckbox = new Checkbox("Доверять всем");
     private final CheckboxGroup<String> opcUaPoliciesGroup = new CheckboxGroup<>("Политики безопасности");
     private final TextField opcUaRootNodeField = new TextField("Название корневого узла");
@@ -101,7 +105,7 @@ public class SettingsView extends VerticalLayout {
                         OpcUaConfig opcUaConfig,
                         UaCertificateManager uaCertificateManager,
                         MqttPublisherService mqttPublisherService,
-                        CertificateService certificateService, PasswordCipher passwordCipher, MqttSettingsApplier mqttSettingsApplier, EmbeddedMqttBrokerService embeddedBrokerService, CsvFormatService csvFormatService, AppRestartService restartService) {
+                        CertificateService certificateService, PasswordCipher passwordCipher, MqttSettingsApplier mqttSettingsApplier, EmbeddedMqttBrokerService embeddedBrokerService, LoggingSystem loggingSystem, CsvFormatService csvFormatService, AppRestartService restartService) {
         this.settingsService = settingsService;
         this.opcUaConfig = opcUaConfig;
         this.uaCertificateManager = uaCertificateManager;
@@ -110,6 +114,7 @@ public class SettingsView extends VerticalLayout {
         this.passwordCipher = passwordCipher;
         this.mqttSettingsApplier = mqttSettingsApplier;
         this.embeddedBrokerService = embeddedBrokerService;
+        this.loggingSystem = loggingSystem;
         this.csvFormatService = csvFormatService;
         this.restartService = restartService;
 
@@ -234,7 +239,7 @@ public class SettingsView extends VerticalLayout {
         FormLayout connectionForm = new FormLayout();
         connectionForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 1));
         connectionForm.add(opcUaAnonymousCheckbox, opcUaUsernameField,
-                opcUaPasswordField, opcUaCertPathField);
+                opcUaPasswordField);
 
         // Политики безопасности
         FormLayout securityForm = new FormLayout();
@@ -263,13 +268,12 @@ public class SettingsView extends VerticalLayout {
             settings.put("trustAllClients", String.valueOf(opcUaTrustAllCheckbox.getValue()));
             settings.put("allowAnonymous", String.valueOf(opcUaAnonymousCheckbox.getValue()));
             settings.put("rootNodeName", opcUaRootNodeField.getValue());
-            // Пароль: пусто = не менять; введённое — ENC (ТЗ §5.10, P0-4)
+            settings.put("opcUaUsername",
+                    opcUaUsernameField.getValue() != null ? opcUaUsernameField.getValue().trim() : "");
             if (opcUaPasswordField.getValue() != null && !opcUaPasswordField.getValue().isBlank()) {
                 settings.put("opcUaPassword", passwordCipher.encrypt(opcUaPasswordField.getValue()));
             }
             settingsService.saveSettings("opcua", settings);
-            Notification.show("Настройки OPC UA сохранены. Применяются при перезапуске приложения "
-                    + "(Settings → Restart).", 4000, Notification.Position.BOTTOM_END);
         });
 
         opcUaContent.setPadding(false);
@@ -381,14 +385,80 @@ public class SettingsView extends VerticalLayout {
         securityContent.setPadding(false);
         securityContent.add(title, info);
     }
-
     private void buildLogsContent() {
-        H3 title = new H3("Logging Settings");
-        Span info = new Span("Logging levels are configured in application.yml. Changes require application restart.");
-        info.addClassNames(LumoUtility.FontSize.SMALL, LumoUtility.TextColor.SECONDARY);
         logsContent.setPadding(false);
-        logsContent.add(title, info);
+        logsContent.setSpacing(true);
+
+        H3 title = new H3("Управление логированием (Runtime)");
+        Span info = new Span("Изменения применяются мгновенно. Поиск чувствителен к регистру только для пакетов (например, com.opcproxy).");
+        info.addClassNames(LumoUtility.TextColor.SECONDARY, LumoUtility.FontSize.SMALL);
+
+        TextField searchField = new TextField("Поиск логгера");
+        searchField.setPlaceholder("Например: com.opcproxy, org.eclipse.milo");
+        searchField.setClearButtonVisible(true);
+        searchField.setWidthFull();
+
+        // Получаем список всех известных логгеров при старте
+        // ИСПРАВЛЕНИЕ: используем просто LoggerConfiguration без префикса LoggingSystem
+        List<LoggerConfiguration> configs = loggingSystem.getLoggerConfigurations();
+        List<LoggerInfo> allLoggers = configs.stream()
+                .map(c -> new LoggerInfo(
+                        c.getName(),
+                        c.getConfiguredLevel() != null ? c.getConfiguredLevel().name() : "—",
+                        c.getEffectiveLevel() != null ? c.getEffectiveLevel().name() : "—"
+                ))
+                .sorted(Comparator.comparing(LoggerInfo::name))
+                .toList();
+
+        ListDataProvider<LoggerInfo> dataProvider = new ListDataProvider<>(allLoggers);
+        searchField.addValueChangeListener(e -> {
+            String val = e.getValue();
+            if (val == null || val.isBlank()) {
+                dataProvider.setFilter(l -> true);
+            } else {
+                String lower = val.toLowerCase();
+                dataProvider.setFilter(l -> l.name().toLowerCase().contains(lower));
+            }
+        });
+
+        Grid<LoggerInfo> grid = new Grid<>();
+        grid.setItems(dataProvider);
+        grid.setWidthFull();
+        grid.setHeight("500px");
+
+        grid.addColumn(LoggerInfo::name).setHeader("Logger (Package / Class)").setAutoWidth(true).setFlexGrow(2);
+        grid.addColumn(LoggerInfo::effectiveLevel).setHeader("Current Effective Level").setWidth("150px").setFlexGrow(0);
+
+        // Колонка с выпадающим списком для смены уровня
+        grid.addComponentColumn(infoDto -> {
+            ComboBox<String> levelBox = new ComboBox<>();
+            levelBox.setItems("TRACE", "DEBUG", "INFO", "WARN", "ERROR", "OFF");
+            // Если уровень задан явно — показываем его, иначе берем текущий эффективный (унаследованный)
+            levelBox.setValue(infoDto.configuredLevel().equals("—") ? infoDto.effectiveLevel() : infoDto.configuredLevel());
+            levelBox.setWidthFull();
+
+            levelBox.addValueChangeListener(ev -> {
+                if (ev.getValue() != null && !ev.getValue().equals(infoDto.configuredLevel())) {
+                    try {
+                        // ИСПРАВЛЕНИЕ: LogLevel теперь доступен благодаря импорту
+                        loggingSystem.setLogLevel(infoDto.name(), LogLevel.valueOf(ev.getValue()));
+                        Notification.show("Уровень для '" + infoDto.name() + "' изменен на " + ev.getValue(),
+                                3000, Notification.Position.BOTTOM_END);
+
+                        // Опционально: можно сохранить новое значение в сам DTO, чтобы избежать лишних вызовов
+                        // но для UI-отображения достаточно Notification
+                    } catch (Exception ex) {
+                        Notification.show("Ошибка смены уровня: " + ex.getMessage(), 4000, Notification.Position.MIDDLE);
+                    }
+                }
+            });
+            return levelBox;
+        }).setHeader("Установить уровень").setWidth("180px").setFlexGrow(0);
+
+        logsContent.add(title, info, searchField, grid);
     }
+    // Вспомогательная запись (можно вынести в конец класса SettingsView)
+    public record LoggerInfo(String name, String configuredLevel, String effectiveLevel) {}
     /** Только реально поддерживаемые Milo политики; None не выбирается — его endpoint создаётся всегда. */
     private static List<String> availablePolicies() {
         return Arrays.stream(SecurityPolicy.values())

@@ -12,6 +12,7 @@ import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.services.ConnectionService;
+import com.opcproxy.ui.services.HierarchyService;
 import com.opcproxy.ui.services.TagService;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
@@ -54,6 +55,7 @@ public class BrowseView extends VerticalLayout {
     private final TagService tagService;
     private final TagDialog tagDialog;
     private final OpcDaExecutorService executor;
+    private final HierarchyService hierarchyService;
     private boolean browseInFlight = false;
 
     private final ComboBox<OpcDaConnection> connectionBox = new ComboBox<>("OPC DA Connection");
@@ -73,19 +75,21 @@ public class BrowseView extends VerticalLayout {
                       OpcDaConnectionRepository connectionRepository,
                       IntervalProfileRepository profileRepository,
                       CalcDependencyValidator calcValidator,
-                      com.opcproxy.opcda.async.OpcDaExecutorService executor) {
+                      com.opcproxy.opcda.async.OpcDaExecutorService executor, HierarchyService hierarchyService) {
         this.connectionService = connectionService;
         this.connectionManager = connectionManager;
         this.tagService = tagService;
         this.executor = executor;
 
         // Инициализируем TagDialog вручную (не как Spring @Bean), чтобы избежать проблем с областью видимости (scope)
+        this.hierarchyService = hierarchyService;
         this.tagDialog = new TagDialog(
                 tagService,
                 connectionRepository,
                 calcValidator,
                 () -> Notification.show("Tag added successfully", 2000, Notification.Position.BOTTOM_END),
-                profileRepository
+                profileRepository,
+                hierarchyService
         );
 
         addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);

@@ -57,25 +57,17 @@ public class OpcDaExecutorService {
         }
         return submitInternal(connectionId, opName, task, true);
     }
-
-    /** Фоновая операция без слота и без таймаута (disconnect, старт поллера). */
+    /** Фоновая операция без слота и без таймаута (disconnect, старт поллера, browse, discovery). */
     public <T> CompletableFuture<T> submitBackground(Long connectionId, String opName, Supplier<T> task) {
         return submitInternal(connectionId, opName, task, false);
     }
-
+    /** Фоновая операция без слота и без таймаута (disconnect, старт поллера). */
     private <T> CompletableFuture<T> submitInternal(Long connectionId, String opName,
                                                     Supplier<T> task, boolean exclusive) {
         AtomicReference<CompletableFuture<T>> self = new AtomicReference<>();
         CompletableFuture<T> future = new CompletableFuture<>();
         self.set(future);
 
-        future.whenComplete((r, t) -> {
-            if (exclusive) activeOps.remove(connectionId);
-            log.debug("[async:{}] finished for connection {}", opName, connectionId);
-        });
-
-        // БАГ-РЕВИЗИЯ: таймаут обрывал browse/автоимпорт на 20-й секунде.
-        // Теперь — ТОЛЬКО для эксклюзивных connect/test/reconnect (ТЗ §11.9).
         if (exclusive) {
             ScheduledFuture<?> timeout = timeoutScheduler.schedule(() ->
                             self.get().completeExceptionally(new TimeoutException(
@@ -92,11 +84,18 @@ public class OpcDaExecutorService {
             } catch (Throwable e) {
                 self.get().completeExceptionally(e);
             } finally {
+                // P0-10: слот освобождаем ТОЛЬКО в finally самой задачи (физическое
+                // завершение). При логическом таймауте DCOM-connect продолжает
+                // выполняться — параллельный connect/reconnect стартовать нельзя.
+                if (exclusive) {
+                    activeOps.remove(connectionId);
+                }
                 log.debug("[async:{}] physical time {} ms", opName, System.currentTimeMillis() - start);
             }
         });
         return future;
     }
+
 
     /** Текущая операция подключения (для диагностики/UI-индикатора). */
     public String getActiveOp(Long connectionId) {

@@ -1,2 +1,0 @@
-insert into public.user_account (id, created_at, enabled, force_password_change, password_hash, role, updated_at, username)
-values  (1, '2026-09-30 10:36:22.981272', true, false, '$2a$10$.7qQwkPJcL38AbfuARYriu6d9erUjOVSf9yeF2GZTPWXMlVrsAFOm', 'ADMIN', '2026-09-30 10:53:59.324738', 'admin');

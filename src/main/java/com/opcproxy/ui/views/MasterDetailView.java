@@ -1,6 +1,8 @@
 package com.opcproxy.ui.views;
 
 import com.opcproxy.calc.CalcDependencyValidator;
+import com.opcproxy.core.Quality;
+import com.opcproxy.core.Variant;
 import com.opcproxy.csv.CsvConnectionService;
 import com.opcproxy.csv.CsvFormatService;
 import com.opcproxy.csv.CsvTagService;
@@ -11,10 +13,15 @@ import com.opcproxy.opcda.async.OpcDaExecutorService;
 import com.opcproxy.opcda.discovery.OpcDaDiscoveryService;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.SourceType;
 import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.security.PasswordCipher;
+import com.opcproxy.simulation.SimulationConfig;
+import com.opcproxy.tags.TagAttributesConfig;
 import com.opcproxy.tags.TagRegistry;
+import com.opcproxy.tags.TagValueSnapshot;
+import com.opcproxy.tags.chain.item.LevelAlarmChainItem;
 import com.opcproxy.ui.UiPollRegistry;
 import com.opcproxy.ui.services.*;
 import com.vaadin.flow.component.AttachEvent;
@@ -23,12 +30,12 @@ import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.checkbox.Checkbox;
+import com.vaadin.flow.component.combobox.ComboBox;
 import com.vaadin.flow.component.confirmdialog.ConfirmDialog;
+import com.vaadin.flow.component.formlayout.FormLayout;
 import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.grid.contextmenu.GridContextMenu;
-import com.vaadin.flow.component.html.Anchor;
-import com.vaadin.flow.component.html.H2;
-import com.vaadin.flow.component.html.Span;
+import com.vaadin.flow.component.html.*;
 import com.vaadin.flow.component.icon.Icon;
 import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.component.notification.Notification;
@@ -56,26 +63,22 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 /**
- * Master-Detail: слева — серверы (мастер), справа — теги выделенного сервера.
+ * Master-Detail: сверху — серверы (мастер), снизу — теги выделенного сервера,
+ * а справа — панель деталей тега.
  * Без выделения — все теги. Живые значения, фильтры, цветовая индикация.
- * <p>
- * Live-обновления на poll (1 с):
- * - значения тегов — напрямую через span-ссылки;
- * - статусы серверов (мастер) — через refreshAll() (пересчёт partNameGenerator);
- * - качество тегов (detail) — refreshAll() только при изменении сигнатуры качеств.
  */
 @Slf4j
 @PageTitle("Servers & Tags")
 @Route(value = "masterdetail", layout = com.opcproxy.ui.MainLayout.class)
 @PermitAll
 public class MasterDetailView extends VerticalLayout {
-    private final TagConfigBroadcaster tagConfigBroadcaster;   // + параметр конструктора
+    private final TagConfigBroadcaster tagConfigBroadcaster;
+    private final HierarchyService hierarchyService;
     private volatile boolean snapshotDirty = false;
     private Runnable tagConfigUnsubscribe;
 
     private volatile List<Tag> tagSnapshot = List.of();
     private final OpcDaConnectionManager connectionManager;
-    // --- Поле (вместо csvTagServic с опечаткой) + параметр конструктора ---
     private final CsvConnectionService csvConnectionService;
     private final CsvTagService csvTagService;
     private final CsvFormatService csvFormatService;
@@ -88,8 +91,8 @@ public class MasterDetailView extends VerticalLayout {
     private final ConnectionsDialog connectionsDialog;
     private final TagDialog tagDialog;
     private final UserOpcService userOpcService;
-
-    private final ConnectionStatusBroadcaster statusBroadcaster;   // + в конструктор
+    private final ComboBox<ConnectionState> serverStatusFilter = new ComboBox<>("Status");
+    private final ConnectionStatusBroadcaster statusBroadcaster;
     private final ConnectionTestService connectionTestService;
     private Runnable statusUnsubscribe;
 
@@ -106,7 +109,7 @@ public class MasterDetailView extends VerticalLayout {
     private final Button detailDisableAll = new Button("Disable All");
     private final Button detailEnableAll = new Button("Enable All");
 
-    private OpcDaConnection selectedServer;      // null = показать все теги
+    private OpcDaConnection selectedServer;
     private ListDataProvider<Tag> detailProvider;
     private ListDataProvider<OpcDaConnection> masterProvider;
     private final OpcDaExecutorService executor;
@@ -118,13 +121,17 @@ public class MasterDetailView extends VerticalLayout {
     private final Map<Long, Span> tagValueSpans = new ConcurrentHashMap<>();
     private Registration pollRegistration;
 
-    /**
-     * Сигнатура качеств detail-выборки: меняем refreshAll только при изменении.
-     */
+    // T-интерфейс: панель деталей
+    private final VerticalLayout tagDetailsPanel = new VerticalLayout();
+    private Span detailValueSpan;
+    private Span detailStatusSpan;
+    private Span detailAlarmSpan;
+    private Tag selectedDetailTag;
+
     private volatile int lastQualitySignature = 0;
 
     public MasterDetailView(TagConfigBroadcaster tagConfigBroadcaster, OpcDaConnectionManager connectionManager,
-                            CsvConnectionService csvConnectionService, CsvTagService csvTagService, CsvFormatService csvFormatService, ConnectionService connectionService, TagService tagService, TagRegistry tagRegistry, OpcDaConnectionRepository connectionRepository, ConnectionStatusBroadcaster statusBroadcaster, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator, ConnectionTestService connectionTestService, UserOpcService userOpcService, OpcDaExecutorService executor, OpcDaDiscoveryService discoveryService, PasswordCipher passwordCipher) {
+                            CsvConnectionService csvConnectionService, CsvTagService csvTagService, CsvFormatService csvFormatService, ConnectionService connectionService, TagService tagService, TagRegistry tagRegistry, OpcDaConnectionRepository connectionRepository, ConnectionStatusBroadcaster statusBroadcaster, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator, ConnectionTestService connectionTestService, UserOpcService userOpcService, OpcDaExecutorService executor, OpcDaDiscoveryService discoveryService, PasswordCipher passwordCipher, HierarchyService hierarchyService) {
         this.tagConfigBroadcaster = tagConfigBroadcaster;
         this.connectionManager = connectionManager;
         this.csvConnectionService = csvConnectionService;
@@ -139,12 +146,31 @@ public class MasterDetailView extends VerticalLayout {
         this.connectionTestService = connectionTestService;
         this.discoveryService = discoveryService;
         this.passwordCipher = passwordCipher;
-        this.connectionsDialog = new ConnectionsDialog(connectionService, connectionTestService, userOpcService, this::refreshMaster, discoveryService, passwordCipher);
+        this.connectionsDialog = new ConnectionsDialog(connectionService,
+                connectionTestService, userOpcService,
+                this::refreshMaster, discoveryService, passwordCipher);
 
         this.statusBroadcaster = statusBroadcaster;
         this.profileRepository = profileRepository;
         this.calcValidator = calcValidator;
-        this.tagDialog = new TagDialog(tagService, connectionRepository, calcValidator, this::refreshDetail, profileRepository);
+        this.hierarchyService = hierarchyService;
+        this.tagDialog = new TagDialog(tagService,
+                connectionRepository,
+                calcValidator,
+                () -> {
+                    refreshDetail();
+                    refreshMaster();
+                    // Принудительно обновляем панель и таблицу, чтобы значки перерисовались
+                    if (selectedDetailTag != null) {
+                        tagService.findById(selectedDetailTag.getId()).ifPresent(t -> {
+                            selectedDetailTag = t;
+                            updateTagDetails(t);
+                        });
+                    }
+                    detailGrid.getDataProvider().refreshAll();
+                },
+                profileRepository,
+                hierarchyService);
 
         addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         setSizeFull();
@@ -153,14 +179,11 @@ public class MasterDetailView extends VerticalLayout {
         createMasterContextMenu();
         refreshMaster();
     }
-    private void refreshTagSnapshot() {
-        tagSnapshot = tagService.findAll();       // ОДНА загрузка на poll/refresh
-    }
-    // ---------------- Header ----------------
 
-    // ---------------- Header ----------------
-    // Этап 3 (ТЗ 4.2 §4.1): кнопки перенесены НАД таблицами (в master/detail
-    // панели) — header содержит только заголовок.
+    private void refreshTagSnapshot() {
+        tagSnapshot = tagService.findAll();
+    }
+
     private HorizontalLayout createHeader() {
         H2 title = new H2("Servers & Tags");
         title.addClassNames(LumoUtility.Margin.Bottom.NONE);
@@ -169,45 +192,55 @@ public class MasterDetailView extends VerticalLayout {
         return h;
     }
 
-    // ---------------- Filters ----------------
-
     private HorizontalLayout createFilters() {
         serverFilter.setPlaceholder("Name / host / ProgID / CLSID…");
         serverFilter.setClearButtonVisible(true);
         serverFilter.setValueChangeMode(ValueChangeMode.LAZY);
-        serverFilter.addValueChangeListener(e -> masterGrid.getDataProvider().refreshAll());
+        serverFilter.addValueChangeListener(e -> refreshMaster()); // ФИКС: вызываем refreshMaster
+
+        // ФИЛЬТР ПО СТАТУСУ
+        serverStatusFilter.setItems(ConnectionState.values());
+        serverStatusFilter.setItemLabelGenerator(ConnectionState::name);
+        serverStatusFilter.setPlaceholder("Все статусы");
+        serverStatusFilter.setClearButtonVisible(true);
+        serverStatusFilter.addValueChangeListener(e -> refreshMaster());
 
         tagFilter.setPlaceholder("Tag name / ItemID…");
         tagFilter.setClearButtonVisible(true);
         tagFilter.setValueChangeMode(ValueChangeMode.LAZY);
-        tagFilter.addValueChangeListener(e -> detailGrid.getDataProvider().refreshAll());
+        // ФИКС: для тегов тоже нужно вызывать refreshDetail(), чтобы фильтр применился к snapshot
+        tagFilter.addValueChangeListener(e -> refreshDetail());
 
-        onlyActiveServers.addValueChangeListener(e -> masterGrid.getDataProvider().refreshAll());
+        onlyActiveServers.addValueChangeListener(e -> refreshMaster());
         onlyGoodTags.addValueChangeListener(e -> {
-            lastQualitySignature = 0;   // форс-пересчёт при смене фильтра
+            lastQualitySignature = 0;
             detailGrid.getDataProvider().refreshAll();
         });
 
-        HorizontalLayout h = new HorizontalLayout(serverFilter, tagFilter, onlyActiveServers, onlyGoodTags);
+        HorizontalLayout h = new HorizontalLayout(serverFilter, serverStatusFilter, tagFilter, onlyActiveServers, onlyGoodTags);
         h.setWidthFull();
         h.setAlignItems(FlexComponent.Alignment.END);
         return h;
     }
 
-
-    // ---------------- Master / Detail ----------------
     private SplitLayout createSplit() {
         buildMasterGrid();
         buildDetailGrid();
 
-
         // ---------- master-тулбар ----------
+        Button shutdownAllBtn = new Button(new Icon(VaadinIcon.POWER_OFF), e -> {
+            connectionManager.shutdownAll();
+            Notification.show("Принудительное отключение всех серверов...", 3000, Notification.Position.MIDDLE);
+            refreshMaster();
+        });
+        shutdownAllBtn.addThemeVariants(ButtonVariant.LUMO_ERROR, ButtonVariant.LUMO_PRIMARY, ButtonVariant.LUMO_SMALL);
+        shutdownAllBtn.setTooltipText("Shutdown All DA Clients");
+
         Button addServer = iconBtn(VaadinIcon.PLUS_CIRCLE, "Add Server", ButtonVariant.LUMO_PRIMARY);
         addServer.addClickListener(e -> connectionsDialog.edit(null));
 
         Button editServer = iconBtn(VaadinIcon.EDIT, "Edit selected server", null);
-        editServer.addClickListener(e -> withSelectedMaster(c ->
-                connectionsDialog.edit(connectionService.findById(c.getId()).orElse(null))));
+        editServer.addClickListener(e -> withSelectedMaster(c -> connectionsDialog.edit(connectionService.findById(c.getId()).orElse(null))));
 
         Button copyServer = iconBtn(VaadinIcon.COPY, "Copy selected server", null);
         copyServer.addClickListener(e -> withSelectedMaster(this::copyServerDialog));
@@ -218,24 +251,21 @@ public class MasterDetailView extends VerticalLayout {
             refreshMaster();
         }));
 
-        Button enableServer = iconBtn(VaadinIcon.CHECK_CIRCLE, "Enable selected server",
-                ButtonVariant.LUMO_SUCCESS);
+        Button enableServer = iconBtn(VaadinIcon.CHECK_CIRCLE, "Enable selected server", ButtonVariant.LUMO_SUCCESS);
         enableServer.addClickListener(e -> withSelectedMaster(c -> {
             connectionService.setEnabled(c.getId(), true);
             refreshMaster();
             refreshDetail();
         }));
 
-        Button disableServer = iconBtn(VaadinIcon.CLOSE_CIRCLE, "Disable selected server",
-                ButtonVariant.LUMO_ERROR);
+        Button disableServer = iconBtn(VaadinIcon.CLOSE_CIRCLE, "Disable selected server", ButtonVariant.LUMO_ERROR);
         disableServer.addClickListener(e -> withSelectedMaster(c -> {
             connectionService.setEnabled(c.getId(), false);
             refreshMaster();
             refreshDetail();
         }));
 
-        Button deleteServer = iconBtn(VaadinIcon.TRASH, "Delete selected server",
-                ButtonVariant.LUMO_ERROR);
+        Button deleteServer = iconBtn(VaadinIcon.TRASH, "Delete selected server", ButtonVariant.LUMO_ERROR);
         deleteServer.addClickListener(e -> withSelectedMaster(this::confirmDeleteServer));
 
         enableAllServers.addThemeVariants(ButtonVariant.LUMO_SUCCESS, ButtonVariant.LUMO_SMALL);
@@ -243,29 +273,35 @@ public class MasterDetailView extends VerticalLayout {
         disableAllServers.addThemeVariants(ButtonVariant.LUMO_ERROR, ButtonVariant.LUMO_SMALL);
         disableAllServers.addClickListener(e -> setAllServers(false));
 
+        // НОВАЯ КНОПКА "ЗАПУСТИТЬ ВСЕ"
+        Button startAllServersBtn = new Button(new Icon(VaadinIcon.FORWARD), e -> {
+            startAllServers();
+        });
+        startAllServersBtn.addThemeVariants(ButtonVariant.LUMO_SUCCESS, ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_PRIMARY);
+        startAllServersBtn.setTooltipText("Запустить все сервера (Enable All + Reconnect)");
+
         Span masterSpacer = new Span();
         HorizontalLayout masterToolbar = new HorizontalLayout(
                 addServer, editServer, copyServer, reconnectServer,
-                enableServer, disableServer, deleteServer,
-                masterSpacer, enableAllServers, disableAllServers);
-        styleToolbar(masterToolbar, masterSpacer);
+                enableServer, disableServer, deleteServer, shutdownAllBtn,
+                masterSpacer,
+                startAllServersBtn, enableAllServers, disableAllServers
+        );
 
         VerticalLayout masterPanel = new VerticalLayout(masterToolbar, masterGrid);
         masterPanel.setSizeFull();
         masterPanel.setPadding(false);
         masterPanel.setSpacing(false);
-        masterPanel.expand(masterGrid);   // ФИКС: грид flex-grow=1, тулбар — авто-высота
+        masterPanel.expand(masterGrid);
 
         // ---------- detail-тулбар ----------
         Button addTag = new Button(new Icon(VaadinIcon.PLUS));
         addTag.addThemeVariants(ButtonVariant.LUMO_PRIMARY, ButtonVariant.LUMO_SMALL);
         addTag.setTooltipText("Add Tag");
-        addTag.addClickListener(e -> tagDialog.edit(null, selectedServer));
+        addTag.addClickListener(e -> openTagDialogForCreate(selectedServer));
 
         Button editTagBtn = iconBtn(VaadinIcon.EDIT, "Edit selected tag", null);
-        editTagBtn.addClickListener(e ->
-                detailGrid.getSelectionModel().getFirstSelectedItem()
-                        .ifPresent(t -> editTag(t.getId())));
+        editTagBtn.addClickListener(e -> detailGrid.getSelectionModel().getFirstSelectedItem().ifPresent(t -> editTag(t.getId())));
 
         Button enableTag = iconBtn(VaadinIcon.CHECK_CIRCLE, "Enable tag", ButtonVariant.LUMO_SUCCESS);
         enableTag.addClickListener(e -> withSelectedTag(t -> toggleTag(t, true)));
@@ -285,42 +321,63 @@ public class MasterDetailView extends VerticalLayout {
 
         Span detailSpacer = new Span();
         H2 tagsTitle = new H2("Tags");
-        // ФИКС: copyTagBtn создавался, но НЕ добавлялся в тулбар — кнопка была невидима
-        HorizontalLayout detailToolbar = new HorizontalLayout(tagsTitle, addTag, editTagBtn,
-                copyTagBtn, enableTag, disableTag, deleteTag,
-                detailSpacer, findTag, detailEnableAll, detailDisableAll);
+        HorizontalLayout detailToolbar = new HorizontalLayout(tagsTitle, addTag, editTagBtn, copyTagBtn, enableTag, disableTag, deleteTag, detailSpacer, findTag, detailEnableAll, detailDisableAll);
         styleToolbar(detailToolbar, detailSpacer);
 
-        VerticalLayout detailPanel = new VerticalLayout(detailToolbar, detailGrid);
-        detailPanel.setSizeFull();
-        detailPanel.setPadding(false);
-        detailPanel.setSpacing(false);
-        detailPanel.expand(detailGrid);   // ФИКС: симметрично master
+        // ---------- T-Интерфейс ----------
+        tagDetailsPanel.setSizeFull();
+        tagDetailsPanel.setPadding(true);
+        tagDetailsPanel.getStyle().set("overflow-y", "auto");
+        tagDetailsPanel.add(new Span("Select a tag to view details"));
 
-        SplitLayout split = new SplitLayout(masterPanel, detailPanel);
+        SplitLayout bottomSplit = new SplitLayout(detailGrid, tagDetailsPanel);
+        bottomSplit.setSizeFull();
+        bottomSplit.setSplitterPosition(65);
+
+        VerticalLayout bottomPanel = new VerticalLayout(detailToolbar, bottomSplit);
+        bottomPanel.setSizeFull();
+        bottomPanel.setPadding(false);
+        bottomPanel.setSpacing(false);
+        bottomPanel.expand(bottomSplit);
+
+        SplitLayout split = new SplitLayout(masterPanel, bottomPanel);
+        split.setOrientation(SplitLayout.Orientation.VERTICAL);
         split.setSizeFull();
-        split.setSplitterPosition(45);
+        split.setSplitterPosition(35); // Высота серверов 35%
         return split;
     }
-
     /**
-     * П.1.2 + Этап 3: bulk-переключение всех серверов. Каскад на теги —
-     * внутри ConnectionService.setEnabled (Bad_Disabled для каждого тега сервера).
-     * Вызывается кнопками Enable All / Disable All Servers в master-тулбаре.
+     * Агрессивный запуск всех серверов: включает в БД и снимает флаг forceDisconnected.
      */
+    private void startAllServers() {
+        int n = 0;
+        for (OpcDaConnection c : connectionService.findAll()) {
+            boolean wasDisabled = !Boolean.TRUE.equals(c.getEnabled());
+            boolean wasForced = connectionManager.isForceDisconnected(c.getId());
+
+            if (wasForced) {
+                connectionManager.toggleForceDisconnect(c.getId());
+                n++;
+            }
+            if (wasDisabled) {
+                connectionService.setEnabled(c.getId(), true);
+                n++;
+            }
+        }
+        Notification.show("Запущено серверов: " + n, 2000, Notification.Position.BOTTOM_END);
+        refreshMaster();
+    }
     private void setAllServers(boolean enabled) {
         int n = 0;
         for (OpcDaConnection c : connectionService.findAll()) {
             if (Boolean.TRUE.equals(c.getEnabled()) != enabled) n++;
-            connectionService.setEnabled(c.getId(), enabled);   // каскад на теги внутри
+            connectionService.setEnabled(c.getId(), enabled);
         }
-        Notification.show((enabled ? "Enabled" : "Disabled") + " servers: " + n,
-                2000, Notification.Position.BOTTOM_END);
+        Notification.show((enabled ? "Enabled" : "Disabled") + " servers: " + n, 2000, Notification.Position.BOTTOM_END);
         refreshMaster();
         refreshDetail();
     }
 
-    // ---------- хелперы тулбаров (дизайн п.8: small-иконки, tooltip, разделитель) ----------
     private Button iconBtn(VaadinIcon icon, String tooltip, ButtonVariant variant) {
         Button b = new Button(new Icon(icon));
         b.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
@@ -334,7 +391,7 @@ public class MasterDetailView extends VerticalLayout {
         toolbar.setAlignItems(FlexComponent.Alignment.CENTER);
         toolbar.setSpacing(true);
         toolbar.addClassNames(LumoUtility.Margin.Bottom.XSMALL);
-        toolbar.expand(spacer);                       // действия слева, bulk-кнопки справа
+        toolbar.expand(spacer);
         spacer.getStyle().set("border-left", "1px solid var(--lumo-contrast-20pct)");
         spacer.getStyle().set("margin-inline", "var(--lumo-space-xs)");
     }
@@ -350,162 +407,96 @@ public class MasterDetailView extends VerticalLayout {
     private void createMasterContextMenu() {
         GridContextMenu<OpcDaConnection> menu = masterGrid.addContextMenu();
 
-        menu.addItem("Edit", e -> e.getItem().ifPresent(c ->
-                connectionsDialog.edit(connectionService.findById(c.getId()).orElse(null))));
+        menu.addItem("Edit", e -> e.getItem().ifPresent(c -> connectionsDialog.edit(connectionService.findById(c.getId()).orElse(null))));
         menu.addItem("Copy server…", e -> e.getItem().ifPresent(this::copyServerDialog));
         menu.addItem("Delete server", e -> e.getItem().ifPresent(this::confirmDeleteServer));
-
-        // --- НОВОЕ: массовые удаления (обязательно через ConfirmDialog) ---
-        menu.addItem("Delete all tags of server",
-                e -> e.getItem().ifPresent(this::confirmDeleteAllTagsOfServer));
+        menu.addItem("Delete all tags of server", e -> e.getItem().ifPresent(this::confirmDeleteAllTagsOfServer));
         menu.addItem("Delete ALL servers", e -> confirmDeleteAllServers());
-        menu.addComponent(new com.vaadin.flow.component.html.Hr());
-
+        menu.addComponent(new Hr());
         menu.addItem("Import server from CSV…", e -> openServerImportDialog());
-        menu.addItem("Import tags from CSV…", e ->
-                e.getItem().ifPresent(this::openTagImportForServer));
+        menu.addItem("Import tags from CSV…", e -> e.getItem().ifPresent(this::openTagImportForServer));
         menu.addItem("Auto-import tags…", e -> e.getItem().ifPresent(this::openAutoImportDialog));
-
-        // --- НОВОЕ: экспорт (серверов / тегов выбранного сервера или всех) ---
         menu.addItem("Export servers to CSV…", e -> exportServersCsv());
-        menu.addItem("Export tags to CSV…", e -> e.getItem()
-                .ifPresentOrElse(this::exportTagsOfServerCsv, this::exportAllTagsCsv));
-        menu.addComponent(new com.vaadin.flow.component.html.Hr());
-
-        menu.addItem("Enable server", e -> e.getItem().ifPresent(c -> {
-            connectionService.setEnabled(c.getId(), true);
-            refreshMaster(); refreshDetail();
-        }));
-        menu.addItem("Disable server", e -> e.getItem().ifPresent(c -> {
-            connectionService.setEnabled(c.getId(), false);
-            refreshMaster(); refreshDetail();
-        }));
-        menu.addItem("Enable all tags of server", e -> e.getItem().ifPresent(c -> {
-            int n = tagService.setEnabledByConnection(c.getId(), true);
-            Notification.show("Enabled tags: " + n, 2000, Notification.Position.BOTTOM_END);
-            refreshDetail(); refreshMaster();
-        }));
-        menu.addItem("Disable all tags of server", e -> e.getItem().ifPresent(c -> {
-            int n = tagService.setEnabledByConnection(c.getId(), false);
-            Notification.show("Disabled tags: " + n, 2000, Notification.Position.BOTTOM_END);
-            refreshDetail(); refreshMaster();
+        menu.addItem("Export tags to CSV…", e -> e.getItem().ifPresentOrElse(this::exportTagsOfServerCsv, this::exportAllTagsCsv));
+        menu.addComponent(new Hr());
+        menu.addItem("Enable server", e -> e.getItem().ifPresent(c -> { connectionService.setEnabled(c.getId(), true); refreshMaster(); refreshDetail(); }));
+        menu.addItem("Disable server", e -> e.getItem().ifPresent(c -> { connectionService.setEnabled(c.getId(), false); refreshMaster(); refreshDetail(); }));
+        menu.addItem("Enable all tags of server", e -> e.getItem().ifPresent(c -> { tagService.setEnabledByConnection(c.getId(), true); refreshDetail(); refreshMaster(); }));
+        menu.addItem("Disable all tags of server", e -> e.getItem().ifPresent(c -> { tagService.setEnabledByConnection(c.getId(), false); refreshDetail(); refreshMaster(); }));
+        menu.addComponent(new Hr());
+        menu.addItem("Force Disconnect / Reconnect", e -> e.getItem().ifPresent(c -> {
+            connectionManager.toggleForceDisconnect(c.getId());
+            refreshMaster();
         }));
     }
-    /** Отдача байтов пользователю как файла (Anchor + StreamResource, программный клик). */
+
     private void downloadCsv(String filename, byte[] bytes) {
-        var res = new com.vaadin.flow.server.StreamResource(filename,
-                () -> new java.io.ByteArrayInputStream(bytes));
+        var res = new com.vaadin.flow.server.StreamResource(filename, () -> new java.io.ByteArrayInputStream(bytes));
         Anchor anchor = new Anchor(res, "");
         anchor.getElement().setAttribute("download", true);
         add(anchor);
-        anchor.getElement().executeJs("this.click()")
-                .then(r -> remove(anchor));   // убрать из DOM после клика
+        anchor.getElement().executeJs("this.click()").then(r -> remove(anchor));
     }
 
     private void exportServersCsv() {
-        try {
-            downloadCsv("connections.csv",
-                    csvConnectionService.exportAll(csvFormatService.current()));
-        } catch (Exception e) {
-            Notification.show("Ошибка экспорта: " + e.getMessage(), 4000, Notification.Position.MIDDLE);
-        }
+        try { downloadCsv("connections.csv", csvConnectionService.exportAll(csvFormatService.current())); }
+        catch (Exception e) { Notification.show("Ошибка экспорта: " + e.getMessage(), 4000, Notification.Position.MIDDLE); }
     }
 
     private void exportTagsOfServerCsv(OpcDaConnection c) { exportTagsCsv(c); }
     private void exportAllTagsCsv() { exportTagsCsv(null); }
 
-    /** ТОЧКА ИНТЕГРАЦИИ: нужен листинг CsvTagService — см. §6. Сигнатура предполагается
-     *  exportAll(CsvFormat) по образцу CsvConnectionService. */
     private void exportTagsCsv(OpcDaConnection server) {
         try {
-            byte[] bytes = server != null
-                    ? csvTagService.exportOfConnection(server.getName(), csvFormatService.current())
-                    : csvTagService.exportAll(csvFormatService.current());
+            byte[] bytes = server != null ? csvTagService.exportOfConnection(server.getName(), csvFormatService.current()) : csvTagService.exportAll(csvFormatService.current());
             downloadCsv(server != null ? "tags-" + server.getName() + ".csv" : "tags.csv", bytes);
-        } catch (Exception e) {
-            Notification.show("Ошибка экспорта: " + e.getMessage(), 4000, Notification.Position.MIDDLE);
-        }
+        } catch (Exception e) { Notification.show("Ошибка экспорта: " + e.getMessage(), 4000, Notification.Position.MIDDLE); }
     }
-    /** Удаление ВСЕХ тегов сервера (подтверждение с количеством; D1: одна транзакция). */
+
     private void confirmDeleteAllTagsOfServer(OpcDaConnection c) {
-        long count = tagService.findAll().stream()
-                .filter(t -> t.getConnection() != null
-                        && c.getId().equals(t.getConnection().getId()))
-                .count();
-        if (count == 0) {
-            Notification.show("У сервера нет тегов", 2000, Notification.Position.BOTTOM_END);
-            return;
-        }
+        long count = tagService.findAll().stream().filter(t -> t.getConnection() != null && c.getId().equals(t.getConnection().getId())).count();
+        if (count == 0) { Notification.show("У сервера нет тегов", 2000, Notification.Position.BOTTOM_END); return; }
         ConfirmDialog d = new ConfirmDialog();
         d.setHeader("Delete tags");
-        d.setText("Удалить ВСЕ теги (" + count + ") сервера '" + c.getName() + "'? Отменить будет нельзя.");
+        d.setText("Удалить ВСЕ теги (" + count + ") сервера '" + c.getName() + "'?");
         d.setConfirmText("Delete " + count);
         d.setConfirmButtonTheme("error primary");
-        d.addConfirmListener(e -> {
-            int n = tagService.deleteByConnection(c.getId());   // одна транзакция + одно событие
-            refreshDetail();
-            refreshMaster();
-            Notification.show("Deleted tags: " + n, 2500, Notification.Position.BOTTOM_END);
-        });
+        d.addConfirmListener(e -> { tagService.deleteByConnection(c.getId()); refreshDetail(); refreshMaster(); Notification.show("Deleted tags", 2500, Notification.Position.BOTTOM_END); });
         d.open();
     }
 
-
-    /**
-     * Удаление ВСЕХ серверов (теги и привязки каскадом внутри delete — Fix 3).
-     * ФИКС битого мержа: тело удаляло selectedServer (один, с NPE без выделения).
-     */
     private void confirmDeleteAllServers() {
         var all = connectionService.findAll();
         if (all.isEmpty()) return;
         ConfirmDialog d = new ConfirmDialog();
         d.setHeader("Delete ALL servers");
-        d.setText("Удалить ВСЕ подключения (" + all.size() + ")? Их теги и привязки учёток будут удалены.");
+        d.setText("Удалить ВСЕ подключения (" + all.size() + ")?");
         d.setConfirmText("Delete " + all.size() + " servers");
         d.setConfirmButtonTheme("error primary");
         d.addConfirmListener(e -> {
             int removed = 0;
-            for (OpcDaConnection c : all) {
-                try {
-                    connectionService.delete(c.getId());
-                    removed++;
-                } catch (Exception ex) {
-                    Notification.show("Не удалось удалить '" + c.getName() + "': " + ex.getMessage(),
-                            5000, Notification.Position.MIDDLE);
-                }
-            }
-            refreshMaster();
-            refreshDetail();
+            for (OpcDaConnection c : all) { try { connectionService.delete(c.getId()); removed++; } catch (Exception ex) { Notification.show("Не удалось удалить '" + c.getName() + "'", 5000, Notification.Position.MIDDLE); } }
+            refreshMaster(); refreshDetail();
             Notification.show("Deleted servers: " + removed, 2500, Notification.Position.BOTTOM_END);
         });
         d.open();
     }
-    /**
-     * A-п.1: копия на том же сервере + СРАЗУ открыть диалог правки копии.
-     */
+
     private void copyTagAction(Tag source) {
         try {
             Tag copy = tagService.copyTag(source.getId());
-            refreshDetail();
-            refreshMaster();
-            Notification.show("Копия создана: " + copy.getName(), 2000,
-                    Notification.Position.BOTTOM_END);
-            editTag(copy.getId());          // подкорректировать сразу
-        } catch (Exception e) {
-            Notification.show("Ошибка копирования: " + e.getMessage(), 4000,
-                    Notification.Position.MIDDLE);
-        }
+            refreshDetail(); refreshMaster();
+            Notification.show("Копия создана: " + copy.getName(), 2000, Notification.Position.BOTTOM_END);
+            editTag(copy.getId());
+        } catch (Exception e) { Notification.show("Ошибка: " + e.getMessage(), 4000, Notification.Position.MIDDLE); }
     }
 
-    /**
-     * Диалог копирования: Confirm с третьей веткой — Cancel закрывает без действий.
-     */
     private void copyServerDialog(OpcDaConnection source) {
         ConfirmDialog dialog = new ConfirmDialog();
         dialog.setHeader("Копировать сервер");
-        dialog.setText("Создать копию '" + source.getName() + "'? Копия будет выключена.");
+        dialog.setText("Создать копию '" + source.getName() + "'?");
         dialog.setConfirmText("С тегами");
-        dialog.setRejectText("Только подключение");   // reject = второе действие
+        dialog.setRejectText("Только подключение");
         dialog.setCancelText("Отмена");
         dialog.setCancelable(true);
         dialog.setRejectable(true);
@@ -514,224 +505,399 @@ public class MasterDetailView extends VerticalLayout {
         dialog.open();
     }
 
-    /**
-     * T-32: копирование НЕ блокирует UI — транзакция БД уходит в фоновый VT
-     * (OpcDaExecutorService), результат — через ui.access. DCOM-подключения
-     * копии нет (enabled=false), lifecycle не задействован.
-     */
     private void doCopyServer(OpcDaConnection source, boolean withTags) {
         Notification.show("Копирование запущено…", 2000, Notification.Position.BOTTOM_END);
-        executor.submitBackground(source.getId(), "copy-server", () ->
-                        connectionService.copyServer(source.getId(), withTags))
-                .whenComplete((copy, ex) -> getUI()
-                        .ifPresent(ui -> ui.access(() -> {
-                            if (ex != null) {
-                                Notification.show("Ошибка копирования: " + ex.getMessage(), 5000, Notification.Position.MIDDLE);
-                            } else {
-                                refreshMaster();
-                                refreshDetail();
-                                Notification.show("Сервер скопирован" + (withTags ? " с тегами" : "") + ": " + copy.getName(), 3000, Notification.Position.BOTTOM_END);
-                            }
-                        })));
+        executor.submitBackground(source.getId(), "copy-server", () -> connectionService.copyServer(source.getId(), withTags))
+                .whenComplete((copy, ex) -> getUI().ifPresent(ui -> ui.access(() -> {
+                    if (ex != null) Notification.show("Ошибка: " + ex.getMessage(), 5000, Notification.Position.MIDDLE);
+                    else { refreshMaster(); refreshDetail(); Notification.show("Сервер скопирован", 3000, Notification.Position.BOTTOM_END); }
+                })));
     }
 
     private void confirmDeleteServer(OpcDaConnection connection) {
         ConfirmDialog dialog = new ConfirmDialog();
         dialog.setHeader("Delete server");
-        dialog.setText("Удалить '" + connection.getName() + "'? Привязка учётки и теги будут удалены.");
+        dialog.setText("Удалить '" + connection.getName() + "'?");
         dialog.setConfirmText("Delete");
         dialog.setConfirmButtonTheme("error primary");
-        dialog.addConfirmListener(e -> {
-            connectionService.delete(connection.getId());   // запись сразу, disconnect в фоне
-            refreshMaster();
-            refreshDetail();
-            Notification.show("Server deleted", 2000, Notification.Position.BOTTOM_END);
-        });
+        dialog.addConfirmListener(e -> { connectionService.delete(connection.getId()); refreshMaster(); refreshDetail(); Notification.show("Server deleted", 2000, Notification.Position.BOTTOM_END); });
         dialog.open();
     }
 
-    /**
-     * Этап 5 (T-06/T-07): импорт подключений из CSV.
-     */
-    private void openServerImportDialog() {
-        new ConnectionCsvImportDialog(csvConnectionService, this::refreshMaster).open();
-    }
-
-    /**
-     * Этап 6: импорт тегов из CSV — уводим на страницу Import/Export
-     * (там уже работает теговый импорт; предвыбор сервера в CSV-файле).
-     */
-    private void openTagImportForServer(OpcDaConnection c) {
-        Notification.show("Импорт тегов: используйте вкладку Import/Export "
-                + "(connectionName = '" + c.getName() + "')", 4000, Notification.Position.MIDDLE);
-        getUI().ifPresent(ui -> ui.navigate(ImportExportView.class));
-    }
-
-    /**
-     * Этап 6 (T-13): автоимпорт тегов выбранного сервера.
-     */
-    private void openAutoImportDialog(OpcDaConnection c) {
-        new AutoImportDialog(connectionManager, executor, tagService, c,
-                () -> {
-                    refreshDetail();
-                    refreshMaster();
-                }).open();
-    }
-
-    /**
-     * Этап 6 (T-14): поиск тегов; предвыбор — выделенный в master сервер.
-     */
-    private void openTagSearchDialog() {
-        new TagSearchDialog(connectionService, connectionManager, executor, tagService,
-                selectedServer,
-                () -> {
-                    refreshDetail();
-                    refreshMaster();
-                }).open();
-    }
+    private void openServerImportDialog() { new ConnectionCsvImportDialog(csvConnectionService, this::refreshMaster).open(); }
+    private void openTagImportForServer(OpcDaConnection c) { getUI().ifPresent(ui -> ui.navigate(ImportExportView.class)); }
+    private void openAutoImportDialog(OpcDaConnection c) { new AutoImportDialog(connectionManager, executor, tagService, c, () -> { refreshDetail(); refreshMaster(); }).open(); }
+    private void openTagSearchDialog() { new TagSearchDialog(connectionService, connectionManager, executor, tagService, selectedServer, () -> { refreshDetail(); refreshMaster(); }).open(); }
 
     private void setAllVisibleTags(boolean enabled) {
         List<Long> ids = visibleTags().stream().map(Tag::getId).toList();
         if (ids.isEmpty()) return;
         int n = tagService.setEnabledMany(ids, enabled);
         Notification.show((enabled ? "Enabled" : "Disabled") + " tags: " + n, 2000, Notification.Position.BOTTOM_END);
-        refreshDetail();
-        refreshMaster();
+        refreshDetail(); refreshMaster();
     }
 
     private void buildMasterGrid() {
         masterGrid.setSizeFull();
         masterGrid.setSelectionMode(Grid.SelectionMode.SINGLE);
-
-        masterGrid.addColumn(OpcDaConnection::getName)
-                .setHeader("Name").setFlexGrow(2).setSortable(true).setResizable(true);
-        masterGrid.addColumn(OpcDaConnection::getHost)
-                .setHeader("Host").setFlexGrow(1).setResizable(true);
-        masterGrid.addColumn(OpcDaConnection::getProgIdOrClsid)
-                .setHeader("ProgID / CLSID").setFlexGrow(1).setResizable(true);
-        masterGrid.addComponentColumn(this::statusBadge)
-                .setHeader("Status").setFlexGrow(1);
-        masterGrid.addComponentColumn(this::tagCountBadge)
-                .setHeader("Tags Good/Total").setFlexGrow(1);
-        masterGrid.addComponentColumn(this::serverActions)
-                .setHeader("Actions").setFlexGrow(0).setWidth("170px");
-
+        masterGrid.addColumn(OpcDaConnection::getName).setHeader("Name").setFlexGrow(2).setSortable(true).setResizable(true);
+        masterGrid.addColumn(OpcDaConnection::getHost).setHeader("Host").setFlexGrow(1).setResizable(true);
+        masterGrid.addColumn(OpcDaConnection::getProgIdOrClsid).setHeader("ProgID / CLSID").setFlexGrow(1).setResizable(true);
+        masterGrid.addComponentColumn(this::statusBadge).setHeader("Status").setFlexGrow(1);
+        masterGrid.addComponentColumn(this::tagCountBadge).setHeader("Tags Good/Total").setFlexGrow(1);
+        masterGrid.addComponentColumn(this::serverActions).setHeader("Actions").setFlexGrow(0).setWidth("170px");
         masterGrid.setPartNameGenerator(this::masterRowClass);
-
-        masterGrid.addSelectionListener(e -> e.getFirstSelectedItem()
-                        .ifPresentOrElse(this::selectServer, this::clearServerSelection));
-        masterProvider = new ListDataProvider<>(new java.util.ArrayList<>());
+        masterGrid.addSelectionListener(e ->
+                e.getFirstSelectedItem().ifPresentOrElse(this::selectServer, this::clearServerSelection));
+        masterProvider = new ListDataProvider<>(new ArrayList<>());
         masterGrid.setDataProvider(masterProvider);
     }
 
-    /**
-     * Трёхцветная индикация строки мастера (Этап 3):
-     * зелёный (умолчание) — CONNECTED;
-     * жёлтый  — CONNECTING/RECONNECTING;
-     * красный — DISCONNECTED/FAILED и выключенный сервер (И-03: DISABLED
-     * в enum нет — «отключено» различаем по enabled=false).
-     * Вызывается Grid'ом на каждом refreshAll() — poll (1 c) перекрашивает
-     * автоматически, broadcaster-событие — мгновенно.
-     */
     private String masterRowClass(OpcDaConnection conn) {
         if (!Boolean.TRUE.equals(conn.getEnabled())) return "row-error";
         return switch (connectionService.getStatus(conn.getId())) {
-            case CONNECTED -> null;                                   // зелёный
-            case CONNECTING, RECONNECTING -> "row-warning";           // жёлтый
-            case DISCONNECTED, FAILED -> "row-error";                 // красный
+            case CONNECTED -> null;
+            case CONNECTING, RECONNECTING -> "row-warning";
+            case DISCONNECTED, FAILED -> "row-error";
         };
     }
 
-    /**
-     * Part-имя строки detail-таблицы: красная — Bad, жёлтая — Uncertain.
-     * null = без подсветки.
-     */
     private String detailRowClass(Tag tag) {
+        if (hasActiveAlarm(tag)) return "row-alarm"; // <-- Добавьте этот класс в styles.css (например, background: rgba(255,0,0,0.15))
+
         String q = qualityOf(tag);
-        if (q.startsWith("Bad")) {
-            return "row-error";
-        }
-        if (q.startsWith("Uncertain")) {
-            return "row-warning";
-        }
+        if (q.startsWith("Bad")) return "row-error";
+        if (q.startsWith("Uncertain")) return "row-warning";
         return null;
     }
 
     private void buildDetailGrid() {
         detailGrid.setSizeFull();
-        detailGrid.addColumn(Tag::getName)
-                .setHeader("Tag").setFlexGrow(2).setSortable(true).setResizable(true);
-        detailGrid.addColumn(this::connectionNameOf)
-                .setHeader("Server").setFlexGrow(1).setResizable(true);
-        detailGrid.addColumn(Tag::getSourceItemId)
-                .setHeader("ItemID").setFlexGrow(2).setResizable(true);
-        detailGrid.addColumn(tag -> tag.getDataType() != null ? tag.getDataType().name() : "—")
-                .setHeader("Type").setFlexGrow(1).setResizable(true);
+        detailGrid.addColumn(Tag::getName).setHeader("Tag").setFlexGrow(2).setSortable(true).setResizable(true);
+        detailGrid.addColumn(this::connectionNameOf).setHeader("Server").setFlexGrow(1).setResizable(true);
+        detailGrid.addColumn(Tag::getSourceItemId).setHeader("ItemID").setFlexGrow(2).setResizable(true);
+        detailGrid.addColumn(tag -> tag.getDataType() != null ? tag.getDataType().name() : "—").setHeader("Type").setFlexGrow(1).setResizable(true);
         detailGrid.addComponentColumn(this::tagValueSpan).setHeader("Value").setFlexGrow(1);
         detailGrid.addComponentColumn(this::qualityBadge).setHeader("Quality").setFlexGrow(1);
-
+        detailGrid.addComponentColumn(this::statusIcons).setHeader("Status").setFlexGrow(0).setWidth("110px");
         detailGrid.setPartNameGenerator(this::detailRowClass);
         detailGrid.setSelectionMode(Grid.SelectionMode.SINGLE);
 
-        // п.3: контекстное меню — полный набор с разделителями
         GridContextMenu<Tag> menu = detailGrid.addContextMenu();
+        menu.addItem("Add new tag…", e -> openTagDialogForCreate(selectedServer));
         menu.addItem("Edit", e -> e.getItem().ifPresent(t -> editTag(t.getId())));
         menu.addItem("Delete", e -> e.getItem().ifPresent(this::confirmDeleteTag));
-        menu.addItem("Copy tag…",
-                e -> e.getItem().ifPresent(this::copyTagAction));
-        menu.addComponent(new com.vaadin.flow.component.html.Hr());
+        menu.addItem("Copy tag…", e -> e.getItem().ifPresent(this::copyTagAction));
+        menu.addComponent(new Hr());
         menu.addItem("Enable tag", e -> e.getItem().ifPresent(t -> toggleTag(t, true)));
         menu.addItem("Disable tag", e -> e.getItem().ifPresent(t -> toggleTag(t, false)));
 
-        // ФИКС 3: МУТИРУЕМАЯ стартовая коллекция — refreshDetail() меняет её на месте
         detailProvider = new ListDataProvider<>(new ArrayList<>());
         detailGrid.setDataProvider(detailProvider);
+
+        // T-интерфейс: слушатель выбора тега для панели деталей
+        detailGrid.asSingleSelect().addValueChangeListener(e -> updateTagDetails(e.getValue()));
+    }
+    private void openTagDialogForCreate(OpcDaConnection presetConnection) {
+        // Очищаем правую панель
+        tagDetailsPanel.removeAll();
+
+        // Настраиваем поведение при нажатии "Отмена"
+        tagDialog.setOnCancelCallback(() -> {
+            tagDetailsPanel.removeAll();
+            tagDetailsPanel.add(new Span("Выберите тег для просмотра деталей"));
+            selectedDetailTag = null;
+        });
+
+        // Подготавливаем форму для НОВОГО тега
+        tagDialog.edit(null, presetConnection);
+
+        // Добавляем форму в панель
+        tagDetailsPanel.add(tagDialog);
+        tagDetailsPanel.expand(tagDialog);
+
+        // Снимаем выделение с таблицы тегов, чтобы пользователь не путался
+        detailGrid.deselectAll();
+        selectedDetailTag = null;
+    }
+
+    /** MINI-ТЗ п.2: у тега настроены уставки? */
+    private boolean hasAlarmConfig(Tag tag) {
+        return TagAttributesConfig.parse(tag.getAttributes()).hasLevelAlarm();
+    }
+
+    private static boolean boolAttr(Map<String, Variant> attrs, String key) {
+        Variant v = attrs != null ? attrs.get(key) : null;
+        return v != null && v.asBoolean(false);
+    }
+
+    /** Цвет колокольчика: активная уставка → её цвет; иначе — цвет «нормы».
+     *  Приоритет: HH > High > Low > LL (Q4). */
+    private String alarmBellColor(Tag tag) {
+        TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
+        var tv = tagRegistry.getTagValue(tag.getId()).orElse(null);
+        if (tv == null) return cfg.effectiveNormalColor();
+        Map<String, Variant> a = tv.getAttributes();
+        if (boolAttr(a, LevelAlarmChainItem.HIGHHIGH_ALARM)) return cfg.effectiveHighHighColor();
+        if (boolAttr(a, LevelAlarmChainItem.HIGH_ALARM))     return cfg.effectiveHighColor();
+        if (boolAttr(a, LevelAlarmChainItem.LOW_ALARM))      return cfg.effectiveLowColor();
+        if (boolAttr(a, LevelAlarmChainItem.LOWLOW_ALARM))   return cfg.effectiveLowLowColor();
+        return cfg.effectiveNormalColor();
+    }
+
+    private String alarmTitle(Tag tag) {
+        var tv = tagRegistry.getTagValue(tag.getId()).orElse(null);
+        if (tv == null) return "Аларм: нет данных";
+        Map<String, Variant> a = tv.getAttributes();
+        StringBuilder sb = new StringBuilder();
+        if (boolAttr(a, LevelAlarmChainItem.HIGHHIGH_ALARM)) sb.append("HIGH-HIGH ");
+        if (boolAttr(a, LevelAlarmChainItem.HIGH_ALARM))     sb.append("HIGH ");
+        if (boolAttr(a, LevelAlarmChainItem.LOW_ALARM))      sb.append("LOW ");
+        if (boolAttr(a, LevelAlarmChainItem.LOWLOW_ALARM))   sb.append("LOW-LOW ");
+        return sb.isEmpty() ? "Аларм: норма" : "Аларм активен: " + sb.toString().trim();
     }
 
     /**
-     * Правка по id — из БД, не устаревший detached из Grid (@Version).
+     * MINI-ТЗ п.1 + п.2. Состав колонки Status:
+     *  - SIM-чип (не кружок) — если simulated;
+     *  - колокольчик — если настроены уставки, цвет = alarmBellColor();
+     *  - кружок — ТОЛЬКО если useDefaultValue=true; цвет = качество ЦЕЛЕВОГО тега
+     *    (Good → зелёный, иначе → красный). Без галочки кружка НЕТ.
+     * Emoji 🟢/🔴/🔔 не использованы: они не перекрашиваются CSS — берём SVG-иконки.
      */
-    private void editTag(Long tagId) {
-        tagService.findById(tagId).ifPresentOrElse(tagDialog::edit,
-                () -> Notification.show("Tag not found", 2000, Notification.Position.MIDDLE));
+    private HorizontalLayout statusIcons(Tag tag) {
+        HorizontalLayout icons = new HorizontalLayout();
+        icons.setSpacing(false);
+        icons.setPadding(false);
+        icons.getStyle().set("gap", "4px");
+        icons.setAlignItems(FlexComponent.Alignment.CENTER);
+
+        if (Boolean.TRUE.equals(tag.getSimulated())) {
+            Span sim = new Span("SIM");
+            sim.getStyle()
+                    .set("font-size", "var(--lumo-font-size-xxs)")
+                    .set("font-weight", "700")
+                    .set("color", "#1e88e5")
+                    .set("border", "1px solid #1e88e5")
+                    .set("border-radius", "4px")
+                    .set("padding", "0 4px")
+                    .set("line-height", "14px");
+            sim.getElement().setProperty("title",
+                    "Имитация: " + SimulationConfig.parse(tag.getSimulationConfig()).mode().name()
+                            + " | реальный DA: " + underlyingQualityOf(tag.getId()));
+            icons.add(sim);
+        }
+
+        if (hasAlarmConfig(tag)) {
+            Icon bell = VaadinIcon.BELL.create();
+            bell.setSize("14px");
+            bell.setColor(alarmBellColor(tag));
+            bell.getElement().setProperty("title", alarmTitle(tag));
+            icons.add(bell);
+        }
+
+        if (Boolean.TRUE.equals(tag.getUseDefaultValue())) {
+            String q = qualityOf(tag);
+            boolean good = Quality.of(q).isGood();
+            Icon dot = VaadinIcon.CIRCLE.create();
+            dot.setSize("10px");
+            dot.setColor(good ? "var(--lumo-success-color)" : "var(--lumo-error-color)");
+            dot.getElement().setProperty("title", good
+                    ? "Значение по умолчанию: источник Good"
+                    : "Значение по умолчанию: источник " + q + " (идёт подстановка)");
+            icons.add(dot);
+        }
+
+        if (icons.getComponentCount() == 0) icons.add(new Span("—"));
+        return icons;
+    }
+    private Span statusIndicator(Tag tag) {
+        Span icon = new Span();
+        String quality = qualityOf(tag);
+
+        if (hasActiveAlarm(tag)) {
+            icon.setText("🔔");
+            icon.getElement().setProperty("title", "Сработал алярм!");
+            return icon;
+        }
+        // P0-22: simulated → голубой кружок (приоритет выше _status)
+        if (Boolean.TRUE.equals(tag.getSimulated())) {
+            icon.setText("🔵");
+            icon.getElement().setProperty("title",
+                    "Имитация: " + com.opcproxy.simulation.SimulationConfig
+                            .parse(tag.getSimulationConfig()).mode().name()
+                            + " | underlying DA: " + underlyingQualityOf(tag.getId()));
+            return icon;
+        }
+
+        if (Boolean.TRUE.equals(tag.getUseDefaultValue())) {
+            var stv = tagRegistry.getTagValueByName(tag.getName() + TagRegistry.STATUS_SUFFIX).orElse(null);
+            boolean isGood = stv != null && Boolean.TRUE.equals(stv.getValue());
+            icon.setText(isGood ? "🟢" : "🔴");
+            icon.getElement().setProperty("title",
+                    "Default Status: " + (isGood ? "Good" : "Bad/Substituted"));
+        } else {
+            boolean isGood = quality.startsWith("Good");
+            icon.setText(isGood ? "🟢" : "🔴");
+            icon.getElement().setProperty("title", "Quality: " + quality);
+        }
+        return icon;
     }
 
-    private void toggleTag(Tag tag, boolean enabled) {
-        tagService.setEnabled(tag.getId(), enabled);
-        refreshDetail();
-        refreshMaster();
+    private String underlyingQualityOf(Long tagId) {
+        return tagRegistry.getSnapshot(tagId) != null
+                ? tagRegistry.getSnapshot(tagId).underlyingQuality() : "—";
     }
+    private void updateTagDetails(Tag tag) {
+        selectedDetailTag = tag;
+        tagDetailsPanel.removeAll();
+        if (tag == null) {
+            tagDetailsPanel.add(new Span("Выберите тег для просмотра деталей"));
+            return;
+        }
+
+        H3 title = new H3(tag.getName());
+        title.addClassNames(LumoUtility.Margin.Bottom.NONE, LumoUtility.Margin.Top.NONE);
+
+        // --- СЕКЦИЯ 1: Идентификация ---
+        FormLayout idForm = new FormLayout();
+        idForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 2));
+        idForm.addFormItem(new Span(String.valueOf(tag.getId())), "ID тега");
+        idForm.addFormItem(new Span("Tags/" + tag.getId()), "NodeId (UA)");
+        idForm.addFormItem(new Span(tag.getSourceType().name()), "Source Type");
+        idForm.addFormItem(new Span(tag.getDataType() != null ? tag.getDataType().name() : "—"), "Data Type");
+        idForm.addFormItem(new Span(connectionNameOf(tag)), "Сервер / Подключение");
+        idForm.addFormItem(new Span(tag.getSourceItemId() != null ? tag.getSourceItemId() : "—"), "ItemID / Формула");
+
+        // --- СЕКЦИЯ 2: Текущее значение (привязываем к полям класса) ---
+        TagValueSnapshot snap = tagRegistry.getSnapshot(tag.getId());
+        FormLayout valForm = new FormLayout();
+        valForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 2));
+
+        detailValueSpan = new Span("—");
+        detailValueSpan.addClassNames(LumoUtility.FontWeight.BOLD, LumoUtility.FontSize.LARGE);
+
+        detailStatusSpan = new Span("—");
+        detailStatusSpan.addClassNames(LumoUtility.FontWeight.BOLD);
+
+        valForm.addFormItem(detailValueSpan, "Текущее значение");
+        valForm.addFormItem(detailStatusSpan, "Качество");
+
+        String ts = (snap != null && snap.timestamp() != null)
+                ? TS_FMT.format(snap.timestamp().atZone(ZoneId.systemDefault())) : "—";
+        String sub = snap != null ? snap.subscriptionState().name() : "UNKNOWN";
+        valForm.addFormItem(new Span(ts), "Timestamp (источник)");
+        valForm.addFormItem(new Span(sub), "Состояние подписки");
+
+        tagDetailsPanel.add(title, new Hr(), new H4("Идентификация"), idForm, new Hr(), new H4("Значение"), valForm);
+
+        // --- СЕКЦИЯ 3: Симуляция (если включена) ---
+        if (Boolean.TRUE.equals(tag.getSimulated())) {
+            FormLayout simForm = new FormLayout();
+            simForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 2));
+            SimulationConfig cfg = SimulationConfig.parse(tag.getSimulationConfig());
+            simForm.addFormItem(new Span(cfg.mode().name()), "Режим имитации");
+            String uQual = snap != null ? snap.underlyingQuality() : "—";
+            String uVal = (snap != null && !snap.underlyingValue().isNull())
+                    ? String.valueOf(snap.underlyingValue().getValue()) : "—";
+            simForm.addFormItem(new Span(uVal + " (" + uQual + ")"), "Реальный DA (Underlying)");
+            tagDetailsPanel.add(new Hr(), new H4("Имитация (Simulation)"), simForm);
+        }
+
+        // --- СЕКЦИЯ 4: Алармы (НОВОЕ) ---
+        TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
+        if (cfg.hasLevelAlarm()) {
+            FormLayout alarmForm = new FormLayout();
+            alarmForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 2));
+
+            detailAlarmSpan = new Span("—");
+            detailAlarmSpan.addClassNames(LumoUtility.FontWeight.BOLD);
+
+            alarmForm.addFormItem(new Span(cfg.highPreset() != null ? cfg.highPreset().toString() : "—"), "High Preset");
+            alarmForm.addFormItem(new Span(cfg.lowPreset() != null ? cfg.lowPreset().toString() : "—"), "Low Preset");
+            alarmForm.addFormItem(detailAlarmSpan, "Состояние аларма");
+
+            tagDetailsPanel.add(new Hr(), new H4("Алармы и Масштабирование"), alarmForm);
+        }
+
+        // --- СЕКЦИЯ 5: MQTT ---
+        if (Boolean.TRUE.equals(tag.getPublishMqtt())) {
+            FormLayout mqttForm = new FormLayout();
+            mqttForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 1));
+            String topic = tag.getMqttTopicOverride() != null ? tag.getMqttTopicOverride() : "gateway/default/tags/" + tag.getName();
+            mqttForm.addFormItem(new Span(topic), "MQTT Topic");
+            tagDetailsPanel.add(new Hr(), new H4("MQTT"), mqttForm);
+        }
+
+        // --- Кнопки ---
+        Button editBtn = new Button("Редактировать тег", new Icon(VaadinIcon.EDIT));
+        editBtn.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
+        editBtn.addClickListener(e -> editTag(tag.getId()));
+        Button historyBtn = new Button("История (в разработке)", new Icon(VaadinIcon.CHART));
+        historyBtn.setEnabled(false);
+        HorizontalLayout actions = new HorizontalLayout(editBtn, historyBtn);
+        actions.setWidthFull();
+        actions.setJustifyContentMode(FlexComponent.JustifyContentMode.CENTER);
+        tagDetailsPanel.add(new Hr(), actions);
+
+        // Первичное заполнение значений
+        updateDetailPanelValues();
+    }
+    private void updateDetailPanelValues() {
+        if (selectedDetailTag == null) return;
+        var tv = tagRegistry.getTagValue(selectedDetailTag.getId()).orElse(null);
+
+        if (detailValueSpan != null) {
+            detailValueSpan.setText(tv != null && tv.getValue() != null ? String.valueOf(tv.getValue()) : "—");
+        }
+        if (detailStatusSpan != null && tv != null) {
+            detailStatusSpan.setText(tv.getQuality());
+            detailStatusSpan.getStyle().set("color", colorForQuality(tv.getQuality()));
+        }
+        if (detailAlarmSpan != null && tv != null) {
+            boolean active = hasActiveAlarm(selectedDetailTag);
+            detailAlarmSpan.setText(active ? "🔔 СРАБОТАЛ — " + alarmTitle(selectedDetailTag) : "Норма");
+            detailAlarmSpan.getStyle().set("color", alarmBellColor(selectedDetailTag));
+        }
+    }
+    private void editTag(Long tagId) {
+        tagService.findById(tagId).ifPresentOrElse(tag -> {
+            tagDetailsPanel.removeAll();
+
+            tagDialog.setOnCancelCallback(() -> {
+                updateTagDetails(tag);
+            });
+
+            tagDialog.edit(tag);
+            tagDetailsPanel.add(tagDialog);
+
+            // ДОБАВИТЬ: заставляем форму занять всё доступное пространство
+            tagDetailsPanel.expand(tagDialog);
+
+        }, () -> Notification.show("Tag not found", 2000, Notification.Position.MIDDLE));
+    }
+    private boolean hasActiveAlarm(Tag tag) {
+        var tv = tagRegistry.getTagValue(tag.getId()).orElse(null);
+        if (tv == null || tv.getAttributes() == null) return false;
+        return tv.getAttributes().entrySet().stream()
+                .anyMatch(e -> e.getKey().endsWith(".alarm") && e.getValue().asBoolean());
+    }
+    private void toggleTag(Tag tag, boolean enabled) { tagService.setEnabled(tag.getId(), enabled); refreshDetail(); refreshMaster(); }
 
     private void confirmDeleteTag(Tag tag) {
-        com.vaadin.flow.component.confirmdialog.ConfirmDialog d = new com.vaadin.flow.component.confirmdialog.ConfirmDialog();
+        ConfirmDialog d = new ConfirmDialog();
         d.setHeader("Delete Tag");
         d.setText("Удалить '" + tag.getName() + "'?");
         d.setConfirmText("Delete");
         d.setConfirmButtonTheme("error primary");
-        d.addConfirmListener(e -> {
-            tagService.delete(tag.getId());
-            refreshDetail();
-            refreshMaster();
-            Notification.show("Tag deleted", 2000, Notification.Position.BOTTOM_END);
-        });
+        d.addConfirmListener(e -> { tagService.delete(tag.getId()); refreshDetail(); refreshMaster(); Notification.show("Tag deleted", 2000, Notification.Position.BOTTOM_END); });
         d.open();
     }
-    // ---------------- Selection ----------------
 
-    private void selectServer(OpcDaConnection conn) {
-        selectedServer = conn;
-        refreshDetail();
-    }
-
-    private void clearServerSelection() {
-        selectedServer = null;
-        refreshDetail();
-    }
+    private void selectServer(OpcDaConnection conn) { selectedServer = conn; refreshDetail(); }
+    private void clearServerSelection() { selectedServer = null; refreshDetail(); }
 
     private void refreshDetail() {
-        // ФИКС 3: мутируем коллекцию провайдера (как в мастере, П.1.1):
-        // порядок стабилен, ВЫДЕЛЕНИЕ не сбрасывается — кнопки тулбара,
-        // действующие на selected, продолжают работать после enable/disable.
         refreshTagSnapshot();
         tagValueSpans.clear();
         lastQualitySignature = 0;
@@ -743,79 +909,54 @@ public class MasterDetailView extends VerticalLayout {
     private List<Tag> currentTags() {
         List<Tag> tags = tagSnapshot;
         if (selectedServer != null) {
-            tags = tags.stream()
-                    .filter(t -> t.getConnection() != null
-                            && selectedServer.getId().equals(t.getConnection().getId()))
-                    .toList();
+            tags = tags.stream().filter(t ->
+                    t.getSourceType() == SourceType.CALC || // CALC видим всегда
+                            (t.getConnection() != null && selectedServer.getId().equals(t.getConnection().getId()))
+            ).toList();
         }
-        // Дефолтный порядок = id = порядок вставки (PostgreSQL без ORDER BY порядок не гарантирует)
-        return tags.stream()
-                .sorted(java.util.Comparator.comparing(
-                        Tag::getId, java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())))
-                .collect(Collectors.toList());
+        return tags.stream().sorted(java.util.Comparator.comparing(Tag::getId, java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder()))).collect(Collectors.toList());
     }
 
     private List<Tag> visibleTags() {
         String f = tagFilter.getValue() == null ? "" : tagFilter.getValue().toLowerCase();
         boolean onlyGood = onlyGoodTags.getValue();
         return currentTags().stream()
-                .filter(t -> f.isEmpty()
-                        || contains(t.getName(), f)
-                        || contains(t.getSourceItemId(), f))
+                .filter(t -> f.isEmpty() || contains(t.getName(), f) || contains(t.getSourceItemId(), f))
                 .filter(t -> !onlyGood || qualityOf(t).startsWith("Good"))
-                .collect(Collectors.toList());   // порядок уже стабилизирован в currentTags
+                .collect(Collectors.toList());
     }
 
-    private String connectionNameOf(Tag tag) {
-        return tag.getConnection() != null ? tag.getConnection().getName() : "—";
-    }
-
-    // ---------------- Refresh ----------------
+    private String connectionNameOf(Tag tag) { return tag.getConnection() != null ? tag.getConnection().getName() : "—"; }
 
     private void refreshMaster() {
         refreshTagSnapshot();
         List<OpcDaConnection> all = connectionService.findAll();
         boolean onlyActive = onlyActiveServers.getValue();
         String f = serverFilter.getValue() == null ? "" : serverFilter.getValue().toLowerCase();
+        ConnectionState statusFilter = serverStatusFilter.getValue();
 
         List<OpcDaConnection> filtered = all.stream()
                 .filter(c -> !onlyActive || Boolean.TRUE.equals(c.getEnabled()))
-                .filter(c -> f.isEmpty() || contains(c.getName(), f)
-                        || contains(c.getHost(), f) || contains(c.getProgIdOrClsid(), f))
-                // ФИКС 3: стабильный дефолт — id (порядок вставки); после Edit строка не «уезжает»
-                .sorted(java.util.Comparator.comparing(OpcDaConnection::getId))
-                .toList();
-
-        // П.1.1 КЛЮЧ: мутируем коллекцию провайдера, а не подменяем провайдер —
-        // setDataProvider() сбрасывает выделение, refreshAll() — сохраняет.
+                .filter(c -> f.isEmpty() || contains(c.getName(), f) || contains(c.getHost(), f) || contains(c.getProgIdOrClsid(), f))
+                .filter(c -> statusFilter == null || connectionManager.getReportedState(c.getId()) == statusFilter)
+                .sorted(java.util.Comparator.comparing(OpcDaConnection::getId)).toList();
         masterProvider.getItems().clear();
         masterProvider.getItems().addAll(filtered);
         masterProvider.refreshAll();
-
-        if (selectedServer != null && filtered.stream().noneMatch(c -> c.getId().equals(selectedServer.getId()))) {
-            masterGrid.deselectAll();
-        }
+        if (selectedServer != null && filtered.stream().noneMatch(c -> c.getId().equals(selectedServer.getId()))) masterGrid.deselectAll();
     }
 
+    private static boolean contains(String s, String lower) { return s != null && s.toLowerCase().contains(lower); }
 
-    private static boolean contains(String s, String lower) {
-        return s != null && s.toLowerCase().contains(lower);
-    }
-
-    // ---------------- Badges / colors ----------------
-
-    private String qualityOf(Tag tag) {
-        return tagRegistry.getTagValue(tag.getId()).map(TagRegistry.TagValue::getQuality).orElse("Bad_NotRegistered");
-    }
+    private String qualityOf(Tag tag) { return tagRegistry.getTagValue(tag.getId()).map(TagRegistry.TagValue::getQuality).orElse("Bad_NotRegistered"); }
 
     private Span statusBadge(OpcDaConnection conn) {
         boolean enabled = Boolean.TRUE.equals(conn.getEnabled());
         ConnectionState st = connectionService.getStatus(conn.getId());
-        String text = !enabled ? "DISABLED" : st == ConnectionState.CONNECTED ? "CONNECTED" : st.name();
+        String text = !enabled ? "DISABLED" : (st == ConnectionState.CONNECTED ? "CONNECTED" : st.name());
         Span s = new Span(text);
         s.addClassNames(LumoUtility.Padding.Horizontal.SMALL, LumoUtility.FontSize.XSMALL, LumoUtility.FontWeight.BOLD, LumoUtility.BorderRadius.MEDIUM);
-        String color = !enabled || st != ConnectionState.CONNECTED ? "var(--lumo-error-color)" : "var(--lumo-success-color)";
-        s.getStyle().set("color", color);
+        s.getStyle().set("color", !enabled || st != ConnectionState.CONNECTED ? "var(--lumo-error-color)" : "var(--lumo-success-color)");
         return s;
     }
 
@@ -844,15 +985,15 @@ public class MasterDetailView extends VerticalLayout {
         String q = tv != null ? tv.getQuality() : "Bad";
         span.setText(v != null ? String.valueOf(v) : "—");
         span.getStyle().set("color", colorForQuality(q));
-        if (tv != null && tv.getTimestamp() != null) {
-            span.getElement().setProperty("title", "Updated: " + TS_FMT.format(tv.getTimestamp().atZone(ZoneId.systemDefault())));
-        }
+        if (tv != null && tv.getTimestamp() != null) span.getElement().setProperty("title", "Updated: " + TS_FMT.format(tv.getTimestamp().atZone(ZoneId.systemDefault())));
     }
 
     private String colorForQuality(String q) {
-        if (q.startsWith("Good")) return "var(--lumo-success-color)";
-        if (q.startsWith("Uncertain")) return "var(--lumo-warning-color)";
-        return "var(--lumo-error-color)";
+        return switch (Quality.of(q).level()) {
+            case GOOD -> "var(--lumo-success-color)";
+            case UNCERTAIN -> "var(--lumo-warning-color)";
+            case BAD -> "var(--lumo-error-color)";
+        };
     }
 
     private Span qualityBadge(Tag tag) {
@@ -863,15 +1004,22 @@ public class MasterDetailView extends VerticalLayout {
         return s;
     }
 
-    // ---------------- Actions ----------------
-
     private HorizontalLayout serverActions(OpcDaConnection conn) {
         boolean enabled = Boolean.TRUE.equals(conn.getEnabled());
-
         Button toggle = new Button(enabled ? "Disable" : "Enable");
         toggle.addThemeVariants(ButtonVariant.LUMO_SMALL, enabled ? ButtonVariant.LUMO_ERROR : ButtonVariant.LUMO_SUCCESS);
-        toggle.addClickListener(e -> {
-            connectionService.setEnabled(conn.getId(), !enabled);
+        toggle.addClickListener(e -> { connectionService.setEnabled(conn.getId(), !enabled); refreshMaster(); });
+
+        boolean isForced = connectionManager.isForceDisconnected(conn.getId());
+        Icon icon = new Icon(isForced ? VaadinIcon.PLUG : VaadinIcon.POWER_OFF);
+        icon.setSize("20px");
+        icon.setColor(isForced ? "var(--lumo-success-color)" : "var(--lumo-error-color)");
+
+        Button forceDiscBtn = new Button(icon);
+        forceDiscBtn.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
+        forceDiscBtn.setTooltipText(isForced ? "Восстановить DCOM-связь" : "Разорвать DCOM-связь");
+        forceDiscBtn.addClickListener(e -> {
+            connectionManager.toggleForceDisconnect(conn.getId());
             refreshMaster();
         });
 
@@ -881,80 +1029,49 @@ public class MasterDetailView extends VerticalLayout {
 
         Button reconnect = new Button(new Icon(VaadinIcon.REFRESH));
         reconnect.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
-        reconnect.addClickListener(e -> {
-            connectionService.reconnect(conn.getId());
-            refreshMaster();
-        });
+        reconnect.addClickListener(e -> { connectionService.reconnect(conn.getId()); refreshMaster(); });
 
-        HorizontalLayout h = new HorizontalLayout(toggle, edit, reconnect);
+        HorizontalLayout h = new HorizontalLayout(forceDiscBtn, toggle, edit, reconnect);
         h.setSpacing(false);
         h.setJustifyContentMode(FlexComponent.JustifyContentMode.CENTER);
         return h;
     }
 
-//    private HorizontalLayout tagActions(Tag tag) {
-//        boolean enabled = Boolean.TRUE.equals(tag.getEnabled());
-//
-//        Button toggle = new Button(enabled ? "Disable" : "Enable");
-//        toggle.addThemeVariants(ButtonVariant.LUMO_SMALL, enabled ? ButtonVariant.LUMO_ERROR : ButtonVariant.LUMO_SUCCESS);
-//        toggle.addClickListener(e -> {
-//            tagService.setEnabled(tag.getId(), !enabled);
-//            refreshDetail();
-//            refreshMaster(); // счётчик тегов тоже меняется
-//        });
-//
-//        Button edit = new Button(new Icon(VaadinIcon.EDIT));
-//        edit.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
-//        edit.addClickListener(e -> tagService.findById(tag.getId()).ifPresentOrElse(tagDialog::edit, () -> Notification.show("Tag not found", 2000, Notification.Position.MIDDLE)));
-//
-//        HorizontalLayout h = new HorizontalLayout(toggle, edit);
-//        h.setSpacing(false);
-//        h.setJustifyContentMode(FlexComponent.JustifyContentMode.CENTER);
-//        return h;
-//    }
-
-    // ---------------- Quality signature (для умного refresh) ----------------
-
-    /**
-     * Сумма хэшей (tagId + quality) — меняется при любом изменении качества видимых тегов.
-     */
     private int qualitySignature() {
-        return currentTags().stream().mapToInt(t -> Objects.hash(t.getId(), qualityOf(t))).reduce(0, Integer::sum);
+        return currentTags().stream().mapToInt(t -> Objects.hash(
+                t.getId(),
+                qualityOf(t),
+                Boolean.TRUE.equals(t.getUseDefaultValue()),
+                Boolean.TRUE.equals(t.getSimulated()),
+                hasAlarmConfig(t) ? alarmBellColor(t) : null
+        )).reduce(0, Integer::sum);
     }
-
-    // ---------------- Live updates ----------------
-
     @Override
     protected void onAttach(AttachEvent event) {
         super.onAttach(event);
         UI ui = event.getUI();
         UiPollRegistry.acquire(ui, 1000);
-
-        // S-6: событие конфигурации -> только флаг (перезагрузку делает poll-тик)
         tagConfigUnsubscribe = tagConfigBroadcaster.subscribe(ev -> snapshotDirty = true);
 
         pollRegistration = ui.addPollListener(e -> {
-            // 0. S-6: конфигурация менялась -> ОДНА перезагрузка снапшота не чаще 1/с
             if (snapshotDirty) {
                 snapshotDirty = false;
                 refreshDetail();
                 refreshMaster();
                 return;
             }
-            // 1. Значения — из TagRegistry (память), без БД
             tagValueSpans.keySet().forEach(this::applyValue);
-            // 2. Quality-бейджи/подсветка — только при изменении сигнатуры
+            updateDetailPanelValues(); // Обновляем панель деталей
             int sig = qualitySignature();
             if (sig != lastQualitySignature) {
                 lastQualitySignature = sig;
                 detailGrid.getDataProvider().refreshAll();
             }
-            // 3. Статусы серверов (мастер, 15 строк) — пересчёт partNameGenerator
             masterGrid.getDataProvider().refreshAll();
         });
-
         statusUnsubscribe = statusBroadcaster.subscribe(ev -> { /* без изменений */ });
     }
+
     @Override
     protected void onDetach(DetachEvent event) {
         if (pollRegistration != null) { pollRegistration.remove(); pollRegistration = null; }

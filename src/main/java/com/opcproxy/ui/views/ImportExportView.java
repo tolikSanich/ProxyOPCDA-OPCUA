@@ -61,7 +61,7 @@ public class ImportExportView extends VerticalLayout {
 
         //=====================
         Anchor connTpl = new Anchor(streamResource("connections-template.csv",
-                this::safeTemplate), "");
+                this::safeConnectionTemplate), "");
         connTpl.getElement().setAttribute("download", true);
         Button connTplBtn = new Button("Шаблон подключений");
         connTplBtn.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
@@ -69,7 +69,8 @@ public class ImportExportView extends VerticalLayout {
 
         Button openImport = new Button("Импорт подключений…");
         openImport.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
-        openImport.addClickListener(e -> new ConnectionCsvImportDialog(csvConnectionService, () -> {})
+        openImport.addClickListener(e -> new ConnectionCsvImportDialog(csvConnectionService, () -> {
+        })
                 .open());
 
         add(new HorizontalLayout(connTpl, openImport));
@@ -96,6 +97,14 @@ public class ImportExportView extends VerticalLayout {
         add(upload);
     }
 
+    private byte[] safeConnectionTemplate() {
+        try {
+            return csvConnectionService.template();
+        } catch (Exception e) {
+            return new byte[0];
+        }
+    }
+
     private void show(CsvTagService.ImportReport r) {
         Notification.show("Total: %d, created: %d, updated: %d, errors: %d"
                         .formatted(r.total(), r.created(), r.updated(), r.errors().size()),
@@ -105,7 +114,9 @@ public class ImportExportView extends VerticalLayout {
                         8000, Notification.Position.MIDDLE));
     }
 
-    /** Осознанное использование deprecated StreamResource до появления REST-эндпоинта экспорта. */
+    /**
+     * Осознанное использование deprecated StreamResource до появления REST-эндпоинта экспорта.
+     */
     @SuppressWarnings("removal")
     private StreamResource streamResource(String name, java.util.function.Supplier<byte[]> bytes) {
         return new StreamResource(name, () -> new ByteArrayInputStream(bytes.get()));
@@ -114,11 +125,16 @@ public class ImportExportView extends VerticalLayout {
     private byte[] safeExport() {
         try {
             return csvTagService.exportAll();
-        } catch (Exception e) { return new byte[0];
+        } catch (Exception e) {
+            return new byte[0];
         }
     }
 
     private byte[] safeTemplate() {
-        try { return csvTagService.template(); } catch (Exception e) { return new byte[0]; }
+        try {
+            return csvTagService.template();
+        } catch (Exception e) {
+            return new byte[0];
+        }
     }
 }

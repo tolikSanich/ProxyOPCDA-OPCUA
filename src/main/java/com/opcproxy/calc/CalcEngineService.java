@@ -1,5 +1,7 @@
 package com.opcproxy.calc;
 
+import com.opcproxy.core.Quality;
+import com.opcproxy.core.SubscriptionState;
 import  com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.enums.SourceType;
@@ -37,6 +39,7 @@ public class CalcEngineService {
 
     @EventListener(ApplicationReadyEvent.class)
     public void start() {
+        log.info("CalcEngine: ApplicationReadyEvent fired");
         Thread.ofVirtual().name("calc-engine").start(this::loop);
         log.info("CalcEngine started (virtual thread)");
     }
@@ -63,26 +66,34 @@ public class CalcEngineService {
     }
 
     private void loop() {
+        long lastLog = 0;
         while (running.get()) {
             long nextDue = Long.MAX_VALUE;
             try {
                 List<Tag> calcTags = calcTags();
+
+                // ДИАГНОСТИКА:
+                if (System.currentTimeMillis() - lastLog > 5000) {
+                    lastLog = System.currentTimeMillis();
+                    log.info("CalcEngine: found {} active CALC tag(s)", calcTags.size());
+                }
+
                 lastCalc.keySet().retainAll(
                         calcTags.stream().map(Tag::getId).collect(Collectors.toSet()));
-                long now = System.currentTimeMillis();
+
                 for (Tag tag : calcTags) {
                     long period = tag.getRefreshPeriodMs() != null ? tag.getRefreshPeriodMs() : 1000L;
-                    if (isDue(tag, period, now)) {
+                    if (isDue(tag, period, System.currentTimeMillis())) {
                         recalculate(tag);
-                        markCalculated(tag.getId(), now);
+                        markCalculated(tag.getId(), System.currentTimeMillis());
                     }
                     long due = lastCalcOrDefault(tag.getId()) + period;
                     nextDue = Math.min(nextDue, due);
                 }
             } catch (Exception e) {
-                log.warn("CalcEngine cycle error: {}", e.getMessage());
+                log.warn("CalcEngine cycle error: {}", e.getMessage(), e); // ДОБАВИТЬ e для stacktrace
             }
-            long sleep = Math.min(200, Math.max(10, nextDue - System.currentTimeMillis()));
+            long sleep = Math.clamp(nextDue - System.currentTimeMillis(), 10, 200);
             try {
                 Thread.sleep(sleep);
             } catch (InterruptedException ie) {
@@ -110,21 +121,32 @@ public class CalcEngineService {
     private void recalculate(Tag tag) {
         try {
             Map<String, Object> inputValues = buildCalcContext(tag);
-            Map<String, String> aliasToTag  = buildAliasToTagMap(tag);   // ← NEW
-            int worst = evaluateWorstQuality(tag);
-            if (worst == 2) {
-                tagRegistry.updateTagValue(tag.getId(), null, "Bad_DependencyBad", Instant.now());
-                return;
+            Map<String, String> aliasToTag  = buildAliasToTagMap(tag);
+            DependencyQuality worst = evaluateWorstQuality(tag);
+            switch (worst) {
+                case UNAVAILABLE -> {
+                    tagRegistry.updateTagValue(tag.getId(), null,
+                            "Bad_DependencyUnavailable", Instant.now());
+                    return;
+                }
+                case BAD -> {
+                    tagRegistry.updateTagValue(tag.getId(), null,
+                            "Bad_DependencyBad", Instant.now());
+                    return;
+                }
+                default -> { /* GOOD или UNCERTAIN — продолжаем */ }
             }
             Object raw = engine.evaluate(tag.getId(), tag.getExpression(),
-                    inputValues, aliasToTag);        // ← NEW
+                    inputValues, aliasToTag);
             Object result = coerce(raw, tag.getDataType());
             if (result == null) {
                 tagRegistry.updateTagValue(tag.getId(), null, "Bad_TypeMismatch", Instant.now());
                 return;
             }
-            String quality = worst == 1 ? "Uncertain_DependencyUncertain" : "Good";
+            String quality = worst == DependencyQuality.UNCERTAIN
+                    ? "Uncertain_DependencyUncertain" : "Good";
             tagRegistry.updateTagValue(tag.getId(), result, quality, Instant.now());
+            log.info("CalcEngine: calculated '{}' = {} (quality: {})", tag.getName(), result, quality);
         } catch (IllegalArgumentException e) {
             log.debug("Calc '{}' config error: {}", tag.getName(), e.getMessage());
             tagRegistry.updateTagValue(tag.getId(), null, "Bad_Configuration", Instant.now());
@@ -156,6 +178,15 @@ public class CalcEngineService {
         for (Map.Entry<String, String> e : vars.entrySet()) {
             String raw = e.getValue();
             String tagName = CalcVariables.tagNameOf(raw);
+            // P6: если без '#', но имя совпадает с тегом — это ссылка на тег
+            if (tagName == null && raw != null) {
+                String trimmed = raw.trim();
+                if (!trimmed.isEmpty()
+                        && !trimmed.startsWith("'") && !trimmed.startsWith("\"")
+                        && tagRegistry.getTagValueByName(trimmed).isPresent()) {
+                    tagName = trimmed;
+                }
+            }
             if (tagName != null) {
                 var tv = tagRegistry.getTagValueByName(tagName).orElse(null);
                 ctx.put(e.getKey(), tv != null ? tv.getValue() : null);
@@ -174,16 +205,62 @@ public class CalcEngineService {
         return ctx;
     }
 
-    /** Иерархия качества: 0=Good, 1=Uncertain, 2=Bad. */
-    private int evaluateWorstQuality(Tag tag) {
-        int worst = 0;
-        for (String tagName : validator.dependenciesOf(tag)) {
+    /**
+     * P-C: оценка худшего качества среди value-зависимостей (без аргументов
+     * функций качества — см. {@code valueDependenciesOf}).
+     *
+     * <p>Явно разделяет «нет данных» и «данные плохие»:
+     * <ul>
+     *   <li>{@link SubscriptionState#DISCONNECTED} / {@link SubscriptionState#NOT_REGISTERED}
+     *       → {@link DependencyQuality#UNAVAILABLE};</li>
+     *   <li>{@code Bad_NotFound}, {@code Bad_CommunicationFailure}, {@code Bad_DataLost},
+     *       {@code Bad_DependencyUnavailable} → {@link DependencyQuality#UNAVAILABLE};</li>
+     *   <li>{@code Bad_DependencyBad} → {@link DependencyQuality#BAD} (проброс вверх);</li>
+     *   <li>{@code Bad_Disabled}, {@code Bad_Configuration}, {@code Bad_CalculationError},
+     *       {@code Bad_TypeMismatch} → {@link DependencyQuality#BAD} (канал есть, данные недействительны);</li>
+     *   <li>{@code Uncertain*} → {@link DependencyQuality#UNCERTAIN} (если нет более серьёзных);</li>
+     *   <li>{@code Good*} → не ухудшает.</li>
+     * </ul>
+     *
+     * <p><b>public</b> — для unit-тестов (package-визибилити был бы достаточен,
+     * но тесты лежат в другом пакете).
+     */
+    public DependencyQuality evaluateWorstQuality(Tag tag) {
+        DependencyQuality worst = DependencyQuality.GOOD;
+
+        for (String tagName : validator.valueDependenciesOf(tag)) {
             var tv = tagRegistry.getTagValueByName(tagName).orElse(null);
-            String q = tv != null ? tv.getQuality() : null;
-            if (tv == null || tv.getValue() == null || q == null || q.startsWith("Bad")) {
-                return 2;
+            if (tv == null) return DependencyQuality.UNAVAILABLE;
+
+            var snap = tv.snapshot();
+
+            // 1. Транспортное состояние — приоритетнее строки качества.
+            if (snap.subscriptionState() == SubscriptionState.DISCONNECTED
+                    || snap.subscriptionState() == SubscriptionState.NOT_REGISTERED) {
+                return DependencyQuality.UNAVAILABLE;
             }
-            if (q.startsWith("Uncertain")) worst = 1;
+
+            // 2. Подкоды «нет данных» (P-C: даже при ERROR sub → UNAVAILABLE).
+            Quality q = snap.qualityLevel();
+            if (q == Quality.BAD_NOT_CONNECTED
+                    || q == Quality.BAD_NOT_FOUND
+                    || q == Quality.BAD_COMMUNICATION_FAILURE
+                    || q == Quality.BAD_DATA_LOST
+                    || q == Quality.BAD_DEPENDENCY_UNAVAILABLE) {
+                return DependencyQuality.UNAVAILABLE;
+            }
+
+            // 3. BAD (данные есть, но недействительны).
+            if (q.isBad()) {
+                if (worst == DependencyQuality.GOOD) worst = DependencyQuality.BAD;
+                continue;
+            }
+
+            // 4. UNCERTAIN — только если пока нет BAD/UNAVAILABLE.
+            if (q.isUncertain()) {
+                if (worst == DependencyQuality.GOOD) worst = DependencyQuality.UNCERTAIN;
+            }
+            // GOOD — не ухудшает.
         }
         return worst;
     }
@@ -225,4 +302,11 @@ public class CalcEngineService {
             return null;
         }
     }
+    /**
+     * P-C: уровень «плохости» зависимостей CALC-тега.
+     * Разделяет {@link #UNAVAILABLE} (нет канала/входа) и {@link #BAD}
+     * (данные есть, но плохие) — для подкодов {@code Bad_DependencyUnavailable}
+     * vs {@code Bad_DependencyBad}.
+     */
+    public enum DependencyQuality { GOOD, UNCERTAIN, BAD, UNAVAILABLE }
 }

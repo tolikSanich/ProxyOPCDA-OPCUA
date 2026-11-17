@@ -76,7 +76,16 @@ public class UserOpcService {
         user.setUpdatedBy(actor);
         return repository.save(user);
     }
-
+    /**
+     * Если хост задан — возвращает только учётки, которые уже работали с этим хостом.
+     * Если хост пустой — возвращает все активные учётки.
+     */
+    public List<UserOpc> findEnabledByHost(String host) {
+        if (host == null || host.isBlank()) {
+            return findAllEnabledByType(ServerType.OPC_DA);
+        }
+        return repository.findByHostAndServerType(host.trim(), ServerType.OPC_DA);
+    }
     /** Сверка пароля (для CSV-импорта серверов, Этап 5). */
     public boolean verifyCredentials(String username, String domain,
                                      ServerType type, String plainPassword) {

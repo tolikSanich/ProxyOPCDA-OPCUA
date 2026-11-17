@@ -61,6 +61,8 @@ springdoc:
     enabled: true
 
 app:
+  swagger:
+    enabled: true      # FIX §2.3: стенд. ПРОД: false + springdoc.api-docs.enabled=false, springdoc.swagger-ui.enabled=false
   os:
     family: windows   # windows | linux (T-18: linux => пустой список + WARN)
   opcua:
@@ -86,6 +88,7 @@ app:
     root-node-name: "Configuration"  # Название корневого узла
     certificate-path: ""          # Путь к сертификату (опционально)
     privateKey-path: ""           # Путь к приватному ключу (опционально)
+    status-sampling-interval-ms: 1000
 
   mqtt:
     watchdog-interval-ms: ${MQTT_WATCHDOG_INTERVAL_MS:10000}  # P0-1: ретрай первичного коннекта
@@ -113,6 +116,7 @@ app:
     separator: ";"
     encoding: "UTF-8"
   opcda:
+    session-security: false
     notfound-recheck-ms: 300000      # B5: период речеки Bad_NotFound
     reconnect-check-interval-ms: 5000
       # S-5: item'ов на одну DCOM-группу подписки. Сотни item'ов в одной группе
@@ -123,8 +127,15 @@ app:
       # Строковые значения DA: автофикс кириллического mojibake (OpcDaValues.fixCyrillicMojibake).
       # Управление: -Dapp.opcda.string-encoding-autofix=false (системное свойство, не yml)
     polling-interval-ms: 1000    # P2-6: теперь реально потребляется ConnectionPoller
-    health-check-divider: 1
+    health-check-divider: 5
+    ignore-timestamp-only-change: ${OPCDA_IGNORE_TIMESTAMP_ONLY_CHANGE:true}
     failed-after-attempts: 5     # P-F: N подряд неудач => статус FAILED (backoff продолжает работать)# P2-7: раз в N циклов полный DCOM health-check (1 = каждый цикл, ТЗ §6 ≤2 c)
+    max-items-per-access: 20   # вместо 100
+    browse-path-separators:
+      - "."
+      - "/"
+      - "\\"
+      - "!"
     discovery:
       method: auto                     # auto | opcenum | registry | wmi
       prog-id-prefixes: "OPC.,InSAT.,arOPC.,opcserversim.,Matrikon.,Kepware."   # только для WMI
@@ -142,6 +153,7 @@ logging:
     com.opcproxy.opcda: DEBUG
     com.opcproxy: INFO
     com.opcproxy.opcua: INFO
+    com.opcproxy.calc: ERROR
     org.eclipse.milo: WARN
     org.jinterop: WARN      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
     rpc: WARN
@@ -151,6 +163,6 @@ logging:
     org.jinterop.dcom.core.PingObject: OFF
     org.openscada.opc.lib.da.AccessBase: OFF
     # ===== ВРЕМЕННО: шум недоступных DCOM/брокера. Удалить блок после стабилизации стенда =====
-    com.opcproxy.opcda.OpcDaClient: OFF            # WARN «Failed to connect» на каждом backoff-ретрае
+#    com.opcproxy.opcda.OpcDaClient: OFF            # WARN «Failed to connect» на каждом backoff-ретрае
     org.openscada.opc.lib.da.Server: ERROR         # INFO «Socket timeout/Failed to connect/Destroying session»
     org.openscada: ERROR

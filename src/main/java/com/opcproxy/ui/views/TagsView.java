@@ -7,6 +7,7 @@ import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.UiPollRegistry;
+import com.opcproxy.ui.services.HierarchyService;
 import com.opcproxy.ui.services.TagService;
 import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.DetachEvent;
@@ -52,12 +53,13 @@ public class TagsView extends VerticalLayout {
 
     // Ссылки на Span со значением по id тега — для живого обновления
     private final Map<Long, Span> valueSpans = new ConcurrentHashMap<>();
+    private final HierarchyService hierarchyService;
     private Registration pollRegistration;
 
     // Конструктор теперь управляется Spring через @RequiredArgsConstructor,
     // но мы можем явно его объявить для инициализации dialog, если нужно,
     // или инициализировать dialog прямо в поле.
-    public TagsView(TagService tagService, TagRegistry tagRegistry, OpcDaConnectionRepository connectionRepository, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator) {
+    public TagsView(TagService tagService, TagRegistry tagRegistry, OpcDaConnectionRepository connectionRepository, IntervalProfileRepository profileRepository, CalcDependencyValidator calcValidator, HierarchyService hierarchyService) {
         this.tagService = tagService;
         this.tagRegistry = tagRegistry;
         this.connectionRepository = connectionRepository;
@@ -65,8 +67,10 @@ public class TagsView extends VerticalLayout {
         this.calcValidator = calcValidator;
 
         // Инициализируем диалог
+        this.hierarchyService = hierarchyService;
         this.dialog = new TagDialog(tagService, connectionRepository,
-                calcValidator, this::refreshGrid, profileRepository);
+                calcValidator, this::refreshGrid, profileRepository,
+                hierarchyService);
 
         addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         setWidthFull();

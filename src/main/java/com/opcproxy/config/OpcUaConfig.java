@@ -45,6 +45,9 @@ public class OpcUaConfig {
     /** Название корневого узла (аналог "Configuration" в arOPC). */
     private String rootNodeName = "Configuration";
 
+    /** P1-adj: дефолтный sampling interval для виртуальных _status узлов (ТЗ §5.6). */
+    private double statusSamplingIntervalMs = 1000.0;
+
     /** Путь к файлу сертификата (опционально). */
     private String certificatePath;
 

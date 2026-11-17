@@ -16,9 +16,11 @@ src/main/frontend/generated/
 vite.generated.ts
 ./tree.txt
 ./opc-da-ua-gateway-1.0.0-SNAPSHOT-exec.jar
-./merged_output.txt
+code.txt
 ./logback-spring.xml
 ./application.yml
 .gigacode/
 .mvn/
 ./migration
+/logs/
+

@@ -8,6 +8,7 @@ import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.UiPollRegistry;
+import com.opcproxy.ui.services.HierarchyService;
 import com.opcproxy.ui.services.TagService;
 import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.DetachEvent;
@@ -57,6 +58,7 @@ public class CalcView extends VerticalLayout {
 
     private final Map<Long, Span> valueSpans = new ConcurrentHashMap<>();
     private final Map<Long, Span> qualitySpans = new ConcurrentHashMap<>();
+    private final HierarchyService hierarchyService;
     private Registration pollRegistration;
     private final TagDialog tagDialog;
 
@@ -64,18 +66,20 @@ public class CalcView extends VerticalLayout {
                     TagRegistry tagRegistry,
                     CalcDependencyValidator calcValidator,
                     OpcDaConnectionRepository connectionRepository,
-                    IntervalProfileRepository profileRepository) {
+                    IntervalProfileRepository profileRepository, HierarchyService hierarchyService) {
         this.tagService = tagService;
         this.tagRegistry = tagRegistry;
         this.calcValidator = calcValidator;
 
         // Инициализируем диалог с реальными репозиториями, чтобы избежать NPE в TagDialog
+        this.hierarchyService = hierarchyService;
         this.tagDialog = new TagDialog(
                 tagService,
                 connectionRepository,
                 calcValidator,
                 this::refreshGrid,
-                profileRepository
+                profileRepository,
+                hierarchyService
         );
 
         addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);

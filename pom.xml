@@ -116,7 +116,7 @@
         <dependency>
             <groupId>org.eclipse.milo</groupId>
             <artifactId>milo-sdk-server</artifactId>
-            <version>1.1.6</version>
+            <version>1.2.0-RC1</version>
             <exclusions>
                 <exclusion>
                     <groupId>org.bouncycastle</groupId>

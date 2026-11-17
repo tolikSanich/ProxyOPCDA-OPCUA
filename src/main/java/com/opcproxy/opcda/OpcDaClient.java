@@ -3,84 +3,100 @@ package com.opcproxy.opcda;
 import com.opcproxy.opcda.credentials.ConnectionCredentialsResolver;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
+import org.jinterop.dcom.core.JISession;
+import org.openscada.opc.dcom.common.KeyedResult;
+import org.openscada.opc.dcom.common.KeyedResultSet;
+import org.jinterop.dcom.core.JIVariant;
+import org.openscada.opc.dcom.da.OPCSERVERSTATE;
 import com.opcproxy.security.PasswordCipher;
 import com.opcproxy.tags.TagRegistry;
 import lombok.Getter;
 import org.jinterop.dcom.common.JIException;
+import org.openscada.opc.dcom.da.OPCSERVERSTATUS;
+import org.openscada.opc.dcom.da.impl.OPCItemProperties;
 import org.openscada.opc.lib.common.ConnectionInformation;
 import org.openscada.opc.lib.common.NotConnectedException;
 import org.openscada.opc.lib.da.*;
+import org.openscada.opc.lib.da.browser.Branch;
 import org.openscada.opc.lib.da.browser.FlatBrowser;
+import org.openscada.opc.lib.da.browser.Leaf;
+import org.openscada.opc.lib.da.browser.TreeBrowser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.net.UnknownHostException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Клиент одного OPC DA-подключения (ТЗ 5.0 §4, ТЗ 5.1 ФТ-ДА-01…08).
  * <p>
- * Режимы работы:
- * 1) Подписка (основной, ТЗ §5.2.3): SyncAccess/Async20Access — Utgard сам
- *    опрашивает группы с заданным периодом и дергает callback.
- * 2) Поштучный sync-режим (резерв, ТЗ §5.2.4): addItem() + readSync().
- * 3) Пакетное чтение (S-7): readValuesSync() — один DCOM Read на чанк item'ов
- *    (детект типов при автоимпорте 7000 тегов).
- * <p>
- * S-5: подписки — СПИСОК групп (бакеты по периоду × чанки по 1000 item'ов):
- * один быстрый тег не заставляет тысячи соседей опрашиваться на его периоде,
- * а IOPCSyncIO::Read не упирается в лимиты фрагментации RPC-сообщения.
- * <p>
- * Scheduler — на виртуальных потоках (нужен Utgard'у для AccessBase).
- * Патчи Server/JIComServer (session security, NTLMv2) — в src/main/java.
+ * Патч DeltaV/AIM.OPC:
+ * <ul>
+ *   <li>{@code disableSessionSecurity=true} → Server.setUseSessionSecurity(false)
+ *       через reflection (если Server.java пропатчен) — обход NPE
+ *       {@code JIRemActivation.getDualStringArrayForOxid() is null};</li>
+ *   <li>{@code disableAsync20=true} → поллер сразу идёт в SyncAccess
+ *       (без попытки Async20) — для серверов с 0x800706BA.</li>
+ * </ul>
  */
 @Getter
 public class OpcDaClient {
 
+    /** int[] — сигнатура OPCItemProperties::getItemProperties. */
+    private static final int[] METADATA_PROP_IDS = {
+            OpcItemMetadataMapper.PROP_DESCRIPTION,      // 1
+            OpcItemMetadataMapper.PROP_DATATYPE,         // 2
+            OpcItemMetadataMapper.PROP_ACCESS_RIGHTS,    // 3
+            OpcItemMetadataMapper.PROP_SCAN_RATE,        // 4
+            OpcItemMetadataMapper.PROP_EU_UNITS,         // 6
+            OpcItemMetadataMapper.PROP_HIGH_EU,          // 100
+            OpcItemMetadataMapper.PROP_LOW_EU            // 101
+    };
+
+    private static final DateTimeFormatter TS_FILE = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS");
+    private List<String> browsePathSeparators = List.of(".", "/", "\\");
     private static final Logger log = LoggerFactory.getLogger(OpcDaClient.class);
-
+    private volatile boolean fastShutdown = false;
     private final AtomicBoolean asyncSupported = new AtomicBoolean(true);
-    private final ApplicationEventPublisher publisher; // nullable (тесты)
-
-    /** Типы значений, которые Milo кодирует без коэрции; остальное -> String. */
+    private final ApplicationEventPublisher publisher;
+    private final AtomicInteger consecutiveEmptyReads = new AtomicInteger(0);
     private static final Set<Class<?>> UA_SAFE = Set.of(
             Boolean.class, Byte.class, Short.class, Integer.class, Long.class,
             Float.class, Double.class, String.class,
             org.eclipse.milo.opcua.stack.core.types.builtin.DateTime.class);
-
+    private volatile String lastServerState = "—";
     private static final Pattern CLSID_PATTERN = Pattern.compile(
             "^\\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\}?$");
 
-    /** S-5: активные подписки — бакеты (период × 1000 item'ов). */
     private final List<AccessBase> accesses = new CopyOnWriteArrayList<>();
-
-    /**
-     * S-5 + ФИКС по данным эксплуатации: Access с сотнями item'ов подвешивает
-     * bind() — стабильно до ~80 точек (github.com/luoyan35714/OPC_Client#3).
-     * Дефолт 100; override: -Dapp.opcda.max-items-per-access=200.
-     */
-    private static final int MAX_ITEMS_PER_ACCESS = Math.max(50,
+    private final List<ScheduledFuture<?>> customPollers = new CopyOnWriteArrayList<>();
+    private final Map<Item, Long> itemToTagId = new ConcurrentHashMap<>();
+    private static final int MAX_ITEMS_PER_ACCESS = Math.max(1,
             Integer.getInteger("app.opcda.max-items-per-access", 100));
 
-    /** ItemID, не подписавшиеся на сервере (ТЗ §5.2.8) — речек по расписанию. */
     private final Set<String> notFoundItemIds = ConcurrentHashMap.newKeySet();
+    private final Set<String> quarantinedItemIds = ConcurrentHashMap.newKeySet();
 
     private final OpcDaConnection connectionConfig;
     private final Long connectionId;
     private final ConnectionCredentialsResolver credentialsResolver;
     private final TagRegistry tagRegistry;
-    /** ТОЛЬКО legacy-пути (null-резолвер): расшифровка ENC(...) из entity. */
     private final PasswordCipher legacyCipher;
-
+    @Getter
     private Server server;
     private Group group;
     private ScheduledExecutorService scheduler;
@@ -94,14 +110,12 @@ public class OpcDaClient {
         void accept(Long tagId, Object value, String quality, Instant timestamp);
     }
 
-    /** Совместимость: тестовый клиент без публикации событий (legacy-креды). */
     public OpcDaClient(OpcDaConnection connectionConfig,
                        PasswordCipher passwordCipher,
                        TagRegistry tagRegistry) {
         this(connectionConfig, passwordCipher, tagRegistry, null, null);
     }
 
-    /** Основной конструктор Этапа 1 (ТЗ 4.2 §3.2): креды — через резолвер. */
     public OpcDaClient(OpcDaConnection connectionConfig,
                        TagRegistry tagRegistry,
                        ConnectionCredentialsResolver credentialsResolver,
@@ -109,7 +123,6 @@ public class OpcDaClient {
         this(connectionConfig, null, tagRegistry, publisher, credentialsResolver);
     }
 
-    /** Полный конструктор. legacyCipher — для null-резолвера (legacy-ветка). */
     public OpcDaClient(OpcDaConnection connectionConfig, PasswordCipher passwordCipher,
                        TagRegistry tagRegistry,
                        ApplicationEventPublisher publisher,
@@ -122,24 +135,95 @@ public class OpcDaClient {
         this.legacyCipher = passwordCipher;
     }
 
-    /** Публикация события состояния (null-publisher → no-op, напр. тест). */
+    // ================================================================
+    // Метаданные OPC DA (IOPCItemProperties) — через reflection
+    // ================================================================
+
+    /**
+     * Utgard {@code Server} не выставляет {@code OPCServer} публично.
+     * Забираем приватное поле {@code server} через reflection, вызываем
+     * {@code getProperties()}. Reflection-объекты кэшируются — стоимость
+     * только при первом вызове на подключение.
+     */
+    private OPCItemProperties accessOpcItemProperties() {
+        if (server == null) return null;
+        try {
+            return server.getProperties();
+        } catch (Exception e) {
+            log.warn("Не удалось получить OPCItemProperties: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Читает метаданные OPC DA-item'ов.
+     * <p>Возвращает мапу для ВСЕХ переданных itemId (EMPTY для неудачных).
+     */
+    public Map<String, ItemMetadata> readItemMetadata(Collection<String> itemIds) throws Exception {
+        if (!connected.get() || server == null) {
+            throw new IllegalStateException("Not connected: " + connectionConfig.getName());
+        }
+        Map<String, ItemMetadata> out = new LinkedHashMap<>();
+        if (itemIds == null || itemIds.isEmpty()) return out;
+
+        OPCItemProperties props = accessOpcItemProperties();
+        if (props == null) {
+            log.warn("'{}': IOPCItemProperties не доступен — metadata пропущены",
+                    connectionConfig.getName());
+            for (String id : itemIds) out.put(id, ItemMetadata.EMPTY);
+            return out;
+        }
+
+        for (String id : itemIds) {
+            try {
+                KeyedResultSet<Integer, JIVariant> got =
+                        props.getItemProperties(id, METADATA_PROP_IDS);
+
+                OpcItemMetadataMapper.Builder b = new OpcItemMetadataMapper.Builder();
+                if (got != null) {
+                    for (KeyedResult<Integer, JIVariant> r : got) {
+                        if (r == null) continue;
+                        Integer propId = r.getKey();
+                        JIVariant v = r.getValue();
+                        if (propId == null || v == null) continue;
+                        // Result.getErrorCode() == 0 → свойство получено успешно;
+                        // если сервер вернул ошибку для конкретного свойства — пропускаем.
+                        if (r.getErrorCode() != 0) continue;
+                        Object raw = OpcDaValues.unwrapVariant(v);
+                        b.apply(propId, raw);
+                    }
+                }
+                out.put(id, b.build());
+            } catch (Exception ex) {
+                log.debug("getItemProperties failed for '{}': {}", id, ex.getMessage());
+                out.put(id, ItemMetadata.EMPTY);
+            }
+        }
+        log.info("Metadata read for '{}': {}/{} items (with description)",
+                connectionConfig.getName(),
+                out.values().stream().filter(ItemMetadata::hasDescription).count(),
+                out.size());
+        return out;
+    }
+
     private void publishState(ConnectionState oldState, ConnectionState newState, String error) {
         if (publisher == null) return;
         publisher.publishEvent(new com.opcproxy.opcda.async.ConnectionStateChangedEvent(
                 connectionId, connectionConfig.getName(), oldState, newState, error));
     }
 
-    // ------------------------------------------------------------------
+    // ================================================================
     // Подключение
-    // ------------------------------------------------------------------
-    /** P0-фикс: превращаем сырые DCOM/SMB-ошибки в человекочитаемую диагностику. */
+    // ================================================================
+
     private static String translateConnectError(Throwable e) {
         String msg = e.getMessage() == null ? "" : e.getMessage();
         if (msg.contains("0xC0000001") || msg.contains("0xC0000002")) {
-            return "Удалённый хост не отвечает (0xC0000001/STATUS_UNSUCCESSFUL, " +
-                    "обычно таймаут). Проверьте: ping <host>, порт 135 (RPC Endpoint Mapper), " +
-                    "диапазон 1024–65535 для DCOM, отсутствие блокировки файрволом. " +
-                    "Оригинал: " + msg;
+            return "Удалённый хост не отвечает (0xC0000001/STATUS_UNSUCCESSFUL). "
+                    + "Проверьте: ping <host>, порт 135 (RPC Endpoint Mapper), "
+                    + "диапазон 1024–65535 для DCOM, отсутствие блокировки файрволом. "
+                    + "Для AIM.OPC также проверьте DCOM Launch/Activation permissions "
+                    + "и отключите «DCOM hardening» (KB5004442). Оригинал: " + msg;
         }
         if (msg.contains("0x800706BA")) {
             return "RPC-сервер недоступен на <host>. Служба RPC (RpcSs) не запущена " +
@@ -155,7 +239,8 @@ public class OpcDaClient {
         }
         if (msg.contains("getDualStringArrayForOxid")) {
             return "Сервер вернул неполный DCOM-ответ активации (типично для DeltaV/" +
-                    "Honeywell). Укажите ProgID\\{CLSID} вместо ProgID. Оригинал: " + msg;
+                    "Honeywell). Включите disableSessionSecurity=true для этого подключения. "
+                    + "Оригинал: " + msg;
         }
         if (msg.contains("0x8001FFFF")) {
             return "DCOM internal error: проверьте java.net.preferIPv4Stack=true " +
@@ -163,6 +248,7 @@ public class OpcDaClient {
         }
         return msg;
     }
+
     public synchronized void connect() throws Exception {
         if (connected.get()) {
             log.warn("Connection {} already connected", connectionConfig.getName());
@@ -172,7 +258,6 @@ public class OpcDaClient {
                 connectionConfig.getName(), connectionConfig.getHost());
         publishState(ConnectionState.DISCONNECTED, ConnectionState.CONNECTING, null);
 
-        // ЭТАП 1 (ТЗ 4.2 §3.2): креды — только через резолвер.
         ConnectionInformation connInfo = new ConnectionInformation();
         connInfo.setHost(connectionConfig.getHost());
         var creds = credentialsResolver != null
@@ -184,7 +269,6 @@ public class OpcDaClient {
 
         String rawId = connectionConfig.getProgIdOrClsid() != null
                 ? connectionConfig.getProgIdOrClsid().trim() : "";
-        // И-18: "ProgID\{CLSID}" -> берём CLSID (без SMB-резолва ProgID)
         int bs = rawId.lastIndexOf('\\');
         if (bs > 0 && CLSID_PATTERN.matcher(rawId.substring(bs + 1)).matches()) {
             rawId = rawId.substring(bs + 1);
@@ -203,26 +287,20 @@ public class OpcDaClient {
                 log.info("Using ProgID: {} (требует SMB-доступа к реестру)", rawId);
             }
 
-            this.scheduler = Executors.newSingleThreadScheduledExecutor(r ->
-                    Thread.ofVirtual()
-                            .name("utgard-sched-" + connectionConfig.getName())
-                            .unstarted(r));
-
-            server = new Server(connInfo, this.scheduler);
-            server.connect();
-            group = server.addGroup();
+            doConnect(connInfo);
             connected.set(true);
             errorCount.set(0);
             publishState(ConnectionState.CONNECTING, ConnectionState.CONNECTED, null);
-            log.info("Successfully connected to OPC DA server: {} (credentials: {})",
+            log.info("Successfully connected to OPC DA server: {} (credentials: {}, "
+                            + "disableSessionSecurity={})",
                     connectionConfig.getName(),
-                    credentialsResolver != null ? "resolver" : "legacy");
+                    credentialsResolver != null ? "resolver" : "legacy",
+                    connectionConfig.getDisableSessionSecurity());
         } catch (Exception e) {
             publishState(ConnectionState.CONNECTING, ConnectionState.DISCONNECTED, e.getMessage());
             cleanupScheduler();
             connected.set(false);
             String friendly = translateConnectError(e);
-            // P0-5: одна строка WARN, стектрейс — только в DEBUG
             log.warn("Failed to connect to OPC DA server '{}': {} ({})",
                     connectionConfig.getName(), friendly, e.getClass().getSimpleName());
             log.debug("Failed to connect to OPC DA server (stack): {}",
@@ -230,6 +308,60 @@ public class OpcDaClient {
             throw e;
         }
     }
+
+    /**
+     * Одна попытка подключения. Не публикует состояния и не ловит исключения —
+     * только создаёт Server, применяет session-security флаг, вызывает connect().
+     */
+    private void doConnect(ConnectionInformation connInfo) throws Exception {
+        this.scheduler = Executors.newSingleThreadScheduledExecutor(r ->
+                Thread.ofVirtual()
+                        .name("utgard-sched-" + connectionConfig.getName())
+                        .unstarted(r));
+
+        server = new Server(connInfo, this.scheduler);
+
+        // DeltaV/AIM.OPC: отключение NTLM session security
+        // (reflection — работает только если Server.java пропатчен
+        //  методом setUseSessionSecurity(boolean); иначе — WARN, дефолт true).
+        Boolean disableSec = connectionConfig.getDisableSessionSecurity();
+        if (Boolean.TRUE.equals(disableSec)) {
+            if (!trySetUseSessionSecurity(false)) {
+                log.warn("'{}': disableSessionSecurity=true, но Server.java не пропатчен "
+                                + "(нет метода setUseSessionSecurity). Будет использован "
+                                + "дефолт Utgard (true). Примените патч Server.java.",
+                        connectionConfig.getName());
+            } else {
+                log.info("'{}': session security disabled for DCOM", connectionConfig.getName());
+            }
+        }
+
+        try {
+            server.connect();
+            group = server.addGroup();
+        } catch (Exception e) {
+            cleanupScheduler();
+            throw e;
+        }
+    }
+
+    /**
+     * Устанавливает session security через reflection.
+     * @return true — метод есть и вызван успешно; false — нет (Server.java не пропатчен).
+     */
+    private boolean trySetUseSessionSecurity(boolean value) {
+        try {
+            java.lang.reflect.Method m = Server.class.getMethod("setUseSessionSecurity", boolean.class);
+            m.invoke(server, value);
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        } catch (Exception e) {
+            log.warn("Не удалось вызвать setUseSessionSecurity: {}", e.getMessage());
+            return false;
+        }
+    }
+
     public boolean isAsyncSupported() {
         return asyncSupported.get();
     }
@@ -237,11 +369,7 @@ public class OpcDaClient {
     public void setAsyncSupported(boolean supported) {
         asyncSupported.set(supported);
     }
-    /**
-     * Переходный legacy-путь (null-резолвер): поля entity.
-     * ENC(...) расшифровывается; plaintext-легаси проходит как есть
-     * (PasswordMigrationRunner зашифрует при следующем старте).
-     */
+
     private ConnectionCredentialsResolver.ResolvedCredentials legacyCredentials() {
         if (connectionConfig.getUsername() == null
                 || connectionConfig.getPasswordEncrypted() == null) {
@@ -268,11 +396,7 @@ public class OpcDaClient {
                 connectionConfig.getDomain() != null ? connectionConfig.getDomain() : "",
                 ConnectionCredentialsResolver.CredentialSource.LEGACY, null);
     }
-    /**
-     * Штатное закрытие (Manager/TestService). finally-блок обязателен: по полевым
-     * отчётам незавершённый disconnect/destroy сессии DCOM течёт памятью
-     * (forum.prosysopc.com), поэтому scheduler/флаг гасим при любом исходе.
-     */
+
     public synchronized void disconnect() {
         boolean was = connected.get();
         if (!connected.get() && server == null) return;
@@ -300,11 +424,11 @@ public class OpcDaClient {
             if (was) publishState(ConnectionState.CONNECTED, ConnectionState.DISCONNECTED, null);
         }
     }
-    // ------------------------------------------------------------------
-    // Подписки (S-5: бакеты по периоду × чанки)
-    // ------------------------------------------------------------------
 
-    /** S-5: теги -> бакеты по периоду (null -> дефолт подключения, минимум 100 мс). */
+    // ================================================================
+    // Подписки
+    // ================================================================
+
     private Map<Integer, List<Tag>> bucketsByPeriod(Collection<Tag> tags, long defaultPeriodMs) {
         int def = connectionConfig.getDefaultRefreshPeriodMs() != null
                 ? connectionConfig.getDefaultRefreshPeriodMs()
@@ -318,10 +442,6 @@ public class OpcDaClient {
         return buckets;
     }
 
-    /**
-     * S-5: SyncAccess — группа на (период × 1000 item'ов).
-     * Ошибка одного item'а не рвёт остальные (ТЗ §5.2.8): Bad_NotFound + речек.
-     */
     public synchronized int subscribeAll(Collection<Tag> tags, long periodMs,
                                          TagValueSink sink) throws Exception {
         stopSubscription();
@@ -336,12 +456,20 @@ public class OpcDaClient {
             for (int i = 0; i < bucket.size(); i += MAX_ITEMS_PER_ACCESS) {
                 List<Tag> chunk = bucket.subList(i,
                         Math.min(i + MAX_ITEMS_PER_ACCESS, bucket.size()));
-                SyncAccess sa = new SyncAccess(server, e.getKey());
+
+                List<Item> chunkItems = new CopyOnWriteArrayList<>();
                 for (Tag tag : chunk) {
                     String itemId = tag.getSourceItemId();
+
+                    if (quarantinedItemIds.contains(itemId)) {
+                        sink.accept(tag.getId(), null, "Bad_DataLost", Instant.now());
+                        continue;
+                    }
+
                     try {
-                        final Long tagId = tag.getId();
-                        sa.addItem(itemId, (item, state) -> deliverValue(tagId, state, sink));
+                        Item item = group.addItem(itemId);
+                        chunkItems.add(item);
+                        itemToTagId.put(item, tag.getId());
                         notFoundItemIds.remove(itemId);
                         subscribed++;
                     } catch (Exception ex) {
@@ -350,12 +478,18 @@ public class OpcDaClient {
                         sink.accept(tag.getId(), null, "Bad_NotFound", Instant.now());
                     }
                 }
-                sa.bind();
-                accesses.add(sa);
+
+                if (!chunkItems.isEmpty()) {
+                    Runnable pollTask = () -> pollChunk(chunkItems, sink);
+                    ScheduledFuture<?> future = scheduler.scheduleAtFixedRate(
+                            pollTask, 0, e.getKey(), TimeUnit.MILLISECONDS);
+                    customPollers.add(future);
+                }
             }
         }
-        log.info("Subscribed {} tags of '{}' in {} group(s)",
-                subscribed, connectionConfig.getName(), accesses.size());
+        log.info("Subscribed {} tags of '{}' in {} custom poller group(s)",
+                subscribed, connectionConfig.getName(), customPollers.size());
+
         if (!notFoundItemIds.isEmpty()) {
             log.warn("{} item(s) not found on '{}'",
                     notFoundItemIds.size(), connectionConfig.getName());
@@ -363,7 +497,107 @@ public class OpcDaClient {
         return subscribed;
     }
 
-    /** S-5: Async20 — те же бакеты/чанки; любая ошибка -> откат + fallback SyncAccess. */
+    private void pollChunk(List<Item> items, TagValueSink sink) {
+        if (!connected.get() || group == null || items.isEmpty()) return;
+
+        int delivered = 0;
+        int nullKeyCount = 0;
+        boolean batchSoftFailed = false;
+
+        try {
+            Map<Item, ItemState> states = group.read(false, items.toArray(new Item[0]));
+            for (Map.Entry<Item, ItemState> e : states.entrySet()) {
+                if (e.getKey() == null) { nullKeyCount++; continue; }
+                Long tagId = itemToTagId.get(e.getKey());
+                if (tagId != null && e.getValue() != null) {
+                    deliverValue(tagId, e.getValue(), sink);
+                    delivered++;
+                }
+            }
+            if (delivered == 0 && nullKeyCount > 0) {
+                log.debug("Batch '{}' returned only {} null-key entries — trying single-item fallback",
+                        connectionConfig.getName(), nullKeyCount);
+                batchSoftFailed = true;
+            }
+        } catch (Exception batchEx) {
+            int code = errorCodeOf(batchEx);
+            String friendly = code != 0 ? resolveError(code) : batchEx.getMessage();
+            log.warn("Batch read failed ({}), isolating bad tags via single-item reads",
+                    friendly);
+            batchSoftFailed = true;
+        }
+
+        if (batchSoftFailed) {
+            List<Item> quarantined = new ArrayList<>();
+            for (Item item : items) {
+                if (!connected.get()) break;
+                try {
+                    ItemState st = item.read(false);
+                    if (st == null) {
+                        Long tagId = itemToTagId.get(item);
+                        if (tagId != null) sink.accept(tagId, null, "Bad_CommunicationFailure", Instant.now());
+                        continue;
+                    }
+                    Long tagId = itemToTagId.get(item);
+                    if (tagId != null) { deliverValue(tagId, st, sink); delivered++; }
+                } catch (Exception singleEx) {
+                    int code = errorCodeOf(singleEx);
+                    String friendly = code != 0
+                            ? resolveError(code)
+                            : singleEx.getMessage();
+                    log.warn("Quarantining item '{}' due to read error: {}",
+                            item.getId(), friendly);
+                    quarantined.add(item);
+                    quarantinedItemIds.add(item.getId());
+
+                    Long tagId = itemToTagId.get(item);
+                    if (tagId != null) {
+                        sink.accept(tagId, null, "Bad_DataLost", Instant.now());
+                        itemToTagId.remove(item);
+                    }
+                }
+            }
+            if (!quarantined.isEmpty()) {
+                items.removeAll(quarantined);
+                log.warn("Removed {} bad item(s) from polling chunk. Total quarantined: {}",
+                        quarantined.size(), quarantinedItemIds.size());
+            }
+        }
+
+        if (delivered > 0) {
+            lastDataTimestamp = System.currentTimeMillis();
+            consecutiveEmptyReads.set(0);
+        } else {
+            if (quarantinedItemIds.isEmpty()) {
+                int fails = consecutiveEmptyReads.incrementAndGet();
+                if (fails >= 3) {
+                    log.warn("Channel '{}' produced 0 values for {} cycles — marking lost",
+                            connectionConfig.getName(), fails);
+                    markConnectionLost();
+                }
+            }
+        }
+    }
+
+    public void fastDisconnect() {
+        connected.set(false);
+        for (ScheduledFuture<?> f : customPollers) f.cancel(true);
+        customPollers.clear();
+        for (AccessBase a : accesses) { try { a.unbind(); } catch (Exception ignore) {} }
+        accesses.clear();
+        itemToTagId.clear();
+        quarantinedItemIds.clear();
+        Group g = this.group; this.group = null;
+        Server s = this.server; this.server = null;
+        cleanupScheduler();
+        Thread.ofVirtual().name("opcda-fast-cleanup-" + connectionConfig.getName()).start(() -> {
+            try { if (g != null) g.clear(); } catch (Throwable ignore) {}
+            try { if (s != null) s.disconnect(); } catch (Throwable ignore) {}
+        });
+        try { publishState(ConnectionState.CONNECTED, ConnectionState.DISCONNECTED, "Fast shutdown"); }
+        catch (Exception ignore) {}
+    }
+
     public synchronized int subscribeAsyncAll(Collection<Tag> tags, long periodMs,
                                               TagValueSink sink) throws Exception {
         stopSubscription();
@@ -386,7 +620,6 @@ public class OpcDaClient {
                         subscribed++;
                     }
                     access.bind();
-                    // Utgard глотает ошибку start() — проверяем сохранённую (ревизия)
                     Exception startError = access.getStartError();
                     if (startError != null) throw startError;
                     accesses.add(access);
@@ -396,40 +629,53 @@ public class OpcDaClient {
                     subscribed, connectionConfig.getName(), accesses.size());
             return subscribed;
         } catch (Exception e) {
-            stopSubscription();          // откат частично поднятых групп
-            throw e;                     // поллер переключит на SyncAccess
+            stopSubscription();
+            throw e;
         }
     }
 
     public synchronized void stopSubscription() {
-        if (accesses.isEmpty()) return;
-        List<AccessBase> current = new ArrayList<>(accesses);
-        accesses.clear();
-        for (AccessBase a : current) {
+        for (ScheduledFuture<?> f : customPollers) {
+            f.cancel(false);
+        }
+        customPollers.clear();
+
+        if (!accesses.isEmpty()) {
+            List<AccessBase> current = new ArrayList<>(accesses);
+            accesses.clear();
+            for (AccessBase a : current) {
+                try {
+                    a.unbind();
+                } catch (Exception e) {
+                    log.debug("Unbind failed for {}: {}", connectionConfig.getName(), e.getMessage());
+                }
+            }
+        }
+        try { Thread.sleep(200); } catch (InterruptedException ignore) { Thread.currentThread().interrupt(); }
+        itemToTagId.clear();
+        if (group != null) {
             try {
-                a.unbind();
+                Thread.ofVirtual().start(() -> {
+                    try {
+                        group.clear();
+                    } catch (Exception e) {
+                        log.debug("Group clear failed for {}: {}", connectionConfig.getName(), e.getMessage());
+                    }
+                });
             } catch (Exception e) {
-                log.debug("Unbind failed for {}: {}",
-                        connectionConfig.getName(), e.getMessage());
+                log.debug("Group clear scheduling failed: {}", e.getMessage());
             }
         }
     }
 
     public boolean isSubscribed() {
-        return !accesses.isEmpty();
+        return !accesses.isEmpty() || !customPollers.isEmpty();
     }
 
-    // ------------------------------------------------------------------
-    // Пакетное чтение (S-7: автоимпорт типов, ТЗ 5.0 §5.3)
-    // ------------------------------------------------------------------
+    // ================================================================
+    // Пакетное чтение (S-7)
+    // ================================================================
 
-    /**
-     * S-7: пакетное живое чтение для автоимпорта типов (ТЗ 5.0 §5.3).
-     * addItem — по одному (валидация на сервере), Read — ОДНИМ DCOM-вызовом на чанк.
-     *
-     * ФИКС КОМПИЛЯЦИИ: Utgard 1.5.0 Group.read(boolean, Item...) возвращает
-     * Map<Item, ItemState>, а НЕ ItemState[] — итерируемся по entrySet.
-     */
     public Map<String, Object> readValuesSync(Collection<String> itemIds) throws Exception {
         if (!connected.get() || group == null) {
             throw new IllegalStateException("Not connected: " + connectionConfig.getName());
@@ -438,104 +684,202 @@ public class OpcDaClient {
         List<Item> batch = new ArrayList<>(itemIds.size());
         for (String id : itemIds) {
             try {
-                batch.add(addItem(id));              // кеш в items
+                batch.add(addItem(id));
             } catch (Exception e) {
                 notFoundItemIds.add(id);
                 out.put(id, null);
             }
         }
         if (!batch.isEmpty()) {
-            Map<Item, ItemState> states = group.read(false, batch.toArray(new Item[0]));
-            for (Map.Entry<Item, ItemState> e : states.entrySet()) {
-                ItemState st = e.getValue();
-                if (st == null) {                    // сервер не вернул состояние item'а
-                    out.put(e.getKey().getId(), null);
-                    continue;
+            try {
+                Map<Item, ItemState> states = group.read(false, batch.toArray(new Item[0]));
+                for (Map.Entry<Item, ItemState> e : states.entrySet()) {
+                    ItemState st = e.getValue();
+                    if (st == null) {
+                        out.put(e.getKey().getId(), null);
+                        continue;
+                    }
+                    String q = OpcDaValues.parseOpcQualityDetailed(st.getQuality());
+                    Object v = q.startsWith("Good")
+                            ? OpcDaValues.unwrapVariant(st.getValue()) : null;
+                    if (v instanceof String s) {
+                        v = OpcDaValues.fixCyrillicMojibake(s);
+                    }
+                    out.put(e.getKey().getId(), v);
                 }
-                String q = OpcDaValues.parseOpcQuality(st.getQuality());
-                Object v = q.startsWith("Good")
-                        ? OpcDaValues.unwrapVariant(st.getValue()) : null;
-                if (v instanceof String s) {
-                    v = OpcDaValues.fixCyrillicMojibake(s);          // ФТ-ДА-10
+            } catch (Exception batchEx) {
+                log.warn("Batch read failed ({}), falling back to single-item reads for type detection",
+                        batchEx.getMessage());
+                for (Item item : batch) {
+                    try {
+                        ItemState st = item.read(false);
+                        if (st == null || st.getValue() == null) {
+                            out.put(item.getId(), null);
+                            continue;
+                        }
+                        String q = OpcDaValues.parseOpcQualityDetailed(st.getQuality());
+                        Object v = q.startsWith("Good")
+                                ? OpcDaValues.unwrapVariant(st.getValue()) : null;
+                        if (v instanceof String s) {
+                            v = OpcDaValues.fixCyrillicMojibake(s);
+                        }
+                        out.put(item.getId(), v);   // ← ДОБАВИТЬ
+                    } catch (Exception singleEx) {
+                        log.debug("Single-item read failed for '{}': {}", item.getId(), singleEx.getMessage());
+                        out.put(item.getId(), null);
+                    }
                 }
-                out.put(e.getKey().getId(), v);
             }
             lastDataTimestamp = System.currentTimeMillis();
         }
         return out;
     }
 
-    /** S-7: очистка ad-hoc item'ов автоимпорта ОДНИМ DCOM-вызовом. */
+    /**
+     * P0-5: удалить ТОЛЬКО ad-hoc items (от readValuesSync/probeItem).
+     * Подписки SyncAccess (subscribeAll) кладут items в локальный chunkItems и
+     * в itemToTagId, но НЕ в this.items — значит removeItem по ключам items
+     * безопасен и не тронет subscription-items.
+     * group.clear() убивал бы ВСЕ группы, включая живую подписку → после
+     * автоимпорта поллер читает пустые handles и уходит в карантин.
+     */
     public void clearAdhocReadItems() {
-        items.clear();
-        try {
-            if (group != null) group.clear();
-        } catch (Exception e) {
-            log.debug("clearAdhocReadItems: {}", e.getMessage());
-        }
+        new ArrayList<>(items.keySet()).forEach(this::removeItem);
     }
 
-    // ------------------------------------------------------------------
-    // Браузинг (ТЗ §5.2.6)
-    // ------------------------------------------------------------------
+    public void setBrowsePathSeparators(List<String> browsePathSeparators) {
+        this.browsePathSeparators = browsePathSeparators != null && !browsePathSeparators.isEmpty()
+                ? browsePathSeparators
+                : List.of(".", "/", "\\");
+    }
 
-    /**
-     * FlatBrowser (поддерживается всеми DA-серверами) -> дерево на стороне Java
-     * по разделителям '/' и '\' (fallback-плоского-списка, ТЗ §5.2.6).
-     */
+    // ================================================================
+    // Браузинг
+    // ================================================================
+
     public List<BrowseNodeDto> browseTree() throws Exception {
         if (!connected.get() || server == null) {
             throw new IllegalStateException("Not connected: " + connectionConfig.getName());
         }
-        FlatBrowser flatBrowser = server.getFlatBrowser();
-        if (flatBrowser == null) {
-            throw new UnsupportedOperationException(
-                    "Flat browsing not supported by this server");
-        }
-        Collection<String> flatItems = flatBrowser.browse();
 
-        Map<String, BrowseNodeDto> nodeMap = new LinkedHashMap<>();
-        List<BrowseNodeDto> rootNodes = new ArrayList<>();
+        log.info("browseTree() start for '{}', separators={}",
+                connectionConfig.getName(), browsePathSeparators);
 
-        for (String itemId : flatItems) {
-            if (itemId == null || itemId.isBlank()) continue;
-            String[] parts = itemId.split("[\\\\/]");
-            String currentPath = "";
-            BrowseNodeDto parent = null;
-            for (int i = 0; i < parts.length; i++) {
-                String part = parts[i];
-                currentPath = currentPath.isEmpty() ? part : currentPath + "/" + part;
-                boolean isLeaf = (i == parts.length - 1);
-                if (!nodeMap.containsKey(currentPath)) {
-                    BrowseNodeDto node = new BrowseNodeDto(
-                            part,
-                            isLeaf ? itemId : null,
-                            !isLeaf,
-                            new ArrayList<>());
-                    nodeMap.put(currentPath, node);
-                    if (parent == null) {
-                        rootNodes.add(node);
-                    } else {
-                        parent.children().add(node);
+        List<BrowseNodeDto> bestTree = List.of();
+        String bestStrategy = "none";
+        int bestLeaves = 0;
+
+        TreeBrowser treeBrowser = server.getTreeBrowser();
+        if (treeBrowser != null) {
+            try {
+                treeBrowser.setBatchSize(10);
+                Branch root = treeBrowser.browse();
+                List<BrowseNodeDto> tree = convertBranch(root);
+                int leaves = countLeaves(tree);
+                int nodes = countNodes(tree);
+                log.info("TreeBrowser.browse() for '{}': rootBranches={}, rootLeaves={}, nodes={}, leaves={}",
+                        connectionConfig.getName(),
+                        root.getBranches().size(),
+                        root.getLeaves().size(),
+                        nodes,
+                        leaves);
+                dumpBrowse("tree-browser-browse", flattenTree(tree));
+                if (leaves > bestLeaves) {
+                    bestLeaves = leaves;
+                    bestTree = tree;
+                    bestStrategy = "TreeBrowser.browse()";
+                }
+            } catch (Exception e) {
+                log.warn("TreeBrowser.browse() failed for '{}': {} - {}",
+                        connectionConfig.getName(), e.getClass().getSimpleName(), e.getMessage());
+            }
+
+            try {
+                Branch root = treeBrowser.browseBranches();
+                log.info("TreeBrowser.browseBranches() for '{}': {} root branches",
+                        connectionConfig.getName(), root.getBranches().size());
+                List<BrowseNodeDto> result = new ArrayList<>();
+                for (Branch branch : root.getBranches()) {
+                    try {
+                        recursivelyFill(treeBrowser, branch);
+                        List<BrowseNodeDto> branchTree = convertBranch(branch);
+                        result.addAll(branchTree);
+                        log.info("TreeBrowser recursive fill('{}') for '{}': nodes={}, leaves={}",
+                                branch.getName(), connectionConfig.getName(),
+                                countNodes(branchTree), countLeaves(branchTree));
+                    } catch (Exception e) {
+                        log.warn("TreeBrowser fill('{}') failed for '{}': {} - {}",
+                                branch.getName(), connectionConfig.getName(),
+                                e.getClass().getSimpleName(), e.getMessage());
                     }
                 }
-                parent = nodeMap.get(currentPath);
+                int leaves = countLeaves(result);
+                int nodes = countNodes(result);
+                log.info("TreeBrowser recursive branch-by-branch for '{}': nodes={}, leaves={}",
+                        connectionConfig.getName(), nodes, leaves);
+                dumpBrowse("tree-browser-recursive", flattenTree(result));
+                if (leaves > bestLeaves) {
+                    bestLeaves = leaves;
+                    bestTree = result;
+                    bestStrategy = "TreeBrowser.recursiveFill()";
+                }
+            } catch (Exception e) {
+                log.warn("TreeBrowser recursive fill failed for '{}': {} - {}",
+                        connectionConfig.getName(), e.getClass().getSimpleName(), e.getMessage());
             }
+        } else {
+            log.warn("server.getTreeBrowser() returned null for '{}'", connectionConfig.getName());
         }
-        return rootNodes;
+
+        FlatBrowser flatBrowser = server.getFlatBrowser();
+        if (flatBrowser != null) {
+            List<String> filters = List.of("", "*", "%");
+            for (String filter : filters) {
+                try {
+                    Collection<String> items = flatBrowser.browse(filter);
+                    log.info("FlatBrowser.browse('{}') for '{}': {} items",
+                            filter, connectionConfig.getName(), items.size());
+                    dumpBrowse("flat-browser-" + (filter.isEmpty() ? "empty" : filter), items);
+                    if (items.size() > bestLeaves) {
+                        List<BrowseNodeDto> tree = buildTreeFromFlat(items);
+                        int leaves = countLeaves(tree);
+                        if (leaves > bestLeaves) {
+                            bestLeaves = leaves;
+                            bestTree = tree;
+                            bestStrategy = "FlatBrowser.filter='" + filter + "'";
+                        }
+                    }
+                } catch (Exception e) {
+                    log.warn("FlatBrowser.browse('{}') failed for '{}': {} - {}",
+                            filter, connectionConfig.getName(),
+                            e.getClass().getSimpleName(), e.getMessage());
+                }
+            }
+        } else {
+            log.warn("server.getFlatBrowser() returned null for '{}'", connectionConfig.getName());
+        }
+
+        if (bestLeaves > 0) {
+            log.info("browseTree() for '{}' choosing strategy '{}': nodes={}, leaves={}",
+                    connectionConfig.getName(), bestStrategy, countNodes(bestTree), bestLeaves);
+            return bestTree;
+        }
+
+        throw new UnsupportedOperationException(
+                "Unable to browse " + connectionConfig.getName() + " - see logs");
     }
 
-    // ------------------------------------------------------------------
-    // Доставка значений
-    // ------------------------------------------------------------------
-
     private void deliverValue(Long tagId, ItemState state, TagValueSink sink) {
+        if (state == null) {
+            sink.accept(tagId, null, "Bad_CommunicationFailure", Instant.now());
+            return;
+        }
         try {
             Object value = OpcDaValues.unwrapVariant(state.getValue());
             if (value instanceof String str) {
-                value = OpcDaValues.fixCyrillicMojibake(str);     // ФТ-ДА-10
+                value = OpcDaValues.fixCyrillicMojibake(str);
             }
-            String quality = OpcDaValues.parseOpcQuality(state.getQuality());
+            String quality = OpcDaValues.parseOpcQualityDetailed(state.getQuality());
             if (!quality.startsWith("Good")) {
                 value = null;
             } else if (value != null && !UA_SAFE.contains(value.getClass())) {
@@ -552,10 +896,6 @@ public class OpcDaClient {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Поштучный sync-режим (резерв / тестирование)
-    // ------------------------------------------------------------------
-
     public Item addItem(String itemId) throws Exception {
         if (!connected.get() || group == null) {
             throw new IllegalStateException("Not connected to OPC DA server");
@@ -569,19 +909,41 @@ public class OpcDaClient {
         } catch (Exception e) {
             handleConnectionFailure(e);
             notFoundItemIds.add(itemId);
-            log.debug("addItem failed for '{}': {}", itemId, e.getMessage());
+            int code = errorCodeOf(e);
+            String friendly = code != 0 ? resolveError(code) : e.getMessage();
+            log.debug("addItem failed for '{}': {}", itemId, friendly);
             throw e;
         }
+    }
+
+    public String resolveError(int errorCode) {
+        if (errorCode == 0) return "0x00000000 (OK)";
+        if (server == null || !connected.get()) {
+            return String.format("0x%08X", errorCode);
+        }
+        try {
+            String msg = server.getErrorMessage(errorCode);
+            if (msg != null && !msg.startsWith("Unknown error")) {
+                return msg;
+            }
+        } catch (Exception e) {
+            log.debug("resolveError({}) failed: {}", errorCode, e.getMessage());
+        }
+        return String.format("0x%08X", errorCode);
+    }
+
+    private static int errorCodeOf(Throwable e) {
+        if (e instanceof org.jinterop.dcom.common.JIException ji) {
+            return ji.getErrorCode();
+        }
+        return 0;
     }
 
     public void removeItem(String itemId) {
         Item item = items.remove(itemId);
         if (item != null && group != null) {
-            try {
-                group.removeItem(itemId);
-            } catch (Exception e) {
-                log.debug("removeItem {} failed: {}", itemId, e.getMessage());
-            }
+            try { group.removeItem(itemId); }
+            catch (Exception e) { log.debug("removeItem {} failed: {}", itemId, e.getMessage()); }
         }
     }
 
@@ -592,31 +954,38 @@ public class OpcDaClient {
         return state;
     }
 
-    // ------------------------------------------------------------------
-    // Health / отказоустойчивость
-    // ------------------------------------------------------------------
-
     public boolean checkAlive() {
         if (server == null) {
             connected.set(false);
             return false;
         }
+
+        long dataAge = System.currentTimeMillis() - lastDataTimestamp;
+        if (isSubscribed() && dataAge < 10_000) {
+            return true;
+        }
+
         try {
-            if (server.getServerState() == null) {
-                log.warn("Health check failed for {}, session disposed",
-                        connectionConfig.getName());
-                connected.set(false);
+            OPCSERVERSTATUS status = server.getServerState(2500);
+            if (status == null) {
+                lastServerState = "—";
+                log.debug("Health probe: getServerState() == null for '{}'", connectionConfig.getName());
+                return false;
+            }
+            OPCSERVERSTATE state = status.getServerState();
+            this.lastServerState = state != null ? state.name() : "—";   // ← P0-6
+            if (state != OPCSERVERSTATE.OPC_STATUS_RUNNING) {
+                log.warn("OPC DA '{}' state = {} (not RUNNING) — marking lost", connectionConfig.getName(), state);
                 return false;
             }
             return true;
         } catch (Throwable t) {
-            log.warn("Health check threw for {}: {}",
-                    connectionConfig.getName(), t.getMessage());
-            connected.set(false);
+            lastServerState = "—";                                       // ← P0-6
+            log.debug("Health probe failed for {}: {} — marking lost", connectionConfig.getName(), t.getMessage());
             return false;
         }
     }
-
+    public String getLastServerState() { return lastServerState; }
     public synchronized void handleConnectionFailure(Throwable e) {
         String msg = String.valueOf(e.getMessage());
         boolean fatal = msg.contains("0x8001FFFF")
@@ -627,18 +996,16 @@ public class OpcDaClient {
                 || msg.contains("Connection reset")
                 || msg.contains("ping failed");
         if (fatal && connected.get()) {
+            int code = errorCodeOf(e);
+            String friendly = code != 0 ? resolveError(code) : msg;
             log.warn("Connection-level failure for {}: {} — marking lost",
-                    connectionConfig.getName(), msg);
+                    connectionConfig.getName(), friendly);
             markConnectionLost();
         }
     }
 
-    /**
-     * P0-2-фикс B (T-17): RECONNECTING публикуем БЕЗУСЛОВНО — единая точка
-     * «канал умер». Статус до dispose: зависший dispose не задержит событие.
-     */
     public synchronized void markConnectionLost() {
-        boolean wasConnected = connected.get();     // P2-1: честный oldState
+        boolean wasConnected = connected.get();
         connected.set(false);
         errorCount.incrementAndGet();
         stopSubscription();
@@ -674,10 +1041,6 @@ public class OpcDaClient {
         return notFoundItemIds.size();
     }
 
-    // ------------------------------------------------------------------
-    // Внутреннее
-    // ------------------------------------------------------------------
-
     private void cleanupScheduler() {
         if (scheduler != null) {
             scheduler.shutdownNow();
@@ -685,11 +1048,138 @@ public class OpcDaClient {
         }
     }
 
-    /**
-     * Подкласс Async20Access, детектирующий silent-failure start():
-     * Utgard глотает ошибку внутри connectionStateChanged() — сохраняем её
-     * для проверки в subscribeAsyncAll (fallback на SyncAccess).
-     */
+    private List<BrowseNodeDto> convertBranch(Branch branch) {
+        List<BrowseNodeDto> children = new ArrayList<>();
+        for (Branch b : branch.getBranches()) {
+            children.addAll(convertBranch(b));
+        }
+        for (Leaf leaf : branch.getLeaves()) {
+            children.add(new BrowseNodeDto(leaf.getName(), leaf.getItemId(), false, new ArrayList<>()));
+        }
+        if (branch.getName() == null) {
+            return children;
+        }
+        return List.of(new BrowseNodeDto(branch.getName(), null, true, children));
+    }
+
+    private List<BrowseNodeDto> buildTreeFromFlat(Collection<String> flatItems) {
+        Map<String, BrowseNodeDto> nodeMap = new LinkedHashMap<>();
+        List<BrowseNodeDto> rootNodes = new ArrayList<>();
+
+        String separatorRegex = browsePathSeparators.stream()
+                .map(Pattern::quote)
+                .collect(Collectors.joining("|"));
+
+        for (String itemId : flatItems) {
+            if (itemId == null || itemId.isBlank()) continue;
+            String[] parts = itemId.split(separatorRegex);
+            String currentPath = "";
+            BrowseNodeDto parent = null;
+            for (int i = 0; i < parts.length; i++) {
+                String part = parts[i];
+                if (part.isBlank()) continue;
+                currentPath = currentPath.isEmpty() ? part : currentPath + "/" + part;
+                boolean isLeaf = (i == parts.length - 1);
+                BrowseNodeDto node = nodeMap.get(currentPath);
+                if (node == null) {
+                    node = new BrowseNodeDto(
+                            part,
+                            isLeaf ? itemId : null,
+                            !isLeaf,
+                            new ArrayList<>());
+                    nodeMap.put(currentPath, node);
+                    if (parent == null) {
+                        rootNodes.add(node);
+                    } else {
+                        parent.children().add(node);
+                    }
+                }
+                parent = node;
+            }
+        }
+        return rootNodes;
+    }
+
+    private int countLeaves(List<BrowseNodeDto> nodes) {
+        int n = 0;
+        for (BrowseNodeDto node : nodes) {
+            if (!node.isBranch()) n++;
+            else n += countLeaves(node.children());
+        }
+        return n;
+    }
+
+    private int countNodes(List<BrowseNodeDto> nodes) {
+        int n = nodes.size();
+        for (BrowseNodeDto node : nodes) {
+            if (node.isBranch()) n += countNodes(node.children());
+        }
+        return n;
+    }
+
+    private void dumpBrowse(String strategy, Collection<String> items) {
+        try {
+            Path dir = Paths.get("logs");
+            if (!Files.exists(dir)) Files.createDirectories(dir);
+            Path file = dir.resolve(String.format("browse-%s-%s-%s.txt",
+                    connectionConfig.getName().replaceAll("[^a-zA-Z0-9_.-]", "_"),
+                    strategy,
+                    LocalDateTime.now().format(TS_FILE)));
+            StringBuilder sb = new StringBuilder();
+            sb.append("Strategy: ").append(strategy).append("\n");
+            sb.append("Connection: ").append(connectionConfig.getName()).append("\n");
+            sb.append("Count: ").append(items.size()).append("\n");
+            sb.append("---\n");
+            int i = 1;
+            for (String item : items) {
+                sb.append(i++).append(": ").append(item).append("\n");
+            }
+            Files.writeString(file, sb.toString(), StandardOpenOption.CREATE);
+            log.info("Browse dump written: {} ({} items)", file, items.size());
+        } catch (Exception e) {
+            log.warn("Failed to dump browse results: {}", e.getMessage());
+        }
+    }
+
+    private void recursivelyFill(TreeBrowser treeBrowser, Branch branch) throws Exception {
+        treeBrowser.fill(branch);
+        for (Branch child : new ArrayList<>(branch.getBranches())) {
+            recursivelyFill(treeBrowser, child);
+        }
+    }
+
+    private List<String> flattenTree(List<BrowseNodeDto> nodes) {
+        List<String> result = new ArrayList<>();
+        for (BrowseNodeDto node : nodes) {
+            if (node.isBranch()) {
+                result.addAll(flattenTree(node.children()));
+            } else if (node.itemId() != null) {
+                result.add(node.itemId());
+            }
+        }
+        return result;
+    }
+
+    public boolean probeItem(String itemId) {
+        try {
+            Item item = addItem(itemId);
+            if (item == null) {
+                log.warn("probeItem('{}') -> addItem returned null", itemId);
+                return false;
+            }
+            ItemState state = readSync(itemId);
+            log.info("probeItem('{}') OK: value={}, quality={}",
+                    itemId, state == null ? null : state.getValue(),
+                    state == null ? null : state.getQuality());
+            removeItem(itemId);
+            return true;
+        } catch (Exception e) {
+            log.warn("probeItem('{}') FAILED: {} - {}",
+                    itemId, e.getClass().getSimpleName(), e.getMessage());
+            return false;
+        }
+    }
+
     private static class FailFastAsync20Access extends Async20Access {
         private volatile Exception startError;
 

@@ -1,5 +1,7 @@
 package com.opcproxy.ui.services;
 
+import com.opcproxy.core.Quality;
+import com.opcproxy.opcda.OpcDaClient;
 import com.opcproxy.opcda.OpcDaConnectionManager;
 import com.opcproxy.opcua.OpcUaServerManager;
 import com.opcproxy.persistence.entity.Tag;
@@ -31,24 +33,34 @@ public class DashboardService {
             String name,
             String host,
             String state,
+            String serverState,      // ← новое: OPC_STATUS_RUNNING / FAILED / ...
             int errorCount
     ) {}
 
-    /**
-     * Получает список статусов всех OPC DA подключений, находящихся в менеджере.
-     */
     public List<ConnectionStatusDto> getConnectionStatuses() {
         return connectionManager.getAllClients().values().stream()
                 .map(client -> new ConnectionStatusDto(
                         client.getConnectionConfig().getId(),
                         client.getConnectionConfig().getName(),
                         client.getConnectionConfig().getHost(),
-                        // P-F: агрегированное состояние (RECONNECTING/FAILED), а не
-                        // бинарный client.getState() — Dashboard отставал от UI-гридoв (T-03/T-17)
-                        connectionManager.getReportedState(client.getConnectionConfig().getId()).name(),
+                        connectionManager.getReportedState(
+                                client.getConnectionConfig().getId()).name(),
+                        resolveServerState(client),   // ← новое
                         client.getErrorCount()
                 ))
                 .collect(Collectors.toList());
+    }
+
+    private String resolveServerState(OpcDaClient client) {
+        if (client == null || !client.isConnected()) return "—";
+        // P0-6: НЕ вызывать DCOM с UI-потока. Значение кэшируется в OpcDaClient.checkAlive()
+        // (поллер, healthCheckDivider). Свежесть ≤ 5 c при дефолтах.
+        try {
+            String s = client.getLastServerState();
+            return s != null ? s : "—";
+        } catch (Throwable e) {
+            return "—";
+        }
     }
 
     /**
@@ -71,22 +83,18 @@ public class DashboardService {
         long good = 0, bad = 0, uncertain = 0;
 
         for (Tag tag : tags) {
-            // Получаем качество из реестра, если тега нет в реестре - считаем Bad
-            String quality = tagRegistry.getTagValue(tag.getId())
-                    .map(TagRegistry.TagValue::getQuality)
-                    .orElse("Bad");
-
-            if (quality.startsWith("Good")) {
-                good++;
-            } else if (quality.startsWith("Bad")) {
-                bad++;
-            } else if (quality.startsWith("Uncertain")) {
-                uncertain++;
+            Quality q = tagRegistry.getTagValue(tag.getId())
+                    .map(tv -> tv.snapshot().qualityLevel())
+                    .orElse(Quality.UNKNOWN);
+            switch (q.level()) {
+                case GOOD -> good++;
+                case UNCERTAIN -> uncertain++;
+                case BAD -> bad++;
             }
         }
-
         return new TagStatsDto(total, good, bad, uncertain);
     }
+
 
     /**
      * Проверяет, запущен ли встроенный OPC UA сервер.

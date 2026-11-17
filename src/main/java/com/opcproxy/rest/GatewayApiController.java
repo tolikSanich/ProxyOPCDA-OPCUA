@@ -56,7 +56,7 @@ public class GatewayApiController {
         var tags = tagService.findAll();
         long good = tags.stream()
                 .filter(t -> tagRegistry.getTagValue(t.getId())
-                        .map(v -> v.getQuality() != null && v.getQuality().startsWith("Good"))
+                        .map(v -> v.snapshot().qualityLevel().isGood())
                         .orElse(false))
                 .count();
         String uaEndpoint = opcUaServerManager.isRunning()
@@ -208,7 +208,12 @@ public class GatewayApiController {
         c.setProgIdOrClsid(req.progIdOrClsid());
         c.setUsername(req.username());
         c.setDomain(req.domain());
-        c.setEnabled(req.enabled());
+        // null = не менять (для PUT); для POST — дефолт true
+        if (req.enabled() != null) {
+            c.setEnabled(req.enabled());
+        } else if (c.getId() == null) {
+            c.setEnabled(true);
+        }
     }
 
     private TagDto toDto(Tag t) {          // <-- здесь Tag = entity, теперь корректно

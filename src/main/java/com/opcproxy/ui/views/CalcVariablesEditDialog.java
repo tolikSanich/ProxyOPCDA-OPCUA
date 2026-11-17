@@ -372,6 +372,8 @@ public class CalcVariablesEditDialog extends Dialog {
                 || (trimmed.startsWith("\"") && trimmed.endsWith("\"")))) return true;
         try { Double.parseDouble(trimmed); return true; }
         catch (NumberFormatException ignored) { }
+        // P5: Мини-ТЗ: имя тега можно вводить без '#'
+        if (allTagNames.contains(trimmed)) return true;
         return false;
     }
 
@@ -394,7 +396,14 @@ public class CalcVariablesEditDialog extends Dialog {
                 Notification.show("Нет свободных букв A–Z", 2000, Notification.Position.MIDDLE);
                 return;
             }
-            rows.add(new CalcVarRow(nv, row.getValue()));
+
+            String srcVal = row.getValue();
+            String newVal = srcVal;
+            if (srcVal != null && srcVal.startsWith("#") && srcVal.length() > 1) {
+                newVal = "#" + srcVal.substring(1) + "_copy"; // P7: префикс _copy
+            }
+            rows.add(new CalcVarRow(nv, newVal));
+
             refreshGrid();
             Notification.show("Скопировано в " + nv, 1500, Notification.Position.BOTTOM_END);
         });
@@ -479,9 +488,17 @@ public class CalcVariablesEditDialog extends Dialog {
                     .sorted((a, b) -> Integer.compare(b.getKey().length(), a.getKey().length()))
                     .toList();
             final Map<String, String> renameMap = new HashMap<>(rename);
-            String newExpr = Pattern.compile("#([A-Z])").matcher(expr)
-                    .replaceAll(m -> "#" + renameMap.getOrDefault(m.group(1), m.group(1)));
-            currentTag.setExpression(newExpr);;
+            String newExpr = expr;
+            // P8: 1) #A..Z -> #Y
+            newExpr = Pattern.compile("#([A-Z])\\b").matcher(newExpr).replaceAll(
+                    m -> "#" + renameMap.getOrDefault(m.group(1), m.group(1)));
+            // P8: 2) <fn>('X') -> <fn>('Y') для функций качества
+            newExpr = Pattern.compile(
+                            "(quality|isGood|isBad|isUncertain|timestamp)\\s*\\(\\s*(['\"])([A-Z])\\2\\s*\\)")
+                    .matcher(newExpr)
+                    .replaceAll(m -> m.group(1) + "(" + m.group(2)
+                            + renameMap.getOrDefault(m.group(3), m.group(3)) + m.group(2) + ")");
+            currentTag.setExpression(newExpr);
         }
 
         clearForm();

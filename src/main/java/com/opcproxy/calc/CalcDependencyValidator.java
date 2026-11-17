@@ -113,34 +113,40 @@ public class CalcDependencyValidator {
     }
 
     /**
-     * Реальные теги-зависимости CALC-тега:
-     * 1) #TagName прямо в формуле (кроме объявленных переменных и функций);
-     * 2) значения переменных A..Z вида "#TagName";
-     * 3) имена тегов из аргументов функций качества #quality('TagName'), #isGood('TagName') и т.д.
+     * ПОЛНЫЕ теги-зависимости CALC-тега — для валидации и DFS-детекции циклов:
+     * 1) #TagName прямо в формуле; 2) значения переменных A..Z вида "#TagName";
+     * 3) аргументы функций качества #quality('TagName') и т.д.
      */
     public List<String> dependenciesOf(Tag tag) {
+        Set<String> out = new LinkedHashSet<>(valueDependenciesOf(tag));
         Map<String, String> vars = CalcVariables.parse(tag.getCalcVariables());
-        Set<String> out = new LinkedHashSet<>();
-
-        // 1. Прямые #TagName (минус переменные и функции)
-        for (String ref : extractRefs(tag.getExpression())) {
-            if (vars.containsKey(ref) || CalcVariables.isFunction(ref)) continue;
-            out.add(ref);
-        }
-        // 2. Теги из значений переменных A..Z
-        for (String raw : vars.values()) {
-            String name = CalcVariables.tagNameOf(raw);
-            if (name != null && !name.isBlank()) out.add(name);
-        }
-        // 3. Теги из аргументов функций качества — с resolve алиасов
         for (String arg : extractFunctionTagRefs(tag.getExpression())) {
             if (vars.containsKey(arg)) {
                 String tagName = CalcVariables.tagNameOf(vars.get(arg));
                 if (tagName != null && !tagName.isBlank()) out.add(tagName);
-                // литерал — не тег, не добавляем (валидатор отдельно предупреждает)
             } else {
-                out.add(arg);   // аргумент — прямое имя тега
+                out.add(arg);
             }
+        }
+        return new ArrayList<>(out);
+    }
+    /**
+     * FIX §2.1: ТОЛЬКО входы-ЗНАЧЕНИЯ (без аргументов функций качества).
+     * Потребитель — каскад качества CalcEngineService (FR-CALC-04).
+     * Семантика: #quality('X') / #isGood('X') — это запрос МЕТАДАННЫХ тега X,
+     * а не его значения; формула обязана вычислиться при любом качестве X,
+     * иначе #isGood физически не может вернуть false.
+     */
+    public List<String> valueDependenciesOf(Tag tag) {
+        Map<String, String> vars = CalcVariables.parse(tag.getCalcVariables());
+        Set<String> out = new LinkedHashSet<>();
+        for (String ref : extractRefs(tag.getExpression())) {
+            if (vars.containsKey(ref) || CalcVariables.isFunction(ref)) continue;
+            out.add(ref);
+        }
+        for (String raw : vars.values()) {
+            String name = CalcVariables.tagNameOf(raw);
+            if (name != null && !name.isBlank()) out.add(name);
         }
         return new ArrayList<>(out);
     }
