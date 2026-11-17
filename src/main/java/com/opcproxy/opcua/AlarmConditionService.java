@@ -31,11 +31,12 @@ public class AlarmConditionService {
     // Возвращаемый тип меняем на NodeId
     public NodeId createAlarmForTag(OpcUaServer server, CustomNamespace namespace, Tag tag, UaObjectNode parentFolder) throws UaException {
         TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
+        // Мастер-галочка выключена → UA-аларм не создаём
+        if (!cfg.effectiveAlarmEnabled()) return null;
         if (cfg.highPreset() == null && cfg.lowPreset() == null) return null;
-
+        this.conditionManager = server.getConditionManager();
         NodeId tagNodeId = new NodeId(namespace.getNamespaceIndex(), "Tags/" + tag.getId());
         NodeId alarmNodeId = new NodeId(namespace.getNamespaceIndex(), "Alarms/" + tag.getId());
-
         ExclusiveLimitAlarm alarm = ExclusiveLimitAlarm.create(
                 namespace.getNodeContext(),
                 builder -> builder
@@ -46,13 +47,10 @@ public class AlarmConditionService {
                         .highLimit(cfg.highPreset() != null ? cfg.highPreset() : Double.MAX_VALUE)
                         .lowLimit(cfg.lowPreset() != null ? cfg.lowPreset() : -Double.MAX_VALUE)
         );
-
-        server.getConditionManager().register(alarm);
+        conditionManager.register(alarm);
         activeAlarms.put(tag.getId(), alarm);
-
         log.info("Alarm created for tag '{}' (High: {}, Low: {})", tag.getName(), cfg.highPreset(), cfg.lowPreset());
-
-        return alarmNodeId; // Возвращаем NodeId для добавления ссылки
+        return alarmNodeId;
     }
     /**
      * Удалить аларм тега (вызывается из AddressSpaceBuilder.removeTagNode / syncAll).

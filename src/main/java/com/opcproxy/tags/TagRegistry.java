@@ -72,7 +72,12 @@ public class TagRegistry {
 
     private boolean shouldApplyDefaultValue(String quality) {
         Quality q = Quality.of(quality);
-        return (q.isBad() || q.isUncertain()) && q != Quality.BAD_DISABLED;
+        if (q == Quality.BAD_DISABLED) return false;
+        // Q1: обрыв сервера НЕ маскируется подменой — FORCE_GOOD не должен
+        // делать кружок зелёным, когда OPC DA недоступен.
+        if (q == Quality.BAD_NOT_CONNECTED) return false;
+        if ("Bad_DisconnectedByUser".equals(quality)) return false;
+        return q.isBad() || q.isUncertain();
     }
 
     // ====================================================================
@@ -309,7 +314,9 @@ public class TagRegistry {
     }
 
     private void addAlarmIfPresent(TagAttributesConfig cfg, TagValue tagValue) {
-        if (!cfg.hasLevelAlarm()) return;
+        // Мастер-галочка «Включить аларм»: выключено → chain-item не добавляется,
+        // аларм-атрибуты не вычисляются (уставки сохранены в JSON и не теряются).
+        if (!cfg.effectiveAlarmEnabled() || !cfg.hasLevelAlarm()) return;
         LevelAlarmChainItem item = new LevelAlarmChainItem(null);
         Map<String, Variant> bind = new HashMap<>();
         if (cfg.highPreset() != null)
@@ -331,6 +338,7 @@ public class TagRegistry {
         item.setAttributes(bind);
         tagValue.addChainElement(IODirection.INPUT, item);
     }
+
 
     public void unregisterTag(Long tagId) {
         TagValue removed = tagValues.remove(tagId);

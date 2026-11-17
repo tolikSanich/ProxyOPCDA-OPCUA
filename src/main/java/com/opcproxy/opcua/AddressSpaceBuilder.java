@@ -199,6 +199,21 @@ public class AddressSpaceBuilder {
                 Map<String, NodeId> props = simulationProps.remove(t.getId());
                 props.values().forEach(this::removeNodeIfPresent);
             }
+            try { alarmConditionService.removeAlarm(t.getId()); } catch (Exception ignore) { }
+            if (TagAttributesConfig.parse(t.getAttributes()).effectiveAlarmEnabled()) {
+                UaFolderNode af = t.getHierarchyNode() != null
+                        ? hierarchyFolders.getOrDefault(t.getHierarchyNode().getId(), tagsFolder)
+                        : tagsFolder;
+                try {
+                    NodeId alarmNodeId = alarmConditionService.createAlarmForTag(server, namespace, t, af);
+                    if (alarmNodeId != null) {
+                        n.addReference(new Reference(n.getNodeId(), NodeIds.HasCondition,
+                                alarmNodeId.expanded(), true));
+                    }
+                } catch (UaException ex) {
+                    log.warn("syncAll alarm({}): {}", t.getName(), ex.getMessage());
+                }
+            }
         }
 
         // Sources (P0-20): синхронизация папок серверов

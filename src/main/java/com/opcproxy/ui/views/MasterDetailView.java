@@ -563,8 +563,7 @@ public class MasterDetailView extends VerticalLayout {
     }
 
     private String detailRowClass(Tag tag) {
-        if (hasActiveAlarm(tag)) return "row-alarm"; // <-- Добавьте этот класс в styles.css (например, background: rgba(255,0,0,0.15))
-
+        if (alarmEnabledOf(tag) && hasActiveAlarm(tag)) return "row-alarm";
         String q = qualityOf(tag);
         if (q.startsWith("Bad")) return "row-error";
         if (q.startsWith("Uncertain")) return "row-warning";
@@ -665,6 +664,14 @@ public class MasterDetailView extends VerticalLayout {
      *    (Good → зелёный, иначе → красный). Без галочки кружка НЕТ.
      * Emoji 🟢/🔴/🔔 не использованы: они не перекрашиваются CSS — берём SVG-иконки.
      */
+    /** Один тег = один режим = один индикатор (взаимоисключение). */
+    /**
+     * Индикаторы НЕЗАВИСИМЫ и складываются: у тега может быть 0–3 иконки.
+     *  SIM  — simulated=true (флаг конфигурации, всегда);
+     *  ●    — useDefaultValue=true; цвет = эффективное качество целевого тега
+     *         (Good→зелёный; сервер «в отвале»→красный, FORCE_GOOD его не маскирует);
+     *  🔔   — уставки заданы И аларм активен; цвет сработавшей уставки (HH>High>Low>LL).
+     */
     private HorizontalLayout statusIcons(Tag tag) {
         HorizontalLayout icons = new HorizontalLayout();
         icons.setSpacing(false);
@@ -675,25 +682,13 @@ public class MasterDetailView extends VerticalLayout {
         if (Boolean.TRUE.equals(tag.getSimulated())) {
             Span sim = new Span("SIM");
             sim.getStyle()
-                    .set("font-size", "var(--lumo-font-size-xxs)")
-                    .set("font-weight", "700")
-                    .set("color", "#1e88e5")
-                    .set("border", "1px solid #1e88e5")
-                    .set("border-radius", "4px")
-                    .set("padding", "0 4px")
-                    .set("line-height", "14px");
+                    .set("font-size", "var(--lumo-font-size-xxs)").set("font-weight", "700")
+                    .set("color", "#1e88e5").set("border", "1px solid #1e88e5")
+                    .set("border-radius", "4px").set("padding", "0 4px").set("line-height", "14px");
             sim.getElement().setProperty("title",
                     "Имитация: " + SimulationConfig.parse(tag.getSimulationConfig()).mode().name()
                             + " | реальный DA: " + underlyingQualityOf(tag.getId()));
             icons.add(sim);
-        }
-
-        if (hasAlarmConfig(tag)) {
-            Icon bell = VaadinIcon.BELL.create();
-            bell.setSize("14px");
-            bell.setColor(alarmBellColor(tag));
-            bell.getElement().setProperty("title", alarmTitle(tag));
-            icons.add(bell);
         }
 
         if (Boolean.TRUE.equals(tag.getUseDefaultValue())) {
@@ -703,9 +698,19 @@ public class MasterDetailView extends VerticalLayout {
             dot.setSize("10px");
             dot.setColor(good ? "var(--lumo-success-color)" : "var(--lumo-error-color)");
             dot.getElement().setProperty("title", good
-                    ? "Значение по умолчанию: источник Good"
-                    : "Значение по умолчанию: источник " + q + " (идёт подстановка)");
+                    ? "Default: качество Good"
+                    : "Default: качество " + q + " (подстановка/недоступен)");
             icons.add(dot);
+        }
+
+        // Колокольчик: включён аларм → виден ВСЕГДА.
+        // Норма → цвет нормального режима; отклонение → цвет сработавшей уставки.
+        if (alarmEnabledOf(tag)) {
+            Icon bell = VaadinIcon.BELL.create();
+            bell.setSize("14px");
+            bell.setColor(alarmBellColor(tag));   // inactive → effectiveNormalColor()
+            bell.getElement().setProperty("title", alarmTitle(tag));
+            icons.add(bell);
         }
 
         if (icons.getComponentCount() == 0) icons.add(new Span("—"));
@@ -806,7 +811,7 @@ public class MasterDetailView extends VerticalLayout {
 
         // --- СЕКЦИЯ 4: Алармы (НОВОЕ) ---
         TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
-        if (cfg.hasLevelAlarm()) {
+        if (cfg.effectiveAlarmEnabled() || cfg.hasLevelAlarm()) {
             FormLayout alarmForm = new FormLayout();
             alarmForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 2));
 
@@ -854,10 +859,17 @@ public class MasterDetailView extends VerticalLayout {
             detailStatusSpan.setText(tv.getQuality());
             detailStatusSpan.getStyle().set("color", colorForQuality(tv.getQuality()));
         }
-        if (detailAlarmSpan != null && tv != null) {
-            boolean active = hasActiveAlarm(selectedDetailTag);
-            detailAlarmSpan.setText(active ? "🔔 СРАБОТАЛ — " + alarmTitle(selectedDetailTag) : "Норма");
-            detailAlarmSpan.getStyle().set("color", alarmBellColor(selectedDetailTag));
+        if (detailAlarmSpan != null) {
+            if (!alarmEnabledOf(selectedDetailTag)) {
+                detailAlarmSpan.setText("Аларм выключен");
+                detailAlarmSpan.getStyle().set("color", "var(--lumo-secondary-text-color)");
+            } else if (tv != null) {
+                boolean active = hasActiveAlarm(selectedDetailTag);
+                detailAlarmSpan.setText(active
+                        ? "🔔 СРАБОТАЛ — " + alarmTitle(selectedDetailTag)
+                        : "Норма");
+                detailAlarmSpan.getStyle().set("color", alarmBellColor(selectedDetailTag));
+            }
         }
     }
     private void editTag(Long tagId) {
@@ -1043,7 +1055,8 @@ public class MasterDetailView extends VerticalLayout {
                 qualityOf(t),
                 Boolean.TRUE.equals(t.getUseDefaultValue()),
                 Boolean.TRUE.equals(t.getSimulated()),
-                hasAlarmConfig(t) ? alarmBellColor(t) : null
+                alarmEnabledOf(t),
+                alarmEnabledOf(t) ? alarmBellColor(t) : null
         )).reduce(0, Integer::sum);
     }
     @Override
@@ -1079,5 +1092,9 @@ public class MasterDetailView extends VerticalLayout {
         if (tagConfigUnsubscribe != null) { tagConfigUnsubscribe.run(); tagConfigUnsubscribe = null; }
         UiPollRegistry.release(event.getUI());
         super.onDetach(event);
+    }
+    /** Мастер-галочка «Включить аларм» (легаси с уставками → включено). */
+    private boolean alarmEnabledOf(Tag tag) {
+        return TagAttributesConfig.parse(tag.getAttributes()).effectiveAlarmEnabled();
     }
 }

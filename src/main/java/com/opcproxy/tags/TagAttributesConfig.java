@@ -6,17 +6,20 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Конфигурация chain-attributes тега (P-E) + цвета алармов (мини-ТЗ п.2).
+ * Конфигурация chain-attributes тега + цвета алармов + мастер-переключатель.
  *
- * <p>Короткие ключи JSON: highPreset/highActive, lowPreset/lowActive,
+ * <p>Ключи JSON: highPreset/highActive, lowPreset/lowActive,
  * highHighPreset/highHighActive, lowLowPreset/lowLowActive,
- * scaleFactor, alarmOnScaledValue, highColor, lowColor, normalColor.
+ * scaleFactor, alarmOnScaledValue, highColor, lowColor, normalColor,
+ * alarmEnabled.
  *
- * <p>Цвета — hex (#rrggbb). null = дефолт (ISA-101-подобный):
- * High — красный, Low — синий, Норма — зелёный.
+ * <p><b>alarmEnabled</b> — мастер-галочка «Включить аларм»:
+ * true  → колокольчик виден в таблице всегда (цвет нормы / цвет уставки);
+ * false → уставки сохранены, но не вычисляются и колокольчик скрыт.
+ * null (легаси-JSON без ключа) → считается включённым, если заданы уставки.
  *
- * <p>Совместимость: 10-аргументный конструктор сохранён — все существующие
- * вызовы (AutoImportDialog, CSV, старые TagDialog) компилируются без правок.
+ * <p>Совместимость: 10- и 13-аргументные конструкторы сохранены —
+ * все существующие вызовы (AutoImportDialog, старые TagDialog) компилируются.
  */
 public record TagAttributesConfig(
         Double highPreset,       Boolean highActive,
@@ -27,7 +30,8 @@ public record TagAttributesConfig(
         Boolean alarmOnScaledValue,
         String highColor,
         String lowColor,
-        String normalColor
+        String normalColor,
+        Boolean alarmEnabled
 ) {
     public static final String DEFAULT_HIGH_COLOR   = "#e53935";
     public static final String DEFAULT_LOW_COLOR    = "#1e88e5";
@@ -37,9 +41,9 @@ public record TagAttributesConfig(
 
     public static final TagAttributesConfig EMPTY = new TagAttributesConfig(
             null, null, null, null, null, null, null, null, null, null,
-            null, null, null);
+            null, null, null, null);
 
-    /** Совместимость со старыми 10-аргументными вызовами. */
+    /** Совместимость: старые 10-аргументные вызовы. */
     public TagAttributesConfig(Double highPreset, Boolean highActive,
                                Double lowPreset, Boolean lowActive,
                                Double highHighPreset, Boolean highHighActive,
@@ -47,7 +51,19 @@ public record TagAttributesConfig(
                                Double scaleFactor, Boolean alarmOnScaledValue) {
         this(highPreset, highActive, lowPreset, lowActive,
                 highHighPreset, highHighActive, lowLowPreset, lowLowActive,
-                scaleFactor, alarmOnScaledValue, null, null, null);
+                scaleFactor, alarmOnScaledValue, null, null, null, null);
+    }
+
+    /** Совместимость: 13-аргументные вызовы (с цветами, без мастер-галочки). */
+    public TagAttributesConfig(Double highPreset, Boolean highActive,
+                               Double lowPreset, Boolean lowActive,
+                               Double highHighPreset, Boolean highHighActive,
+                               Double lowLowPreset, Boolean lowLowActive,
+                               Double scaleFactor, Boolean alarmOnScaledValue,
+                               String highColor, String lowColor, String normalColor) {
+        this(highPreset, highActive, lowPreset, lowActive,
+                highHighPreset, highHighActive, lowLowPreset, lowLowActive,
+                scaleFactor, alarmOnScaledValue, highColor, lowColor, normalColor, null);
     }
 
     public static TagAttributesConfig parse(String json) {
@@ -56,15 +72,16 @@ public record TagAttributesConfig(
             @SuppressWarnings("unchecked")
             Map<String, Object> raw = MAPPER.readValue(json, Map.class);
             return new TagAttributesConfig(
-                    getDouble(raw, "highPreset"),   getBoolean(raw, "highActive"),
-                    getDouble(raw, "lowPreset"),    getBoolean(raw, "lowActive"),
+                    getDouble(raw, "highPreset"),     getBoolean(raw, "highActive"),
+                    getDouble(raw, "lowPreset"),      getBoolean(raw, "lowActive"),
                     getDouble(raw, "highHighPreset"), getBoolean(raw, "highHighActive"),
                     getDouble(raw, "lowLowPreset"),   getBoolean(raw, "lowLowActive"),
                     getDouble(raw, "scaleFactor"),
                     getBoolean(raw, "alarmOnScaledValue"),
                     getString(raw, "highColor"),
                     getString(raw, "lowColor"),
-                    getString(raw, "normalColor"));
+                    getString(raw, "normalColor"),
+                    getBoolean(raw, "alarmEnabled"));
         } catch (Exception e) {
             return EMPTY;
         }
@@ -87,6 +104,7 @@ public record TagAttributesConfig(
             putIfNotNull(m, "highColor", highColor);
             putIfNotNull(m, "lowColor", lowColor);
             putIfNotNull(m, "normalColor", normalColor);
+            putIfNotNull(m, "alarmEnabled", alarmEnabled);
             return MAPPER.writeValueAsString(m);
         } catch (Exception e) {
             return null;
@@ -99,7 +117,8 @@ public record TagAttributesConfig(
                 && highHighPreset == null && highHighActive == null
                 && lowLowPreset == null && lowLowActive == null
                 && scaleFactor == null && alarmOnScaledValue == null
-                && highColor == null && lowColor == null && normalColor == null;
+                && highColor == null && lowColor == null && normalColor == null
+                && alarmEnabled == null;
     }
 
     public boolean hasLevelAlarm() {
@@ -107,6 +126,11 @@ public record TagAttributesConfig(
                 || lowPreset != null || lowActive != null
                 || highHighPreset != null || highHighActive != null
                 || lowLowPreset != null || lowLowActive != null;
+    }
+
+    /** Мастер-галочка: null (легаси) → включено, если есть уставки. */
+    public boolean effectiveAlarmEnabled() {
+        return alarmEnabled != null ? alarmEnabled : hasLevelAlarm();
     }
 
     public boolean hasScale() { return scaleFactor != null; }
@@ -121,7 +145,6 @@ public record TagAttributesConfig(
     public String effectiveHighColor()   { return highColor   != null ? highColor   : DEFAULT_HIGH_COLOR; }
     public String effectiveLowColor()    { return lowColor    != null ? lowColor    : DEFAULT_LOW_COLOR; }
     public String effectiveNormalColor() { return normalColor != null ? normalColor : DEFAULT_NORMAL_COLOR; }
-    /** HH/LL наследуют цвета High/Low, пока отдельные не введены в UI. */
     public String effectiveHighHighColor() { return effectiveHighColor(); }
     public String effectiveLowLowColor()   { return effectiveLowColor(); }
 

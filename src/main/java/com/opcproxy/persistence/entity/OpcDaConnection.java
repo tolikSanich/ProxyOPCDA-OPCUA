@@ -75,6 +75,17 @@ public class OpcDaConnection implements Auditable {
     @Column(name = "disable_async20")
     private Boolean disableAsync20 = false;
 
+    /**
+     * Q1: продолжать имитацию тегов этого сервера, когда OPC DA недоступен.
+     * true  — симулятор кормит теги даже при обрыве (данные передаются в UA/MQTT);
+     * false — при обрыве симулированные теги гаснут в Bad_NotConnected.
+     * columnDefinition с DEFAULT — для ddl-auto:update на существующей таблице.
+     */
+    @Column(name = "simulate_when_offline", nullable = false,
+            columnDefinition = "BOOLEAN NOT NULL DEFAULT FALSE")
+    private Boolean simulateWhenOffline = false;
+
+
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
 

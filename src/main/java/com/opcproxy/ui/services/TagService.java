@@ -44,14 +44,23 @@ public class TagService {
     /** ТЗ §11.3.6: сохранение + событие для немедленного wakeUp поллера. */
     @Transactional
     public Tag save(Tag tag) {
+        // Имитация, Default и Алармы — независимые настройки, сохраняются вместе.
+        // Единственные инварианты: имитация только у DA; CALC-переменные только у CALC.
         if (Boolean.TRUE.equals(tag.getSimulated())) {
             tag.setSourceType(SourceType.DA);
-            tag.setUseDefaultValue(false);
-            tag.setDefaultValue(null);
-            tag.setDefaultQualityMode(DefaultQualityMode.KEEP_ORIGINAL);
             tag.setCalcVariables(null);
         } else {
             tag.setSimulationConfig(null);
+        }
+        if (tag.getSourceType() != SourceType.DA) {
+            // Default/Алармы runtime работают только для DA
+            tag.setUseDefaultValue(false);
+            tag.setDefaultValue(null);
+            tag.setDefaultQualityMode(DefaultQualityMode.KEEP_ORIGINAL);
+            tag.setAttributes(null);
+        }
+        if (tag.getSourceType() != SourceType.CALC) {
+            tag.setCalcVariables(null);
         }
         Tag saved = tagRepository.save(tag);
         eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
@@ -59,6 +68,7 @@ public class TagService {
                 saved.getConnection() != null ? saved.getConnection().getId() : null));
         return saved;
     }
+
     /** Массовое сохранение (копирование сервера, автоимпорт — Этапы 3/6):
      *  ОДНА транзакция + ОДНО событие на подключение — без шторма wakeUp (Q-18). */
     @Transactional

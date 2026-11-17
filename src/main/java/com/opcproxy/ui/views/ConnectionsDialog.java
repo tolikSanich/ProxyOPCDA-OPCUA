@@ -89,6 +89,9 @@ public class ConnectionsDialog extends Dialog {
     private final TextArea descriptionArea = new TextArea("Description");
     private final Button testButton = new Button("Test Connection");
 
+    private final Checkbox simulateWhenOfflineCheckbox =
+            new Checkbox("Имитация при недоступном сервере");
+
     private final Binder<OpcDaConnection> binder = new Binder<>(OpcDaConnection.class);
     private OpcDaConnection currentConnection;
 
@@ -202,6 +205,9 @@ public class ConnectionsDialog extends Dialog {
         reconnectIntervalField.setStep(1000);
         descriptionArea.setMaxLength(500);
 
+        simulateWhenOfflineCheckbox.setHelperText(
+                "Если включено — теги с имитацией продолжают передавать данные, " +
+                        "когда OPC DA сервер недоступен. Если выключено — гаснут в Bad_NotConnected.");
         autoNameCheckbox.addValueChangeListener(e -> updateAutoName());
         hostField.addBlurListener(e -> {
             maybeResolveDomain();
@@ -431,6 +437,9 @@ public class ConnectionsDialog extends Dialog {
         binder.bind(reconnectIntervalField, OpcDaConnection::getReconnectIntervalMs,
                 OpcDaConnection::setReconnectIntervalMs);
         binder.bind(enabledCheckbox, OpcDaConnection::getEnabled, OpcDaConnection::setEnabled);
+        binder.bind(simulateWhenOfflineCheckbox,
+                OpcDaConnection::getSimulateWhenOffline,
+                OpcDaConnection::setSimulateWhenOffline);
         binder.bind(descriptionArea, OpcDaConnection::getDescription, OpcDaConnection::setDescription);
     }
 
@@ -475,7 +484,7 @@ public class ConnectionsDialog extends Dialog {
         // ... в layout.add(...) вместо прежних rowIds, mismatchWarning:
         layout.add(nameField, autoNameCheckbox, rowHost, hostDomainHint,
                 detectedServersBox, checkIdsCheckbox, rowIds, mismatchWarning, rowUser,
-                rowMode, enabledCheckbox, descriptionArea);
+                rowMode, enabledCheckbox, simulateWhenOfflineCheckbox, descriptionArea);
 
         testButton.addThemeVariants(ButtonVariant.LUMO_CONTRAST);
         testButton.addClickListener(e -> testConnection());
