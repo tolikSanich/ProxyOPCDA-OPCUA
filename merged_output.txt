@@ -8493,6 +8493,21 @@ public class AddressSpaceBuilder {
                 Map<String, NodeId> props = simulationProps.remove(t.getId());
                 props.values().forEach(this::removeNodeIfPresent);
             }
+            try { alarmConditionService.removeAlarm(t.getId()); } catch (Exception ignore) { }
+            if (TagAttributesConfig.parse(t.getAttributes()).effectiveAlarmEnabled()) {
+                UaFolderNode af = t.getHierarchyNode() != null
+                        ? hierarchyFolders.getOrDefault(t.getHierarchyNode().getId(), tagsFolder)
+                        : tagsFolder;
+                try {
+                    NodeId alarmNodeId = alarmConditionService.createAlarmForTag(server, namespace, t, af);
+                    if (alarmNodeId != null) {
+                        n.addReference(new Reference(n.getNodeId(), NodeIds.HasCondition,
+                                alarmNodeId.expanded(), true));
+                    }
+                } catch (UaException ex) {
+                    log.warn("syncAll alarm({}): {}", t.getName(), ex.getMessage());
+                }
+            }
         }
 
         // Sources (P0-20): синхронизация папок серверов
@@ -9012,11 +9027,12 @@ public class AlarmConditionService {
     // Возвращаемый тип меняем на NodeId
     public NodeId createAlarmForTag(OpcUaServer server, CustomNamespace namespace, Tag tag, UaObjectNode parentFolder) throws UaException {
         TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
+        // Мастер-галочка выключена → UA-аларм не создаём
+        if (!cfg.effectiveAlarmEnabled()) return null;
         if (cfg.highPreset() == null && cfg.lowPreset() == null) return null;
-
+        this.conditionManager = server.getConditionManager();
         NodeId tagNodeId = new NodeId(namespace.getNamespaceIndex(), "Tags/" + tag.getId());
         NodeId alarmNodeId = new NodeId(namespace.getNamespaceIndex(), "Alarms/" + tag.getId());
-
         ExclusiveLimitAlarm alarm = ExclusiveLimitAlarm.create(
                 namespace.getNodeContext(),
                 builder -> builder
@@ -9027,13 +9043,10 @@ public class AlarmConditionService {
                         .highLimit(cfg.highPreset() != null ? cfg.highPreset() : Double.MAX_VALUE)
                         .lowLimit(cfg.lowPreset() != null ? cfg.lowPreset() : -Double.MAX_VALUE)
         );
-
-        server.getConditionManager().register(alarm);
+        conditionManager.register(alarm);
         activeAlarms.put(tag.getId(), alarm);
-
         log.info("Alarm created for tag '{}' (High: {}, Low: {})", tag.getName(), cfg.highPreset(), cfg.lowPreset());
-
-        return alarmNodeId; // Возвращаем NodeId для добавления ссылки
+        return alarmNodeId;
     }
     /**
      * Удалить аларм тега (вызывается из AddressSpaceBuilder.removeTagNode / syncAll).
@@ -10418,6 +10431,17 @@ public class OpcDaConnection implements Auditable {
      */
     @Column(name = "disable_async20")
     private Boolean disableAsync20 = false;
+
+    /**
+     * Q1: продолжать имитацию тегов этого сервера, когда OPC DA недоступен.
+     * true  — симулятор кормит теги даже при обрыве (данные передаются в UA/MQTT);
+     * false — при обрыве симулированные теги гаснут в Bad_NotConnected.
+     * columnDefinition с DEFAULT — для ddl-auto:update на существующей таблице.
+     */
+    @Column(name = "simulate_when_offline", nullable = false,
+            columnDefinition = "BOOLEAN NOT NULL DEFAULT FALSE")
+    private Boolean simulateWhenOffline = false;
+
 
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
@@ -12602,18 +12626,25 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** P0-22: JSON-конфигурация симуляции ({@code Tag.simulationConfig}). */
+/** P0-22 + Q6: JSON-конфигурация симуляции ({@code Tag.simulationConfig}). */
 public record SimulationConfig(
         SimulationMode mode,
         String value,
         Double min,
         Double max,
-        Integer periodMs
+        Integer periodMs,
+        Double probability   // Q6: вероятность true для BOOLEAN RANDOM, % (0..100)
 ) {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     public static final SimulationConfig EMPTY =
-            new SimulationConfig(SimulationMode.CONSTANT, "0", null, null, 1000);
+            new SimulationConfig(SimulationMode.CONSTANT, "0", null, null, 1000, null);
+
+    /** Совместимость со старыми 5-аргументными вызовами. */
+    public SimulationConfig(SimulationMode mode, String value, Double min,
+                            Double max, Integer periodMs) {
+        this(mode, value, min, max, periodMs, null);
+    }
 
     public static SimulationConfig parse(String json) {
         if (json == null || json.isBlank()) return EMPTY;
@@ -12624,7 +12655,8 @@ public record SimulationConfig(
             Object m = raw.get("mode");
             if (m != null) try { mode = SimulationMode.valueOf(m.toString().toUpperCase()); } catch (Exception ignore) {}
             return new SimulationConfig(mode, str(raw.get("value")),
-                    dbl(raw.get("min")), dbl(raw.get("max")), intVal(raw.get("periodMs")));
+                    dbl(raw.get("min")), dbl(raw.get("max")),
+                    intVal(raw.get("periodMs")), dbl(raw.get("probability")));
         } catch (Exception e) {
             return EMPTY;
         }
@@ -12638,8 +12670,14 @@ public record SimulationConfig(
             if (min != null) m.put("min", min);
             if (max != null) m.put("max", max);
             if (periodMs != null) m.put("periodMs", periodMs);
+            if (probability != null) m.put("probability", probability);
             return MAPPER.writeValueAsString(m);
         } catch (Exception e) { return null; }
+    }
+
+    /** Эффективная вероятность true (дефолт 50%). */
+    public double effectiveProbability() {
+        return probability == null ? 50.0 : Math.clamp(probability, 0.0, 100.0);
     }
 
     private static String str(Object o) { return o != null ? o.toString() : null; }
@@ -12688,9 +12726,13 @@ public enum SimulationQualityMode {
 
 package com.opcproxy.simulation;
 
+import com.opcproxy.opcda.OpcDaClient;
+import com.opcproxy.opcda.OpcDaConnectionManager;
+import com.opcproxy.opcda.async.ConnectionConfigChangedEvent;
 import com.opcproxy.opcda.async.TagConfigChangedEvent;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
+import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.persistence.repository.TagRepository;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.tags.TagUpdateSource;
@@ -12707,20 +12749,34 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.*;
 
-/** P0-22: генератор значений для тегов с {@code simulated=true}. */
+/**
+ * P0-22 + Q1 + Q6.
+ * <ul>
+ *   <li>BOOLEAN: CONSTANT (true/false) и RANDOM с вероятностью true (%);</li>
+ *   <li>Q1: при недоступном сервере симуляция продолжается ТОЛЬКО если
+ *       у подключения включён simulateWhenOffline; иначе тег гаснет
+ *       в Bad_NotConnected (видимое значение, source=SYSTEM).</li>
+ * </ul>
+ */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class TagSimulationService {
 
     private static final int MIN_PERIOD_MS = 100;
+    private static final long CONN_CACHE_TTL_MS = 5_000;
 
     private final TagRepository tagRepository;
     private final TagRegistry tagRegistry;
+    private final OpcDaConnectionManager connectionManager;
+    private final OpcDaConnectionRepository connectionRepository;
 
     private final Map<Long, ScheduledFuture<?>> tasks = new ConcurrentHashMap<>();
     private final Map<Long, Double> rampState = new ConcurrentHashMap<>();
+    private final Map<Long, OfflinePolicy> connCache = new ConcurrentHashMap<>();
     private ScheduledExecutorService scheduler;
+
+    private record OfflinePolicy(boolean allow, long at) {}
 
     @EventListener(ApplicationReadyEvent.class)
     public void start() {
@@ -12733,11 +12789,7 @@ public class TagSimulationService {
                     .forEach(this::schedule);
             log.info("✅ TagSimulationService started: {} simulated tag(s)", tasks.size());
         } catch (Exception e) {
-            // P0-22: не роняем приложение — симуляция не критичный путь.
-            // Ошибка обычно из-за отсутствия колонок tag.simulated / simulation_* —
-            // выполните миграцию вручную (ALTER TABLE) и перезапустите.
-            log.error("TagSimulationService.start() failed (симуляция выключена до рестарта): {}",
-                    e.getMessage());
+            log.error("TagSimulationService.start() failed: {}", e.getMessage());
         }
     }
 
@@ -12757,6 +12809,12 @@ public class TagSimulationService {
         }
     }
 
+    /** Q1: галочка сервера изменилась — сбросить кеш политики немедленно. */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void onConnectionConfigChanged(ConnectionConfigChangedEvent e) {
+        if (e.connectionId() != null) connCache.remove(e.connectionId());
+    }
+
     private void schedule(Tag tag) {
         if (tag.getId() == null) return;
         SimulationConfig cfg = SimulationConfig.parse(tag.getSimulationConfig());
@@ -12764,91 +12822,101 @@ public class TagSimulationService {
         String quality = tag.getSimulationQualityMode() == SimulationQualityMode.GOOD_MARKER
                 ? "Good" : "Uncertain_Substituted";
         DataType dt = tag.getDataType();
-
+        Long connId = tag.getConnection() != null ? tag.getConnection().getId() : null;
         try {
             ScheduledFuture<?> f = scheduler.scheduleAtFixedRate(
-                    () -> tick(tag.getId(), cfg, dt, quality), 0, period, TimeUnit.MILLISECONDS);
+                    () -> tick(tag.getId(), cfg, dt, quality, connId), 0, period, TimeUnit.MILLISECONDS);
             tasks.put(tag.getId(), f);
-            log.debug("Simulation scheduled: tag='{}' mode={} period={}ms type={}",
-                    tag.getName(), cfg.mode(), period, dt);
         } catch (Exception ex) {
             log.warn("Simulation schedule failed for '{}': {}", tag.getName(), ex.getMessage());
         }
     }
 
-    private void tick(Long tagId, SimulationConfig cfg, DataType dt, String quality) {
+    private void tick(Long tagId, SimulationConfig cfg, DataType dt, String quality, Long connId) {
         try {
+            // ===== Q1: гейт доступности сервера =====
+            if (connId != null && !isOnline(connId) && !offlineAllowed(connId)) {
+                tagRegistry.updateTagValue(tagId, null, "Bad_NotConnected",
+                        Instant.now(), TagUpdateSource.SYSTEM);
+                return;
+            }
+
+            boolean bool = dt == DataType.BOOLEAN;
             Object raw = switch (cfg.mode()) {
                 case CONSTANT -> parseLiteral(cfg.value());
                 case RANDOM -> {
+                    if (bool) {
+                        // Q6: вероятность true, %
+                        yield ThreadLocalRandom.current().nextDouble() * 100.0
+                                < cfg.effectiveProbability();
+                    }
                     double min = cfg.min() != null ? cfg.min() : 0.0;
                     double max = cfg.max() != null ? cfg.max() : 100.0;
-                    yield min + Math.random() * (max - min);
+                    yield min + ThreadLocalRandom.current().nextDouble() * (max - min);
                 }
                 case RAMP -> {
                     double min = cfg.min() != null ? cfg.min() : 0.0;
                     double max = cfg.max() != null ? cfg.max() : 100.0;
+                    if (bool) {
+                        double cur = rampState.getOrDefault(tagId, 0.0);
+                        double next = cur >= 1.0 ? 0.0 : 1.0;
+                        rampState.put(tagId, next);
+                        yield next >= 1.0;
+                    }
                     double cur = rampState.getOrDefault(tagId, min);
-                    double step = (max - min) / 20.0;
-                    double next = cur + step;
+                    double next = cur + (max - min) / 20.0;
                     if (next > max) next = min;
                     rampState.put(tagId, next);
                     yield next;
                 }
             };
-
-            // Приводим к типу тега
-            Object value = castToType(raw, dt);
-            tagRegistry.updateTagValue(tagId, value, quality, Instant.now(), TagUpdateSource.SIMULATION);
+            tagRegistry.updateTagValue(tagId, castToType(raw, dt), quality,
+                    Instant.now(), TagUpdateSource.SIMULATION);
         } catch (Throwable t) {
             log.debug("Simulation tick({}) failed: {}", tagId, t.getMessage());
         }
+    }
+
+    private boolean isOnline(Long connId) {
+        return connectionManager.getClient(connId).map(OpcDaClient::isConnected).orElse(false);
+    }
+
+    private boolean offlineAllowed(Long connId) {
+        long now = System.currentTimeMillis();
+        OfflinePolicy p = connCache.get(connId);
+        if (p == null || now - p.at() > CONN_CACHE_TTL_MS) {
+            boolean allow = connectionRepository.findById(connId)
+                    .map(c -> Boolean.TRUE.equals(c.getSimulateWhenOffline()))
+                    .orElse(false);
+            p = new OfflinePolicy(allow, now);
+            connCache.put(connId, p);
+        }
+        return p.allow();
     }
 
     private Object castToType(Object raw, DataType type) {
         if (raw == null || type == null) return raw;
-        if (raw instanceof String) return raw;
-        try {
-            double d = ((Number) raw).doubleValue();
-            return switch (type) {
-                case BOOLEAN -> d != 0;
-                case INT16, UINT16, INT32, UINT32 -> (int) d;
-                case BYTE, SBYTE -> (byte) d;
-                case FLOAT -> (float) d;
-                case DOUBLE -> d;
-                case STRING -> String.valueOf(d);
-                default -> d;
-            };
-        } catch (Exception e) {
+        if (type == DataType.STRING) return String.valueOf(raw);
+        double d;
+        if (raw instanceof Boolean b) {
+            if (type == DataType.BOOLEAN) return b;
+            d = b ? 1.0 : 0.0;
+        } else if (raw instanceof Number n) {
+            d = n.doubleValue();
+        } else if (raw instanceof String s) {
+            if (type == DataType.BOOLEAN) return Boolean.parseBoolean(s.trim());
+            try { d = Double.parseDouble(s.trim()); } catch (NumberFormatException e) { return s; }
+        } else {
             return raw;
         }
-    }
-
-    private void tick(Long tagId, SimulationConfig cfg, String quality) {
-        try {
-            Object value = switch (cfg.mode()) {
-                case CONSTANT -> parseLiteral(cfg.value());
-                case RANDOM -> {
-                    double min = cfg.min() != null ? cfg.min() : 0.0;
-                    double max = cfg.max() != null ? cfg.max() : 100.0;
-                    yield min + Math.random() * (max - min);
-                }
-                case RAMP -> {
-                    double min = cfg.min() != null ? cfg.min() : 0.0;
-                    double max = cfg.max() != null ? cfg.max() : 100.0;
-                    double cur = rampState.getOrDefault(tagId, min);
-                    double step = (max - min) / 20.0;
-                    double next = cur + step;
-                    if (next > max) next = min;
-                    rampState.put(tagId, next);
-                    yield next;
-                }
-            };
-            tagRegistry.updateTagValue(tagId, value, quality, Instant.now(),
-                    TagUpdateSource.SIMULATION);
-        } catch (Throwable t) {
-            log.debug("Simulation tick({}) failed: {}", tagId, t.getMessage());
-        }
+        return switch (type) {
+            case BOOLEAN -> d != 0;
+            case INT16, UINT16, INT32, UINT32 -> (int) d;
+            case BYTE, SBYTE -> (byte) d;
+            case FLOAT -> (float) d;
+            case DOUBLE -> d;
+            default -> d;
+        };
     }
 
     private Object parseLiteral(String s) {
@@ -13061,24 +13129,20 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Конфигурация chain-attributes тега (P-E). Парсится из {@code Tag.attributes}
- * (JSON, TEXT-колонка).
+ * Конфигурация chain-attributes тега + цвета алармов + мастер-переключатель.
  *
- * <p><b>Короткие ключи</b> (то, что видит пользователь в UI):
- * <ul>
- *   <li>{@code highPreset / highActive}    — HIGH-уставка;</li>
- *   <li>{@code lowPreset / lowActive}      — LOW-уставка;</li>
- *   <li>{@code highHighPreset / highHighActive}, {@code lowLowPreset / lowLowActive} — HH/LL;</li>
- *   <li>{@code scaleFactor}                — множитель (ScaleInputItem);</li>
- *   <li>{@code alarmOnScaledValue}         — порядок chain:
- *       {@code true}/{@code null} = Scale → LevelAlarm (по умолчанию, EU),
- *       {@code false} = LevelAlarm → Scale (алармы на «сыром» сигнале).</li>
- * </ul>
+ * <p>Ключи JSON: highPreset/highActive, lowPreset/lowActive,
+ * highHighPreset/highHighActive, lowLowPreset/lowLowActive,
+ * scaleFactor, alarmOnScaledValue, highColor, lowColor, normalColor,
+ * alarmEnabled.
  *
- * <p><b>Семантика порядка.</b> По умолчанию Scale выполняется до LevelAlarm,
- * чтобы уставки задавались в инженерных единицах (°C, бар, %), а не в
- * «сырых» 4–20 мА / ADC-counts. Если нужно проверять алармы на «сыром»
- * сигнале — {@code alarmOnScaledValue = false}.
+ * <p><b>alarmEnabled</b> — мастер-галочка «Включить аларм»:
+ * true  → колокольчик виден в таблице всегда (цвет нормы / цвет уставки);
+ * false → уставки сохранены, но не вычисляются и колокольчик скрыт.
+ * null (легаси-JSON без ключа) → считается включённым, если заданы уставки.
+ *
+ * <p>Совместимость: 10- и 13-аргументные конструкторы сохранены —
+ * все существующие вызовы (AutoImportDialog, старые TagDialog) компилируются.
  */
 public record TagAttributesConfig(
         Double highPreset,       Boolean highActive,
@@ -13086,13 +13150,44 @@ public record TagAttributesConfig(
         Double highHighPreset,   Boolean highHighActive,
         Double lowLowPreset,     Boolean lowLowActive,
         Double scaleFactor,
-        Boolean alarmOnScaledValue   // NEW: порядок chain
+        Boolean alarmOnScaledValue,
+        String highColor,
+        String lowColor,
+        String normalColor,
+        Boolean alarmEnabled
 ) {
+    public static final String DEFAULT_HIGH_COLOR   = "#e53935";
+    public static final String DEFAULT_LOW_COLOR    = "#1e88e5";
+    public static final String DEFAULT_NORMAL_COLOR = "#43a047";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     public static final TagAttributesConfig EMPTY = new TagAttributesConfig(
-            null, null, null, null, null, null, null, null, null, null);
+            null, null, null, null, null, null, null, null, null, null,
+            null, null, null, null);
+
+    /** Совместимость: старые 10-аргументные вызовы. */
+    public TagAttributesConfig(Double highPreset, Boolean highActive,
+                               Double lowPreset, Boolean lowActive,
+                               Double highHighPreset, Boolean highHighActive,
+                               Double lowLowPreset, Boolean lowLowActive,
+                               Double scaleFactor, Boolean alarmOnScaledValue) {
+        this(highPreset, highActive, lowPreset, lowActive,
+                highHighPreset, highHighActive, lowLowPreset, lowLowActive,
+                scaleFactor, alarmOnScaledValue, null, null, null, null);
+    }
+
+    /** Совместимость: 13-аргументные вызовы (с цветами, без мастер-галочки). */
+    public TagAttributesConfig(Double highPreset, Boolean highActive,
+                               Double lowPreset, Boolean lowActive,
+                               Double highHighPreset, Boolean highHighActive,
+                               Double lowLowPreset, Boolean lowLowActive,
+                               Double scaleFactor, Boolean alarmOnScaledValue,
+                               String highColor, String lowColor, String normalColor) {
+        this(highPreset, highActive, lowPreset, lowActive,
+                highHighPreset, highHighActive, lowLowPreset, lowLowActive,
+                scaleFactor, alarmOnScaledValue, highColor, lowColor, normalColor, null);
+    }
 
     public static TagAttributesConfig parse(String json) {
         if (json == null || json.isBlank()) return EMPTY;
@@ -13100,16 +13195,16 @@ public record TagAttributesConfig(
             @SuppressWarnings("unchecked")
             Map<String, Object> raw = MAPPER.readValue(json, Map.class);
             return new TagAttributesConfig(
-                    getDouble(raw, "highPreset"),
-                    getBoolean(raw, "highActive"),
-                    getDouble(raw, "lowPreset"),
-                    getBoolean(raw, "lowActive"),
-                    getDouble(raw, "highHighPreset"),
-                    getBoolean(raw, "highHighActive"),
-                    getDouble(raw, "lowLowPreset"),
-                    getBoolean(raw, "lowLowActive"),
+                    getDouble(raw, "highPreset"),     getBoolean(raw, "highActive"),
+                    getDouble(raw, "lowPreset"),      getBoolean(raw, "lowActive"),
+                    getDouble(raw, "highHighPreset"), getBoolean(raw, "highHighActive"),
+                    getDouble(raw, "lowLowPreset"),   getBoolean(raw, "lowLowActive"),
                     getDouble(raw, "scaleFactor"),
-                    getBoolean(raw, "alarmOnScaledValue"));
+                    getBoolean(raw, "alarmOnScaledValue"),
+                    getString(raw, "highColor"),
+                    getString(raw, "lowColor"),
+                    getString(raw, "normalColor"),
+                    getBoolean(raw, "alarmEnabled"));
         } catch (Exception e) {
             return EMPTY;
         }
@@ -13129,6 +13224,10 @@ public record TagAttributesConfig(
             putIfNotNull(m, "lowLowActive", lowLowActive);
             putIfNotNull(m, "scaleFactor", scaleFactor);
             putIfNotNull(m, "alarmOnScaledValue", alarmOnScaledValue);
+            putIfNotNull(m, "highColor", highColor);
+            putIfNotNull(m, "lowColor", lowColor);
+            putIfNotNull(m, "normalColor", normalColor);
+            putIfNotNull(m, "alarmEnabled", alarmEnabled);
             return MAPPER.writeValueAsString(m);
         } catch (Exception e) {
             return null;
@@ -13140,8 +13239,9 @@ public record TagAttributesConfig(
                 && lowPreset == null && lowActive == null
                 && highHighPreset == null && highHighActive == null
                 && lowLowPreset == null && lowLowActive == null
-                && scaleFactor == null
-                && alarmOnScaledValue == null;
+                && scaleFactor == null && alarmOnScaledValue == null
+                && highColor == null && lowColor == null && normalColor == null
+                && alarmEnabled == null;
     }
 
     public boolean hasLevelAlarm() {
@@ -13151,18 +13251,25 @@ public record TagAttributesConfig(
                 || lowLowPreset != null || lowLowActive != null;
     }
 
-    public boolean hasScale() {
-        return scaleFactor != null;
+    /** Мастер-галочка: null (легаси) → включено, если есть уставки. */
+    public boolean effectiveAlarmEnabled() {
+        return alarmEnabled != null ? alarmEnabled : hasLevelAlarm();
     }
 
-    public boolean hasBothAlarmAndScale() {
-        return hasLevelAlarm() && hasScale();
-    }
+    public boolean hasScale() { return scaleFactor != null; }
 
-    /** {@code true}/{@code null} = Scale → LevelAlarm (default). */
+    public boolean hasBothAlarmAndScale() { return hasLevelAlarm() && hasScale(); }
+
+    /** true/null = Scale → LevelAlarm (default, EU). */
     public boolean effectiveAlarmOnScaledValue() {
         return alarmOnScaledValue == null || alarmOnScaledValue;
     }
+
+    public String effectiveHighColor()   { return highColor   != null ? highColor   : DEFAULT_HIGH_COLOR; }
+    public String effectiveLowColor()    { return lowColor    != null ? lowColor    : DEFAULT_LOW_COLOR; }
+    public String effectiveNormalColor() { return normalColor != null ? normalColor : DEFAULT_NORMAL_COLOR; }
+    public String effectiveHighHighColor() { return effectiveHighColor(); }
+    public String effectiveLowLowColor()   { return effectiveLowColor(); }
 
     private static Double getDouble(Map<String, Object> m, String k) {
         Object v = m.get(k);
@@ -13175,6 +13282,12 @@ public record TagAttributesConfig(
         Object v = m.get(k);
         if (v instanceof Boolean b) return b;
         if (v instanceof String s) return Boolean.parseBoolean(s);
+        return null;
+    }
+
+    private static String getString(Map<String, Object> m, String k) {
+        Object v = m.get(k);
+        if (v instanceof String s && s.matches("#[0-9a-fA-F]{6}")) return s.toLowerCase();
         return null;
     }
 
@@ -13258,7 +13371,12 @@ public class TagRegistry {
 
     private boolean shouldApplyDefaultValue(String quality) {
         Quality q = Quality.of(quality);
-        return (q.isBad() || q.isUncertain()) && q != Quality.BAD_DISABLED;
+        if (q == Quality.BAD_DISABLED) return false;
+        // Q1: обрыв сервера НЕ маскируется подменой — FORCE_GOOD не должен
+        // делать кружок зелёным, когда OPC DA недоступен.
+        if (q == Quality.BAD_NOT_CONNECTED) return false;
+        if ("Bad_DisconnectedByUser".equals(quality)) return false;
+        return q.isBad() || q.isUncertain();
     }
 
     // ====================================================================
@@ -13445,7 +13563,6 @@ public class TagRegistry {
     // ====================================================================
     public void registerTag(Tag tag) {
         TagValue old = tagValues.get(tag.getId());
-
         TagValue fresh = new TagValue(tag.getName());
         TagValue oldStatus = null;
         if (old != null) {
@@ -13456,17 +13573,20 @@ public class TagRegistry {
         tagValues.put(tag.getId(), fresh);
         tagValuesByName.put(fresh.getName(), fresh);
 
-        // P-E: конфигурация chain-item'ов из Tag.attributes
         configureChain(tag, fresh);
-
-        // P0-22: флаг simulated из конфигурации
         fresh.setSimulatedFlag(Boolean.TRUE.equals(tag.getSimulated()));
 
         if (Boolean.TRUE.equals(tag.getUseDefaultValue())) {
             String statusName = fresh.getName() + STATUS_SUFFIX;
             TagValue statusValue = new TagValue(statusName);
-            if (oldStatus != null) statusValue.copyPrimaryFrom(oldStatus);
-            else statusValue.updatePrimary(Variant.FALSE, "Good", Instant.now(), SubscriptionState.CONNECTED);
+            if (oldStatus != null) {
+                statusValue.copyPrimaryFrom(oldStatus);
+            } else {
+                // ФИКС п.1: стартуем из качества родителя, а не с FALSE
+                boolean parentGood = Quality.of(fresh.getQuality()).isGood();
+                statusValue.updatePrimary(Variant.valueOf(parentGood), "Good",
+                        Instant.now(), SubscriptionState.CONNECTED);
+            }
             tagValuesByName.put(statusName, statusValue);
         }
     }
@@ -13493,7 +13613,9 @@ public class TagRegistry {
     }
 
     private void addAlarmIfPresent(TagAttributesConfig cfg, TagValue tagValue) {
-        if (!cfg.hasLevelAlarm()) return;
+        // Мастер-галочка «Включить аларм»: выключено → chain-item не добавляется,
+        // аларм-атрибуты не вычисляются (уставки сохранены в JSON и не теряются).
+        if (!cfg.effectiveAlarmEnabled() || !cfg.hasLevelAlarm()) return;
         LevelAlarmChainItem item = new LevelAlarmChainItem(null);
         Map<String, Variant> bind = new HashMap<>();
         if (cfg.highPreset() != null)
@@ -13515,6 +13637,7 @@ public class TagRegistry {
         item.setAttributes(bind);
         tagValue.addChainElement(IODirection.INPUT, item);
     }
+
 
     public void unregisterTag(Long tagId) {
         TagValue removed = tagValues.remove(tagId);
@@ -14873,6 +14996,137 @@ public final class UiPollRegistry {
 
 package com.opcproxy.ui.components;
 
+import com.vaadin.flow.component.combobox.ComboBox;
+import com.vaadin.flow.component.html.Span;
+import com.vaadin.flow.component.orderedlayout.FlexComponent;
+import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
+import com.vaadin.flow.data.renderer.ComponentRenderer;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Выбор цвета аларма (мини-ТЗ п.2). Палитра промышленных цветов (ISA-101/EEMUA 191):
+ * значение — hex-строка, пишется в TagAttributesConfig. Превью выбранного цвета —
+ * слева в поле; в выпадающем списке — цветная точка + название.
+ *
+ * <p>Произвольный hex (из CSV/старых конфигов) не теряется: select() добавляет
+ * его в список как есть.
+ */
+public class ColorSelect extends ComboBox<String> {
+
+    private static final Map<String, String> PALETTE = new LinkedHashMap<>();
+    static {
+        PALETTE.put("#b71c1c", "Критический (тёмно-красный)");
+        PALETTE.put("#e53935", "Красный (авария)");
+        PALETTE.put("#fb8c00", "Оранжевый");
+        PALETTE.put("#fdd835", "Жёлтый (предупреждение)");
+        PALETTE.put("#43a047", "Зелёный (норма)");
+        PALETTE.put("#00897b", "Бирюзовый");
+        PALETTE.put("#1e88e5", "Синий (нижняя авария)");
+        PALETTE.put("#0d47a1", "Тёмно-синий");
+        PALETTE.put("#8e24aa", "Фиолетовый");
+        PALETTE.put("#757575", "Серый (нейтральный)");
+    }
+
+    private final Span preview = new Span();
+
+    public ColorSelect(String label) {
+        setLabel(label);
+        setItems(new ArrayList<>(PALETTE.keySet()));
+        setItemLabelGenerator(hex -> PALETTE.getOrDefault(hex, hex));
+        setRenderer(new ComponentRenderer<>(hex -> {
+            HorizontalLayout row = new HorizontalLayout(dot(hex, 12),
+                    new Span(PALETTE.getOrDefault(hex, hex)));
+            row.setPadding(false);
+            row.setSpacing(true);
+            row.setAlignItems(FlexComponent.Alignment.CENTER);
+            return row;
+        }));
+        setClearButtonVisible(true);
+        setWidthFull();
+        preview.getStyle()
+                .set("width", "12px").set("height", "12px")
+                .set("border-radius", "50%").set("display", "inline-block")
+                .set("border", "1px solid var(--lumo-contrast-30pct)")
+                .set("background", "transparent");
+        setPrefixComponent(preview);
+        addValueChangeListener(e ->
+                preview.getStyle().set("background", e.getValue() != null ? e.getValue() : "transparent"));
+    }
+
+    /** Безопасная установка значения: неизвестный hex добавляется в список. */
+    public void select(String hex) {
+        if (hex == null || hex.isBlank()) { clear(); return; }
+        String v = hex.toLowerCase();
+        if (!PALETTE.containsKey(v)) {
+            List<String> items = new ArrayList<>(PALETTE.keySet());
+            items.add(v);
+            setItems(items);
+        }
+        setValue(v);
+    }
+
+    private static Span dot(String hex, int size) {
+        Span s = new Span();
+        s.getStyle().set("background", hex)
+                .set("width", size + "px").set("height", size + "px")
+                .set("border-radius", "50%").set("display", "inline-block")
+                .set("flex-shrink", "0");
+        return s;
+    }
+}
+============================================================
+
+package com.opcproxy.ui.components;
+
+import com.vaadin.flow.component.customfield.CustomField;
+import com.vaadin.flow.dom.Element;
+
+/**
+ * Q7: нативный выбор цвета <input type="color"> (вариант B).
+ * Значение — hex "#rrggbb", пишется в TagAttributesConfig.
+ * Корпоративные дефолты — в TagAttributesConfig.DEFAULT_*_COLOR (Q8, одно место).
+ */
+public class NativeColorField extends CustomField<String> {
+
+    private final Element input = new Element("input");
+
+    public NativeColorField(String label, String defaultHex) {
+        input.setAttribute("type", "color");
+        input.getStyle()
+                .set("width", "100%")
+                .set("height", "var(--lumo-size-m)")
+                .set("padding", "0")
+                .set("border", "1px solid var(--lumo-contrast-30pct)")
+                .set("border-radius", "var(--lumo-border-radius-m)")
+                .set("background", "transparent")
+                .set("cursor", "pointer");
+        getElement().appendChild(input);
+        setLabel(label);
+        setWidthFull();
+        // синхронизация value из браузера по событию change
+        input.addPropertyChangeListener("value", "change", e -> updateValue());
+        setValue(defaultHex);
+    }
+
+    @Override
+    protected String generateModelValue() {
+        String v = input.getProperty("value");
+        return v != null ? v.toLowerCase() : null;
+    }
+
+    @Override
+    protected void setPresentationValue(String value) {
+        input.setProperty("value", value != null ? value : "#000000");
+    }
+}
+============================================================
+
+package com.opcproxy.ui.components;
+
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.checkbox.Checkbox;
@@ -15995,14 +16249,23 @@ public class TagService {
     /** ТЗ §11.3.6: сохранение + событие для немедленного wakeUp поллера. */
     @Transactional
     public Tag save(Tag tag) {
+        // Имитация, Default и Алармы — независимые настройки, сохраняются вместе.
+        // Единственные инварианты: имитация только у DA; CALC-переменные только у CALC.
         if (Boolean.TRUE.equals(tag.getSimulated())) {
             tag.setSourceType(SourceType.DA);
-            tag.setUseDefaultValue(false);
-            tag.setDefaultValue(null);
-            tag.setDefaultQualityMode(DefaultQualityMode.KEEP_ORIGINAL);
             tag.setCalcVariables(null);
         } else {
             tag.setSimulationConfig(null);
+        }
+        if (tag.getSourceType() != SourceType.DA) {
+            // Default/Алармы runtime работают только для DA
+            tag.setUseDefaultValue(false);
+            tag.setDefaultValue(null);
+            tag.setDefaultQualityMode(DefaultQualityMode.KEEP_ORIGINAL);
+            tag.setAttributes(null);
+        }
+        if (tag.getSourceType() != SourceType.CALC) {
+            tag.setCalcVariables(null);
         }
         Tag saved = tagRepository.save(tag);
         eventPublisher.publishEvent(new com.opcproxy.opcda.async.TagConfigChangedEvent(
@@ -16010,6 +16273,7 @@ public class TagService {
                 saved.getConnection() != null ? saved.getConnection().getId() : null));
         return saved;
     }
+
     /** Массовое сохранение (копирование сервера, автоимпорт — Этапы 3/6):
      *  ОДНА транзакция + ОДНО событие на подключение — без шторма wakeUp (Q-18). */
     @Transactional
@@ -19326,6 +19590,9 @@ public class ConnectionsDialog extends Dialog {
     private final TextArea descriptionArea = new TextArea("Description");
     private final Button testButton = new Button("Test Connection");
 
+    private final Checkbox simulateWhenOfflineCheckbox =
+            new Checkbox("Имитация при недоступном сервере");
+
     private final Binder<OpcDaConnection> binder = new Binder<>(OpcDaConnection.class);
     private OpcDaConnection currentConnection;
 
@@ -19439,6 +19706,9 @@ public class ConnectionsDialog extends Dialog {
         reconnectIntervalField.setStep(1000);
         descriptionArea.setMaxLength(500);
 
+        simulateWhenOfflineCheckbox.setHelperText(
+                "Если включено — теги с имитацией продолжают передавать данные, " +
+                        "когда OPC DA сервер недоступен. Если выключено — гаснут в Bad_NotConnected.");
         autoNameCheckbox.addValueChangeListener(e -> updateAutoName());
         hostField.addBlurListener(e -> {
             maybeResolveDomain();
@@ -19668,6 +19938,9 @@ public class ConnectionsDialog extends Dialog {
         binder.bind(reconnectIntervalField, OpcDaConnection::getReconnectIntervalMs,
                 OpcDaConnection::setReconnectIntervalMs);
         binder.bind(enabledCheckbox, OpcDaConnection::getEnabled, OpcDaConnection::setEnabled);
+        binder.bind(simulateWhenOfflineCheckbox,
+                OpcDaConnection::getSimulateWhenOffline,
+                OpcDaConnection::setSimulateWhenOffline);
         binder.bind(descriptionArea, OpcDaConnection::getDescription, OpcDaConnection::setDescription);
     }
 
@@ -19712,7 +19985,7 @@ public class ConnectionsDialog extends Dialog {
         // ... в layout.add(...) вместо прежних rowIds, mismatchWarning:
         layout.add(nameField, autoNameCheckbox, rowHost, hostDomainHint,
                 detectedServersBox, checkIdsCheckbox, rowIds, mismatchWarning, rowUser,
-                rowMode, enabledCheckbox, descriptionArea);
+                rowMode, enabledCheckbox, simulateWhenOfflineCheckbox, descriptionArea);
 
         testButton.addThemeVariants(ButtonVariant.LUMO_CONTRAST);
         testButton.addClickListener(e -> testConnection());
@@ -20995,6 +21268,7 @@ import com.opcproxy.simulation.SimulationConfig;
 import com.opcproxy.tags.TagAttributesConfig;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.tags.TagValueSnapshot;
+import com.opcproxy.tags.chain.item.LevelAlarmChainItem;
 import com.opcproxy.ui.UiPollRegistry;
 import com.opcproxy.ui.services.*;
 import com.vaadin.flow.component.AttachEvent;
@@ -21536,8 +21810,7 @@ public class MasterDetailView extends VerticalLayout {
     }
 
     private String detailRowClass(Tag tag) {
-        if (hasActiveAlarm(tag)) return "row-alarm"; // <-- Добавьте этот класс в styles.css (например, background: rgba(255,0,0,0.15))
-
+        if (alarmEnabledOf(tag) && hasActiveAlarm(tag)) return "row-alarm";
         String q = qualityOf(tag);
         if (q.startsWith("Bad")) return "row-error";
         if (q.startsWith("Uncertain")) return "row-warning";
@@ -21552,40 +21825,7 @@ public class MasterDetailView extends VerticalLayout {
         detailGrid.addColumn(tag -> tag.getDataType() != null ? tag.getDataType().name() : "—").setHeader("Type").setFlexGrow(1).setResizable(true);
         detailGrid.addComponentColumn(this::tagValueSpan).setHeader("Value").setFlexGrow(1);
         detailGrid.addComponentColumn(this::qualityBadge).setHeader("Quality").setFlexGrow(1);
-        detailGrid.addComponentColumn(tag -> {
-            HorizontalLayout icons = new HorizontalLayout();
-            icons.setSpacing(false);
-            icons.setPadding(false);
-            icons.getStyle().set("gap", "2px");
-
-            if (Boolean.TRUE.equals(tag.getSimulated())) {
-                Span simIcon = new Span("🔵");
-                simIcon.getElement().setProperty("title", "Симуляция: " + SimulationConfig.parse(tag.getSimulationConfig()).mode().name());
-                icons.add(simIcon);
-            }
-
-            if (hasActiveAlarm(tag)) {
-                Span alarmIcon = new Span("🔔");
-                alarmIcon.getElement().setProperty("title", "Сработал аларм (High/Low)");
-                icons.add(alarmIcon);
-            }
-
-            String quality = qualityOf(tag);
-            if (Boolean.TRUE.equals(tag.getUseDefaultValue())) {
-                var stv = tagRegistry.getTagValueByName(tag.getName() + TagRegistry.STATUS_SUFFIX).orElse(null);
-                boolean isGood = stv != null && Boolean.TRUE.equals(stv.getValue());
-                Span defIcon = new Span(isGood ? "🟢" : "🔴");
-                defIcon.getElement().setProperty("title", "Default Status: " + (isGood ? "Good" : "Bad/Substituted"));
-                icons.add(defIcon);
-            } else {
-                Span qIcon = new Span(quality.startsWith("Good") ? "🟢" : "🔴");
-                qIcon.getElement().setProperty("title", "Quality: " + quality);
-                icons.add(qIcon);
-            }
-
-            if (icons.getComponentCount() == 0) return new Span("—");
-            return icons;
-        }).setHeader("Status").setFlexGrow(0).setWidth("90px");
+        detailGrid.addComponentColumn(this::statusIcons).setHeader("Status").setFlexGrow(0).setWidth("110px");
         detailGrid.setPartNameGenerator(this::detailRowClass);
         detailGrid.setSelectionMode(Grid.SelectionMode.SINGLE);
 
@@ -21625,6 +21865,103 @@ public class MasterDetailView extends VerticalLayout {
         // Снимаем выделение с таблицы тегов, чтобы пользователь не путался
         detailGrid.deselectAll();
         selectedDetailTag = null;
+    }
+
+    /** MINI-ТЗ п.2: у тега настроены уставки? */
+    private boolean hasAlarmConfig(Tag tag) {
+        return TagAttributesConfig.parse(tag.getAttributes()).hasLevelAlarm();
+    }
+
+    private static boolean boolAttr(Map<String, Variant> attrs, String key) {
+        Variant v = attrs != null ? attrs.get(key) : null;
+        return v != null && v.asBoolean(false);
+    }
+
+    /** Цвет колокольчика: активная уставка → её цвет; иначе — цвет «нормы».
+     *  Приоритет: HH > High > Low > LL (Q4). */
+    private String alarmBellColor(Tag tag) {
+        TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
+        var tv = tagRegistry.getTagValue(tag.getId()).orElse(null);
+        if (tv == null) return cfg.effectiveNormalColor();
+        Map<String, Variant> a = tv.getAttributes();
+        if (boolAttr(a, LevelAlarmChainItem.HIGHHIGH_ALARM)) return cfg.effectiveHighHighColor();
+        if (boolAttr(a, LevelAlarmChainItem.HIGH_ALARM))     return cfg.effectiveHighColor();
+        if (boolAttr(a, LevelAlarmChainItem.LOW_ALARM))      return cfg.effectiveLowColor();
+        if (boolAttr(a, LevelAlarmChainItem.LOWLOW_ALARM))   return cfg.effectiveLowLowColor();
+        return cfg.effectiveNormalColor();
+    }
+
+    private String alarmTitle(Tag tag) {
+        var tv = tagRegistry.getTagValue(tag.getId()).orElse(null);
+        if (tv == null) return "Аларм: нет данных";
+        Map<String, Variant> a = tv.getAttributes();
+        StringBuilder sb = new StringBuilder();
+        if (boolAttr(a, LevelAlarmChainItem.HIGHHIGH_ALARM)) sb.append("HIGH-HIGH ");
+        if (boolAttr(a, LevelAlarmChainItem.HIGH_ALARM))     sb.append("HIGH ");
+        if (boolAttr(a, LevelAlarmChainItem.LOW_ALARM))      sb.append("LOW ");
+        if (boolAttr(a, LevelAlarmChainItem.LOWLOW_ALARM))   sb.append("LOW-LOW ");
+        return sb.isEmpty() ? "Аларм: норма" : "Аларм активен: " + sb.toString().trim();
+    }
+
+    /**
+     * MINI-ТЗ п.1 + п.2. Состав колонки Status:
+     *  - SIM-чип (не кружок) — если simulated;
+     *  - колокольчик — если настроены уставки, цвет = alarmBellColor();
+     *  - кружок — ТОЛЬКО если useDefaultValue=true; цвет = качество ЦЕЛЕВОГО тега
+     *    (Good → зелёный, иначе → красный). Без галочки кружка НЕТ.
+     * Emoji 🟢/🔴/🔔 не использованы: они не перекрашиваются CSS — берём SVG-иконки.
+     */
+    /** Один тег = один режим = один индикатор (взаимоисключение). */
+    /**
+     * Индикаторы НЕЗАВИСИМЫ и складываются: у тега может быть 0–3 иконки.
+     *  SIM  — simulated=true (флаг конфигурации, всегда);
+     *  ●    — useDefaultValue=true; цвет = эффективное качество целевого тега
+     *         (Good→зелёный; сервер «в отвале»→красный, FORCE_GOOD его не маскирует);
+     *  🔔   — уставки заданы И аларм активен; цвет сработавшей уставки (HH>High>Low>LL).
+     */
+    private HorizontalLayout statusIcons(Tag tag) {
+        HorizontalLayout icons = new HorizontalLayout();
+        icons.setSpacing(false);
+        icons.setPadding(false);
+        icons.getStyle().set("gap", "4px");
+        icons.setAlignItems(FlexComponent.Alignment.CENTER);
+
+        if (Boolean.TRUE.equals(tag.getSimulated())) {
+            Span sim = new Span("SIM");
+            sim.getStyle()
+                    .set("font-size", "var(--lumo-font-size-xxs)").set("font-weight", "700")
+                    .set("color", "#1e88e5").set("border", "1px solid #1e88e5")
+                    .set("border-radius", "4px").set("padding", "0 4px").set("line-height", "14px");
+            sim.getElement().setProperty("title",
+                    "Имитация: " + SimulationConfig.parse(tag.getSimulationConfig()).mode().name()
+                            + " | реальный DA: " + underlyingQualityOf(tag.getId()));
+            icons.add(sim);
+        }
+
+        if (Boolean.TRUE.equals(tag.getUseDefaultValue())) {
+            String q = qualityOf(tag);
+            boolean good = Quality.of(q).isGood();
+            Icon dot = VaadinIcon.CIRCLE.create();
+            dot.setSize("10px");
+            dot.setColor(good ? "var(--lumo-success-color)" : "var(--lumo-error-color)");
+            dot.getElement().setProperty("title", good
+                    ? "Default: качество Good"
+                    : "Default: качество " + q + " (подстановка/недоступен)");
+            icons.add(dot);
+        }
+
+        // Колокольчик: включён аларм → виден ВСЕГДА.
+        // Норма → цвет нормального режима; отклонение → цвет сработавшей уставки.
+        if (alarmEnabledOf(tag)) {
+            Icon bell = VaadinIcon.BELL.create();
+            bell.setSize("14px");
+            bell.setColor(alarmBellColor(tag));   // inactive → effectiveNormalColor()
+            bell.getElement().setProperty("title", alarmTitle(tag));
+            icons.add(bell);
+        }
+
+        if (icons.getComponentCount() == 0) icons.add(new Span("—"));
+        return icons;
     }
     private Span statusIndicator(Tag tag) {
         Span icon = new Span();
@@ -21721,7 +22058,7 @@ public class MasterDetailView extends VerticalLayout {
 
         // --- СЕКЦИЯ 4: Алармы (НОВОЕ) ---
         TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
-        if (cfg.hasLevelAlarm()) {
+        if (cfg.effectiveAlarmEnabled() || cfg.hasLevelAlarm()) {
             FormLayout alarmForm = new FormLayout();
             alarmForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 2));
 
@@ -21762,27 +22099,23 @@ public class MasterDetailView extends VerticalLayout {
         if (selectedDetailTag == null) return;
         var tv = tagRegistry.getTagValue(selectedDetailTag.getId()).orElse(null);
 
-        // Обновляем значение и качество
         if (detailValueSpan != null) {
-            String valStr = tv != null && tv.getValue() != null ? String.valueOf(tv.getValue()) : "—";
-            detailValueSpan.setText(valStr);
+            detailValueSpan.setText(tv != null && tv.getValue() != null ? String.valueOf(tv.getValue()) : "—");
         }
         if (detailStatusSpan != null && tv != null) {
             detailStatusSpan.setText(tv.getQuality());
             detailStatusSpan.getStyle().set("color", colorForQuality(tv.getQuality()));
         }
-
-        // Обновляем аларм
-        if (detailAlarmSpan != null && tv != null) {
-            boolean highAlarm = tv.getAttributes().getOrDefault("org.openscada.da.level.high.alarm", Variant.FALSE).asBoolean();
-            boolean lowAlarm = tv.getAttributes().getOrDefault("org.openscada.da.level.low.alarm", Variant.FALSE).asBoolean();
-
-            if (highAlarm || lowAlarm) {
-                detailAlarmSpan.setText("🔔 СРАБОТАЛ (" + (highAlarm ? "HIGH" : "") + (lowAlarm ? "LOW" : "") + ")");
-                detailAlarmSpan.getStyle().set("color", "var(--lumo-error-color)");
-            } else {
-                detailAlarmSpan.setText("🟢 НОРМА");
-                detailAlarmSpan.getStyle().set("color", "var(--lumo-success-color)");
+        if (detailAlarmSpan != null) {
+            if (!alarmEnabledOf(selectedDetailTag)) {
+                detailAlarmSpan.setText("Аларм выключен");
+                detailAlarmSpan.getStyle().set("color", "var(--lumo-secondary-text-color)");
+            } else if (tv != null) {
+                boolean active = hasActiveAlarm(selectedDetailTag);
+                detailAlarmSpan.setText(active
+                        ? "🔔 СРАБОТАЛ — " + alarmTitle(selectedDetailTag)
+                        : "Норма");
+                detailAlarmSpan.getStyle().set("color", alarmBellColor(selectedDetailTag));
             }
         }
     }
@@ -21963,8 +22296,16 @@ public class MasterDetailView extends VerticalLayout {
         return h;
     }
 
-    private int qualitySignature() { return currentTags().stream().mapToInt(t -> Objects.hash(t.getId(), qualityOf(t))).reduce(0, Integer::sum); }
-
+    private int qualitySignature() {
+        return currentTags().stream().mapToInt(t -> Objects.hash(
+                t.getId(),
+                qualityOf(t),
+                Boolean.TRUE.equals(t.getUseDefaultValue()),
+                Boolean.TRUE.equals(t.getSimulated()),
+                alarmEnabledOf(t),
+                alarmEnabledOf(t) ? alarmBellColor(t) : null
+        )).reduce(0, Integer::sum);
+    }
     @Override
     protected void onAttach(AttachEvent event) {
         super.onAttach(event);
@@ -21998,6 +22339,10 @@ public class MasterDetailView extends VerticalLayout {
         if (tagConfigUnsubscribe != null) { tagConfigUnsubscribe.run(); tagConfigUnsubscribe = null; }
         UiPollRegistry.release(event.getUI());
         super.onDetach(event);
+    }
+    /** Мастер-галочка «Включить аларм» (легаси с уставками → включено). */
+    private boolean alarmEnabledOf(Tag tag) {
+        return TagAttributesConfig.parse(tag.getAttributes()).effectiveAlarmEnabled();
     }
 }
 ============================================================
@@ -23202,18 +23547,16 @@ import com.opcproxy.simulation.SimulationConfig;
 import com.opcproxy.simulation.SimulationMode;
 import com.opcproxy.simulation.SimulationQualityMode;
 import com.opcproxy.tags.TagAttributesConfig;
+import com.opcproxy.ui.components.NativeColorField;
 import com.opcproxy.ui.components.UiFormUtils;
 import com.opcproxy.ui.dto.HierarchyNodeDto;
 import com.opcproxy.ui.services.HierarchyService;
 import com.opcproxy.ui.services.TagService;
-import com.vaadin.flow.component.ModalityMode;
 import com.vaadin.flow.component.button.Button;
-import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.checkbox.Checkbox;
 import com.vaadin.flow.component.combobox.ComboBox;
 import com.vaadin.flow.component.confirmdialog.ConfirmDialog;
 import com.vaadin.flow.component.datetimepicker.DateTimePicker;
-import com.vaadin.flow.component.dialog.Dialog;
 import com.vaadin.flow.component.html.H4;
 import com.vaadin.flow.component.icon.Icon;
 import com.vaadin.flow.component.icon.VaadinIcon;
@@ -23236,8 +23579,17 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
 
+/**
+ * Диалог тега. Аларм / Default / Имитация — НЕЗАВИСИМЫЕ настройки DA-тега.
+ *
+ * <p>Вкладка «Алармы»: мастер-галочка «Включить аларм».
+ * Включена → колокольчик в таблице виден ВСЕГДА: цвет нормы в норме,
+ * цвет сработавшей уставки при отклонении. Выключена → уставки сохранены
+ * (не теряются), но не вычисляются и колокольчик скрыт.
+ */
 @Slf4j
-public class TagDialog extends VerticalLayout{
+public class TagDialog extends VerticalLayout {
+
     private final TagService tagService;
     private final OpcDaConnectionRepository connectionRepository;
     private final CalcDependencyValidator calcValidator;
@@ -23245,30 +23597,38 @@ public class TagDialog extends VerticalLayout{
     private final IntervalProfileRepository profileRepository;
     private final HierarchyService hierarchyService;
     private Runnable onCancelCallback;
+
+    private boolean populating = false;
+
     private HorizontalLayout defaultValueContainer;
-
-    // Для Boolean Default
-    private final ComboBox<Boolean> defaultBoolBox = new ComboBox<>("Значение по умолчанию");
-    // Для Boolean Simulation
-    private final ComboBox<Boolean> simulationBoolBox = new ComboBox<>("Значение (CONSTANT)");
-    // Для Boolean Alarms
-    private final ComboBox<String> alarmBoolBox = new ComboBox<>("Срабатывание аларма");
-    // Контейнеры для группировки, чтобы скрывать/показывать блоками
-    private HorizontalLayout alarmNumericContainer;
+    private VerticalLayout alarmNumericContainer;
     private HorizontalLayout alarmBooleanContainer;
+    private HorizontalLayout alarmSharedRow;
 
-    // P-E: attributes chain (alarm/scale)
+    private final ComboBox<Boolean> defaultBoolBox = new ComboBox<>("Значение при Bad/Uncertain");
+    private final ComboBox<Boolean> simulationBoolBox = new ComboBox<>("Значение (CONSTANT)");
+    private final ComboBox<String> alarmBoolBox = new ComboBox<>("Срабатывание аларма");
+
+    // ---- Алармы: мастер-галочка + уставки + цвета ----
+    private final Checkbox alarmEnabledCheckbox = new Checkbox("Включить аларм");
     private final NumberField highPresetField = new NumberField("High preset");
     private final Checkbox highActiveCheckbox = new Checkbox("High active");
     private final NumberField lowPresetField = new NumberField("Low preset");
     private final Checkbox lowActiveCheckbox = new Checkbox("Low active");
     private final NumberField scaleFactorField = new NumberField("Scale factor");
+    private final Checkbox alarmOnScaledValueCheckbox =
+            new Checkbox("Алармы на масштабированном значении (EU)");
+    private final NativeColorField highColorField =
+            new NativeColorField("Цвет High", TagAttributesConfig.DEFAULT_HIGH_COLOR);
+    private final NativeColorField lowColorField =
+            new NativeColorField("Цвет Low", TagAttributesConfig.DEFAULT_LOW_COLOR);
+    private final NativeColorField normalColorField =
+            new NativeColorField("Цвет нормы", TagAttributesConfig.DEFAULT_NORMAL_COLOR);
 
     private final TextField nameField = new TextField("Tag Name");
     private final ComboBox<SourceType> sourceTypeBox = new ComboBox<>("Source Type");
     private final ComboBox<OpcDaConnection> connectionBox = new ComboBox<>("Connection");
     private final ComboBox<HierarchyNodeDto> hierarchyNodeBox = new ComboBox<>("Папка иерархии");
-    private final Checkbox alarmOnScaledValueCheckbox = new Checkbox("Алармы на масштабированном значении (EU)");
     private final TextField sourceItemIdField = new TextField("Source ItemID");
     private final TextArea expressionArea = new TextArea("Expression (SpEL)");
     private final ComboBox<DataType> dataTypeBox = new ComboBox<>("Data Type");
@@ -23277,25 +23637,29 @@ public class TagDialog extends VerticalLayout{
     private final IntegerField uaSamplingIntervalField = new IntegerField("UA Sampling (ms)");
     private final Checkbox enabledCheckbox = new Checkbox("Enabled");
     private final Checkbox publishMqttCheckbox = new Checkbox("Publish to MQTT");
-    private final Checkbox useDefaultValueCheckbox = new Checkbox("Значение по умолчанию при Bad/Uncertain");
-    private final ComboBox<DefaultQualityMode> defaultQualityModeBox = new ComboBox<>("Режим качества");
+    private final Checkbox useDefaultValueCheckbox =
+            new Checkbox("Значение по умолчанию при Bad/Uncertain");
+    private final ComboBox<DefaultQualityMode> defaultQualityModeBox =
+            new ComboBox<>("Режим качества");
     private final TextArea calcVariablesArea = new TextArea("Переменные CALC (JSON)");
     private final NumberField mqttDeadbandField = new NumberField("MQTT Deadband");
     private final TextArea descriptionArea = new TextArea("Description");
     private final ComboBox<IntervalProfile> profileBox = new ComboBox<>("UA Interval Profile");
 
-    // P0-22
     private final Checkbox simulatedCheckbox = new Checkbox("Имитация значения");
     private final ComboBox<SimulationMode> simulationModeBox = new ComboBox<>("Режим симуляции");
     private final TextField simulationValueField = new TextField("Значение (CONSTANT)");
     private final NumberField simulationMinField = new NumberField("Min (RANDOM / RAMP)");
     private final NumberField simulationMaxField = new NumberField("Max (RANDOM / RAMP)");
     private final IntegerField simulationPeriodField = new IntegerField("Период, мс");
-    private final ComboBox<SimulationQualityMode> simulationQualityModeBox = new ComboBox<>("Режим качества");
+    private final IntegerField simulationProbabilityField =
+            new IntegerField("Вероятность true, %");
+    private final ComboBox<SimulationQualityMode> simulationQualityModeBox =
+            new ComboBox<>("Режим качества");
 
-    // P0-21: mqttTopicOverride через иерархию
     private final TextField mqttTopicOverrideField = new TextField("MQTT topic override");
-    private final ComboBox<HierarchyNodeDto> mqttHierarchyBox = new ComboBox<>("Иерархия для топика");
+    private final ComboBox<HierarchyNodeDto> mqttHierarchyBox =
+            new ComboBox<>("Иерархия для топика");
 
     private final Tabs tabs = new Tabs();
     private Tab tabBasic, tabSource, tabType, tabUa, tabMqtt, tabDefault, tabAlarm, tabSimulation;
@@ -23307,42 +23671,36 @@ public class TagDialog extends VerticalLayout{
     private final Binder<Tag> binder = new Binder<>(Tag.class);
     private Tag currentTag;
 
-    public TagDialog(TagService tagService,
-                     OpcDaConnectionRepository connectionRepository,
-                     Runnable onSaveCallback,
-                     IntervalProfileRepository profileRepository,
+    public TagDialog(TagService tagService, OpcDaConnectionRepository connectionRepository,
+                     Runnable onSaveCallback, IntervalProfileRepository profileRepository,
                      HierarchyService hierarchyService) {
         this(tagService, connectionRepository, null, onSaveCallback, profileRepository, hierarchyService);
     }
 
-    public TagDialog(TagService tagService,
-                     OpcDaConnectionRepository connectionRepository,
-                     CalcDependencyValidator calcValidator,
-                     Runnable onSaveCallback,
-                     IntervalProfileRepository profileRepository,
-                     HierarchyService hierarchyService) {
+    public TagDialog(TagService tagService, OpcDaConnectionRepository connectionRepository,
+                     CalcDependencyValidator calcValidator, Runnable onSaveCallback,
+                     IntervalProfileRepository profileRepository, HierarchyService hierarchyService) {
         this.tagService = tagService;
         this.connectionRepository = connectionRepository;
         this.calcValidator = calcValidator;
         this.onSaveCallback = onSaveCallback;
         this.profileRepository = profileRepository;
         this.hierarchyService = hierarchyService;
-
         setPadding(true);
         setSpacing(true);
         setSizeFull();
-        getStyle().set("overflow-y", "auto"); // Если контента много, появится скролл
-
+        getStyle().set("overflow-y", "auto");
         configureFields();
         configureBinder();
         buildLayout();
-        setSizeFull();
     }
+
     public void setOnCancelCallback(Runnable onCancelCallback) {
         this.onCancelCallback = onCancelCallback;
     }
+
+    // ============================ поля ============================
     private void configureFields() {
-        // Основное
         UiFormUtils.setupTextField(nameField, "Tag Name", null, false);
         nameField.setRequired(true);
 
@@ -23350,15 +23708,16 @@ public class TagDialog extends VerticalLayout{
         sourceTypeBox.setItems(SourceType.DA, SourceType.CALC);
         sourceTypeBox.setRequired(true);
         sourceTypeBox.addValueChangeListener(e -> {
+            if (populating) return;
             if (Boolean.TRUE.equals(simulatedCheckbox.getValue()) && e.getValue() == SourceType.CALC) {
                 sourceTypeBox.setValue(SourceType.DA);
                 Notification.show("Имитация доступна только для DA тегов", 3000, Notification.Position.MIDDLE);
                 return;
             }
             updateFieldVisibility(e.getValue());
+            applySimulatedState(Boolean.TRUE.equals(simulatedCheckbox.getValue()));
         });
 
-        // Источник
         UiFormUtils.setupComboBox(connectionBox, "Connection", null);
         connectionBox.setItems(connectionRepository.findAll());
         connectionBox.setItemLabelGenerator(OpcDaConnection::getName);
@@ -23368,15 +23727,17 @@ public class TagDialog extends VerticalLayout{
         expressionArea.setPlaceholder("#Tank1_Level > 80 ? 'HIGH' : 'OK'");
         expressionArea.setMinHeight("90px");
 
-        // Иерархия
         UiFormUtils.setupComboBox(hierarchyNodeBox, "Папка иерархии", null);
         hierarchyNodeBox.setItems(hierarchyService.findAllDtos());
         hierarchyNodeBox.setItemLabelGenerator(HierarchyNodeDto::path);
 
-        // Тип и опрос
         UiFormUtils.setupComboBox(dataTypeBox, "Data Type", null);
         dataTypeBox.setItems(DataType.values());
         dataTypeBox.setItemLabelGenerator(Enum::name);
+        dataTypeBox.addValueChangeListener(e -> {
+            if (populating) return;
+            onDataTypeChanged();
+        });
 
         UiFormUtils.setupComboBox(readModeBox, "Read Mode", null);
         readModeBox.setItems(ReadMode.values());
@@ -23392,96 +23753,119 @@ public class TagDialog extends VerticalLayout{
         uaSamplingIntervalField.setStep(100);
         uaSamplingIntervalField.setPlaceholder("По умолчанию");
 
-        // MQTT
         UiFormUtils.setupCheckbox(publishMqttCheckbox, "Publish to MQTT", null);
         UiFormUtils.setupNumberField(mqttDeadbandField, "MQTT Deadband", null, false);
         mqttDeadbandField.setMin(0.0);
-        mqttDeadbandField.setStep(0.01);
-
-        // Скрываем поле, если тип данных STRING или PublishMqtt выключен
-        Runnable updateMqttDeadbandVisibility = () -> {
-            boolean isNumeric = dataTypeBox.getValue() != null && dataTypeBox.getValue() != DataType.STRING
-                    && dataTypeBox.getValue() != DataType.BOOLEAN;
-            boolean isPublish = Boolean.TRUE.equals(publishMqttCheckbox.getValue());
-            mqttDeadbandField.setVisible(isNumeric && isPublish);
-        };
-        publishMqttCheckbox.addValueChangeListener(e -> updateMqttDeadbandVisibility.run());
-        dataTypeBox.addValueChangeListener(e -> updateMqttDeadbandVisibility.run());
+        publishMqttCheckbox.addValueChangeListener(e -> {
+            if (populating) return;
+            updateMqttDeadband();
+        });
 
         UiFormUtils.setupTextField(mqttTopicOverrideField, "MQTT topic override", null, false);
         UiFormUtils.setupComboBox(mqttHierarchyBox, "Иерархия для топика", null);
         mqttHierarchyBox.setItems(hierarchyService.findAllDtos());
         mqttHierarchyBox.setItemLabelGenerator(HierarchyNodeDto::path);
         mqttHierarchyBox.addValueChangeListener(e -> {
-            if (e.getValue() == null) return;
+            if (populating || e.getValue() == null) return;
             if (!Boolean.TRUE.equals(publishMqttCheckbox.getValue())) return;
-
-            String currentTopic = mqttTopicOverrideField.getValue();
-            boolean isAutoGen = currentTag == null || Boolean.TRUE.equals(currentTag.getMqttTopicAutoGenerated());
-
-            if (currentTopic == null || currentTopic.isBlank() || isAutoGen) {
+            String cur = mqttTopicOverrideField.getValue();
+            boolean auto = currentTag == null || Boolean.TRUE.equals(currentTag.getMqttTopicAutoGenerated());
+            if (cur == null || cur.isBlank() || auto) {
                 fillTopicFromHierarchy();
-                if (currentTag != null) currentTag.setMqttTopicAutoGenerated(true);
-            } else if (!currentTopic.isBlank() && !isAutoGen) {
-                ConfirmDialog confirm = new ConfirmDialog();
-                confirm.setHeader("Заменить MQTT топик?");
-                confirm.setText("Топик уже заполнен вручную. Заменить его?");
-                confirm.setConfirmText("Заменить");
-                confirm.setCancelText("Оставить");
-                confirm.addConfirmListener(ev -> fillTopicFromHierarchy());
-                confirm.open();
+            } else {
+                ConfirmDialog c = new ConfirmDialog();
+                c.setHeader("Заменить MQTT топик?");
+                c.setText("Топик уже заполнен вручную. Заменить его?");
+                c.setConfirmText("Заменить");
+                c.setCancelText("Оставить");
+                c.setCancelable(true);
+                c.addConfirmListener(ev -> fillTopicFromHierarchy());
+                c.open();
             }
         });
 
-
-        // Default
         UiFormUtils.setupCheckbox(useDefaultValueCheckbox, "Значение по умолчанию при Bad/Uncertain", null);
+        useDefaultValueCheckbox.addValueChangeListener(e -> {
+            if (populating) return;
+            updateDefaultVisibility();
+        });
         UiFormUtils.setupComboBox(defaultQualityModeBox, "Режим качества", null);
         defaultQualityModeBox.setItems(DefaultQualityMode.values());
         defaultQualityModeBox.setItemLabelGenerator(Enum::name);
 
-        // Описание
+        defaultBoolBox.setItems(true, false);
+        defaultBoolBox.setItemLabelGenerator(b -> b ? "True" : "False");
+        defaultBoolBox.setWidthFull();
+        defaultBoolBox.setClearButtonVisible(true);
+        defaultBoolBox.addValueChangeListener(e -> {
+            if (populating || currentTag == null) return;
+            currentTag.setDefaultValue(e.getValue() != null ? String.valueOf(e.getValue()) : null);
+        });
+
         UiFormUtils.setupTextArea(descriptionArea, "Description", null, false);
         descriptionArea.setMinHeight("70px");
 
-        // Алармы и Масштаб
+        // ---------- Алармы ----------
+        UiFormUtils.setupCheckbox(alarmEnabledCheckbox, "Включить аларм",
+                "Колокольчик в таблице: цвет нормы — значение в норме, "
+                        + "цвет уставки — при отклонении. Выключено — колокольчик скрыт, "
+                        + "уставки сохраняются и не вычисляются.");
+        alarmEnabledCheckbox.addValueChangeListener(e -> {
+            if (populating) return;
+            updateAlarmContainers();
+        });
+
         UiFormUtils.setupNumberField(highPresetField, "High preset", null, false);
         UiFormUtils.setupCheckbox(highActiveCheckbox, "High active", null);
         UiFormUtils.setupNumberField(lowPresetField, "Low preset", null, false);
         UiFormUtils.setupCheckbox(lowActiveCheckbox, "Low active", null);
         UiFormUtils.setupNumberField(scaleFactorField, "Scale factor", null, false);
         UiFormUtils.setupCheckbox(alarmOnScaledValueCheckbox, "Алармы на масштабированном значении", null);
-
-        // Default Boolean
-        defaultBoolBox.setItems(true, false);
-        defaultBoolBox.setItemLabelGenerator(b -> b ? "True" : "False");
-        defaultBoolBox.setWidthFull();
-        defaultBoolBox.setClearButtonVisible(true);
-
-        simulationBoolBox.setItems(true, false);
-        simulationBoolBox.setItemLabelGenerator(b -> b ? "True" : "False");
-        simulationBoolBox.setWidthFull();
-
         alarmBoolBox.setItems("Сработать при TRUE", "Сработать при FALSE");
         alarmBoolBox.setWidthFull();
+        alarmBoolBox.setClearButtonVisible(true);
 
-        // Слушатель Data Type
-        dataTypeBox.addValueChangeListener(e -> updateFieldsForDataType(e.getValue()));
+        Runnable refreshAlarmOrderState = () -> {
+            if (populating) return;
+            updateAlarmContainers();
+        };
+        highPresetField.addValueChangeListener(e -> refreshAlarmOrderState.run());
+        lowPresetField.addValueChangeListener(e -> refreshAlarmOrderState.run());
+        alarmBoolBox.addValueChangeListener(e -> refreshAlarmOrderState.run());
+        scaleFactorField.addValueChangeListener(e -> refreshAlarmOrderState.run());
 
-        // Симуляция
+        // ---------- Имитация ----------
         UiFormUtils.setupCheckbox(simulatedCheckbox, "Имитация значения",
-                "Значение подменяется симулятором. DA-опрос продолжается.");
-        simulatedCheckbox.addValueChangeListener(e -> applySimulatedState(e.getValue()));
+                "Значение подменяется симулятором. DA-опрос продолжается (underlying).");
+        simulatedCheckbox.addValueChangeListener(e -> {
+            if (populating) return;
+            applySimulatedState(Boolean.TRUE.equals(e.getValue()));
+        });
 
         UiFormUtils.setupComboBox(simulationModeBox, "Режим симуляции", null);
         simulationModeBox.setItems(SimulationMode.values());
         simulationModeBox.setItemLabelGenerator(Enum::name);
-        simulationModeBox.addValueChangeListener(e -> updateSimulationFieldVisibility());
+        simulationModeBox.addValueChangeListener(e -> {
+            if (populating) return;
+            updateSimulationFieldVisibility();
+        });
 
         UiFormUtils.setupTextField(simulationValueField, "Значение (CONSTANT)", null, false);
         UiFormUtils.setupNumberField(simulationMinField, "Min (RANDOM / RAMP)", null, false);
         UiFormUtils.setupNumberField(simulationMaxField, "Max (RANDOM / RAMP)", null, false);
         UiFormUtils.setupIntegerField(simulationPeriodField, "Период, мс", null, false);
+        simulationPeriodField.setMin(100);
+        simulationPeriodField.setStep(100);
+        UiFormUtils.setupIntegerField(simulationProbabilityField, "Вероятность true, %", null, false);
+        simulationProbabilityField.setMin(0);
+        simulationProbabilityField.setMax(100);
+        simulationProbabilityField.setStep(5);
+        simulationProbabilityField.setValue(50);
+        simulationProbabilityField.setHelperText("Только BOOLEAN + RANDOM");
+
+        simulationBoolBox.setItems(true, false);
+        simulationBoolBox.setItemLabelGenerator(b -> b ? "True" : "False");
+        simulationBoolBox.setWidthFull();
 
         UiFormUtils.setupComboBox(simulationQualityModeBox, "Режим качества", null);
         simulationQualityModeBox.setItems(SimulationQualityMode.values());
@@ -23490,21 +23874,10 @@ public class TagDialog extends VerticalLayout{
             case GOOD_MARKER -> "Good + property Simulation=true";
         });
 
-        // Профиль интервалов
         UiFormUtils.setupComboBox(profileBox, "UA Interval Profile", null);
         profileBox.setItems(profileRepository.findAll());
         profileBox.setItemLabelGenerator(IntervalProfile::getName);
 
-        // Логика порядка алармов
-        Runnable refreshAlarmOrderState = () -> {
-            boolean relevant = highPresetField.getValue() != null && scaleFactorField.getValue() != null;
-            alarmOnScaledValueCheckbox.setEnabled(relevant);
-            if (!relevant) alarmOnScaledValueCheckbox.setValue(true);
-        };
-        highPresetField.addValueChangeListener(e -> refreshAlarmOrderState.run());
-        scaleFactorField.addValueChangeListener(e -> refreshAlarmOrderState.run());
-
-        // Кнопки CALC
         calcVarsToolbar.add(editCalcVarsButton, clearCalcVarsButton);
         calcVarsToolbar.setVisible(false);
         editCalcVarsButton.addClickListener(e -> openCalcVariablesDialog());
@@ -23512,93 +23885,157 @@ public class TagDialog extends VerticalLayout{
             calcVariablesArea.setValue("");
             if (currentTag != null) currentTag.setCalcVariables(null);
         });
-
-        publishMqttCheckbox.addValueChangeListener(e -> mqttDeadbandField.setVisible(Boolean.TRUE.equals(e.getValue())));
-        useDefaultValueCheckbox.addValueChangeListener(e -> {
-            boolean show = Boolean.TRUE.equals(e.getValue()) && sourceTypeBox.getValue() == SourceType.DA;
-            if(defaultValueContainer != null) defaultValueContainer.setVisible(show);
-            if(defaultQualityModeBox != null) defaultQualityModeBox.setVisible(show);
-
-            // БЫЛО: if (show) updateDefaultValueComponent(dataTypeBox.getValue());
-            // СТАЛО:
-            if (show) updateFieldsForDataType(dataTypeBox.getValue());
-        });
-        dataTypeBox.addValueChangeListener(e -> {
-            if (Boolean.TRUE.equals(useDefaultValueCheckbox.getValue())) {
-                updateFieldsForDataType(e.getValue());
-            }
-        });
     }
-    private void updateFieldsForDataType(DataType type) {
-        if (type == null) return;
 
-        boolean isBool = (type == DataType.BOOLEAN);
-        boolean isString = (type == DataType.STRING);
-        boolean isDateTime = (type == DataType.DATETIME);
-        boolean isNumeric = !isBool && !isString && !isDateTime;
+    // ==================== тип данных → вкладки ====================
+    private void onDataTypeChanged() {
+        updateDefaultComponent();
+        updateAlarmContainers();
+        updateSimulationForType();
+        updateMqttDeadband();
+        updateDefaultVisibility();
+    }
 
-        // 1. Вкладка Алармы (Алармы недоступны для String и DateTime)
-        if (tabAlarm != null) {
-            tabAlarm.setEnabled(!isString && !isDateTime);
-        }
+    private static boolean isNumeric(DataType t) {
+        return t != null && t != DataType.BOOLEAN && t != DataType.STRING && t != DataType.DATETIME;
+    }
 
-        if (alarmNumericContainer != null) alarmNumericContainer.setVisible(isNumeric);
-        if (alarmBooleanContainer != null) alarmBooleanContainer.setVisible(isBool);
+    private static boolean isIntegral(DataType t) {
+        if (t == null) return false;
+        return switch (t) {
+            case INT16, UINT16, INT32, UINT32, BYTE, SBYTE -> true;
+            default -> false;
+        };
+    }
 
-        // 2. Вкладка Default
-        if (defaultValueContainer != null) {
-            defaultValueContainer.removeAll();
-            if (isBool) {
-                defaultValueContainer.add(defaultBoolBox);
-            } else {
-                updateDefaultValueComponent(type); // Старый метод для чисел/строк/дат
+    private boolean hasAlarmInput() {
+        return highPresetField.getValue() != null
+                || lowPresetField.getValue() != null
+                || alarmBoolBox.getValue() != null;
+    }
+
+    private void updateMqttDeadband() {
+        DataType t = dataTypeBox.getValue();
+        boolean publish = Boolean.TRUE.equals(publishMqttCheckbox.getValue());
+        boolean numeric = isNumeric(t);
+        mqttDeadbandField.setVisible(publish && numeric);
+        if (numeric) {
+            boolean integral = isIntegral(t);
+            mqttDeadbandField.setStep(integral ? 1.0 : 0.01);
+            mqttDeadbandField.setHelperText(integral
+                    ? "Только целые значения (тип " + t.name() + ")"
+                    : "Дробное значение, шаг 0.01");
+            if (integral && mqttDeadbandField.getValue() != null) {
+                mqttDeadbandField.setValue((double) Math.round(mqttDeadbandField.getValue()));
             }
-        }
-
-        // 3. Вкладка Симуляция
-        simulationValueField.setVisible(isNumeric || isString);
-        simulationBoolBox.setVisible(isBool);
-        simulationMinField.setVisible(isNumeric);
-        simulationMaxField.setVisible(isNumeric);
-
-        // Для Boolean симуляция может быть только CONSTANT
-        if (isBool) {
-            simulationModeBox.setValue(SimulationMode.CONSTANT);
-            simulationModeBox.setEnabled(false);
-        } else {
-            simulationModeBox.setEnabled(true);
         }
     }
-    private void updateDefaultValueComponent(DataType type) {
+
+    private void updateSimulationForType() {
+        DataType t = dataTypeBox.getValue();
+        List<SimulationMode> modes;
+        if (t == DataType.BOOLEAN) modes = List.of(SimulationMode.CONSTANT, SimulationMode.RANDOM);
+        else if (t == DataType.STRING) modes = List.of(SimulationMode.CONSTANT);
+        else if (t == DataType.DATETIME || t == null) modes = List.of();
+        else modes = List.of(SimulationMode.CONSTANT, SimulationMode.RANDOM, SimulationMode.RAMP);
+
+        SimulationMode cur = simulationModeBox.getValue();
+        boolean was = populating;
+        populating = true;
+        try {
+            simulationModeBox.setItems(modes);
+            simulationModeBox.setValue(modes.contains(cur) ? cur
+                    : (modes.isEmpty() ? null : SimulationMode.CONSTANT));
+        } finally {
+            populating = was;
+        }
+        simulationModeBox.setEnabled(modes.size() > 1);
+        updateSimulationFieldVisibility();
+    }
+
+    private void updateSimulationFieldVisibility() {
+        DataType t = dataTypeBox.getValue();
+        SimulationMode m = simulationModeBox.getValue();
+        boolean bool = t == DataType.BOOLEAN;
+        boolean str = t == DataType.STRING;
+        if (t == DataType.DATETIME || t == null) {
+            simulationModeBox.setVisible(false);
+            simulationValueField.setVisible(false);
+            simulationBoolBox.setVisible(false);
+            simulationMinField.setVisible(false);
+            simulationMaxField.setVisible(false);
+            simulationPeriodField.setVisible(false);
+            simulationProbabilityField.setVisible(false);
+            simulationQualityModeBox.setVisible(false);
+            return;
+        }
+        simulationModeBox.setVisible(true);
+        simulationQualityModeBox.setVisible(true);
+        simulationBoolBox.setVisible(bool && m == SimulationMode.CONSTANT);
+        simulationValueField.setVisible((isNumeric(t) || str) && m == SimulationMode.CONSTANT);
+        boolean range = isNumeric(t) && (m == SimulationMode.RANDOM || m == SimulationMode.RAMP);
+        simulationMinField.setVisible(range);
+        simulationMaxField.setVisible(range);
+        simulationPeriodField.setVisible(m == SimulationMode.RANDOM || m == SimulationMode.RAMP);
+        simulationProbabilityField.setVisible(bool && m == SimulationMode.RANDOM);
+    }
+
+    /**
+     * Вкладка «Алармы»: доступ по типу источника/данных (DA + числовые/BOOLEAN).
+     * Мастер-галочка управляет видимостью блоков уставок; Scale и цвет нормы
+     * живут в общем ряду (Scale не зависит от алармов).
+     */
+    private void updateAlarmContainers() {
+        DataType t = dataTypeBox.getValue();
+        boolean da = sourceTypeBox.getValue() == SourceType.DA;
+        boolean numeric = isNumeric(t);
+        boolean bool = t == DataType.BOOLEAN;
+        boolean tabOk = da && (numeric || bool);
+        boolean enabled = Boolean.TRUE.equals(alarmEnabledCheckbox.getValue());
+
+        if (alarmNumericContainer != null) alarmNumericContainer.setVisible(tabOk && enabled && numeric);
+        if (alarmBooleanContainer != null) alarmBooleanContainer.setVisible(tabOk && enabled && bool);
+        if (alarmSharedRow != null) alarmSharedRow.setVisible(tabOk);
+        if (tabAlarm != null) tabAlarm.setEnabled(tabOk);
+
+        normalColorField.setEnabled(enabled);
+        boolean orderRelevant = enabled && scaleFactorField.getValue() != null && hasAlarmInput();
+        alarmOnScaledValueCheckbox.setEnabled(orderRelevant);
+        if (!orderRelevant) alarmOnScaledValueCheckbox.setValue(true);
+    }
+
+    private void updateDefaultComponent() {
+        if (defaultValueContainer == null) return;
         defaultValueContainer.removeAll();
+        DataType type = dataTypeBox.getValue();
         if (type == null) return;
-
-        // P0-4: НЕ стираем currentTag.getDefaultValue(). Иначе при каждом открытии
-        // "Edit Tag" сохранённое значение затирается на пустое.
         String currentVal = currentTag != null ? currentTag.getDefaultValue() : null;
 
+        if (type == DataType.BOOLEAN) {
+            boolean was = populating;
+            populating = true;
+            try {
+                defaultBoolBox.setValue(currentVal != null ? Boolean.parseBoolean(currentVal) : null);
+            } finally { populating = was; }
+            defaultValueContainer.add(defaultBoolBox);
+            return;
+        }
         switch (type) {
-              case INT16, UINT16, INT32, UINT32 -> {
+            case INT16, UINT16, INT32, UINT32, BYTE, SBYTE -> {
                 NumberField nf = new NumberField("Значение при Bad/Uncertain");
                 nf.setStep(1.0);
-                if (currentVal != null) try {
-                    nf.setValue(Double.parseDouble(currentVal));
-                } catch (Exception ignored) {
-                }
+                nf.setWidthFull();
+                if (currentVal != null) try { nf.setValue(Double.parseDouble(currentVal)); } catch (Exception ignored) {}
                 nf.addValueChangeListener(e -> {
-                    if (currentTag != null) {
-                        currentTag.setDefaultValue(e.getValue() != null
-                                ? String.valueOf(e.getValue().intValue()) : null);
-                    }
+                    if (currentTag != null)
+                        currentTag.setDefaultValue(e.getValue() != null ? String.valueOf(e.getValue().longValue()) : null);
                 });
                 defaultValueContainer.add(nf);
             }
             case FLOAT, DOUBLE -> {
                 NumberField nf = new NumberField("Значение при Bad/Uncertain");
-                if (currentVal != null) try {
-                    nf.setValue(Double.parseDouble(currentVal));
-                } catch (Exception ignored) {
-                }
+                nf.setWidthFull();
+                if (currentVal != null) try { nf.setValue(Double.parseDouble(currentVal)); } catch (Exception ignored) {}
                 nf.addValueChangeListener(e -> {
                     if (currentTag != null)
                         currentTag.setDefaultValue(e.getValue() != null ? String.valueOf(e.getValue()) : null);
@@ -23607,10 +24044,8 @@ public class TagDialog extends VerticalLayout{
             }
             case DATETIME -> {
                 DateTimePicker dp = new DateTimePicker("Значение при Bad/Uncertain");
-                if (currentVal != null) try {
-                    dp.setValue(java.time.LocalDateTime.parse(currentVal));
-                } catch (Exception ignored) {
-                }
+                dp.setWidthFull();
+                if (currentVal != null) try { dp.setValue(java.time.LocalDateTime.parse(currentVal)); } catch (Exception ignored) {}
                 dp.addValueChangeListener(e -> {
                     if (currentTag != null)
                         currentTag.setDefaultValue(e.getValue() != null ? e.getValue().toString() : null);
@@ -23629,70 +24064,102 @@ public class TagDialog extends VerticalLayout{
         }
     }
 
+    private void updateDefaultVisibility() {
+        boolean da = sourceTypeBox.getValue() == SourceType.DA;
+        boolean show = da && Boolean.TRUE.equals(useDefaultValueCheckbox.getValue());
+        if (defaultValueContainer != null) {
+            defaultValueContainer.setVisible(show);
+            if (show) updateDefaultComponent();
+        }
+        if (defaultQualityModeBox != null) defaultQualityModeBox.setVisible(show);
+        if (tabDefault != null) tabDefault.setEnabled(da);
+    }
+
     private void updateFieldVisibility(SourceType type) {
         if (type == null) return;
         boolean isDA = type == SourceType.DA;
         boolean isCALC = type == SourceType.CALC;
         boolean sim = Boolean.TRUE.equals(simulatedCheckbox.getValue());
-
         connectionBox.setVisible(isDA);
         sourceItemIdField.setVisible(isDA);
         readModeBox.setVisible(isDA);
         expressionArea.setVisible(isCALC && !sim);
         calcVariablesArea.setVisible(isCALC && !sim);
         calcVarsToolbar.setVisible(isCALC && !sim);
-
-        boolean showDefault = isDA && !sim && Boolean.TRUE.equals(useDefaultValueCheckbox.getValue());
-        useDefaultValueCheckbox.setVisible(isDA && !sim);
-
-        if (defaultValueContainer != null) defaultValueContainer.setVisible(showDefault);
-        if (defaultQualityModeBox != null) defaultQualityModeBox.setVisible(showDefault);
-
-        highPresetField.setVisible(isDA);
-        highActiveCheckbox.setVisible(isDA);
-        lowPresetField.setVisible(isDA);
-        lowActiveCheckbox.setVisible(isDA);
-        scaleFactorField.setVisible(isDA);
-        alarmOnScaledValueCheckbox.setVisible(isDA);
+        useDefaultValueCheckbox.setVisible(isDA);
+        updateDefaultVisibility();
+        updateAlarmContainers();
     }
 
+    private void applySimulatedState(boolean sim) {
+        if (sim && sourceTypeBox.getValue() == SourceType.CALC) {
+            sourceTypeBox.setValue(SourceType.DA);
+            if (currentTag != null) currentTag.setSourceType(SourceType.DA);
+            Notification.show("Имитация доступна только для DA — Source Type переключён на DA",
+                    3000, Notification.Position.MIDDLE);
+        }
+        if (tabSimulation != null) {
+            tabSimulation.setEnabled(sim && sourceTypeBox.getValue() == SourceType.DA);
+        }
+        updateFieldVisibility(sourceTypeBox.getValue());
+        updateSimulationFieldVisibility();
+    }
+
+    private void refreshAllVisibility() {
+        if (sourceTypeBox.getValue() == null && currentTag != null && currentTag.getSourceType() != null) {
+            sourceTypeBox.setValue(currentTag.getSourceType());
+        }
+        updateFieldVisibility(sourceTypeBox.getValue());
+        onDataTypeChanged();
+        applySimulatedState(Boolean.TRUE.equals(simulatedCheckbox.getValue()));
+        updateMqttDeadband();
+    }
+
+    // ==================== binder ====================
     private void configureBinder() {
-        binder.forField(nameField).withValidator(new StringLengthValidator("Name must be 1-255 characters", 1, 255)).bind(Tag::getName, Tag::setName);
-        binder.forField(sourceTypeBox).withValidator(v -> v != null, "Выберите тип источника").bind(Tag::getSourceType, Tag::setSourceType);
-        binder.forField(connectionBox).withValidator(this::validateConnectionForDA).bind(Tag::getConnection, Tag::setConnection);
-        binder.forField(sourceItemIdField).withValidator(this::validateItemIdForDA).bind(Tag::getSourceItemId, Tag::setSourceItemId);
-        binder.forField(expressionArea).withValidator(this::validateExpression).bind(Tag::getExpression, Tag::setExpression);
+        binder.forField(nameField)
+                .withValidator(new StringLengthValidator("Name must be 1-255 characters", 1, 255))
+                .bind(Tag::getName, Tag::setName);
+        binder.forField(sourceTypeBox)
+                .withValidator(v -> v != null, "Выберите тип источника")
+                .bind(Tag::getSourceType, Tag::setSourceType);
+        binder.forField(connectionBox).withValidator(this::validateConnectionForDA)
+                .bind(Tag::getConnection, Tag::setConnection);
+        binder.forField(sourceItemIdField).withValidator(this::validateItemIdForDA)
+                .bind(Tag::getSourceItemId, Tag::setSourceItemId);
+        binder.forField(expressionArea).withValidator(this::validateExpression)
+                .bind(Tag::getExpression, Tag::setExpression);
         binder.forField(profileBox).bind(Tag::getIntervalProfile, Tag::setIntervalProfile);
         binder.bind(useDefaultValueCheckbox, Tag::getUseDefaultValue, Tag::setUseDefaultValue);
         binder.bind(defaultQualityModeBox, Tag::getDefaultQualityMode, Tag::setDefaultQualityMode);
-        binder.forField(calcVariablesArea).withValidator(this::validateCalcVariables).bind(Tag::getCalcVariables, Tag::setCalcVariables);
-        binder.forField(dataTypeBox).withValidator(v -> v != null, "Выберите тип данных").bind(Tag::getDataType, Tag::setDataType);
+        binder.forField(calcVariablesArea).withValidator(this::validateCalcVariables)
+                .bind(Tag::getCalcVariables, Tag::setCalcVariables);
+        binder.forField(dataTypeBox).withValidator(v -> v != null, "Выберите тип данных")
+                .bind(Tag::getDataType, Tag::setDataType);
         binder.forField(readModeBox).bind(Tag::getReadMode, Tag::setReadMode);
-        // Булевый Default
-        // Привязываем булевый Default к Binder
-
-        // Реакция на смену типа данных
-        dataTypeBox.addValueChangeListener(e -> updateFieldsForDataType(e.getValue()));
-
-        binder.forField(refreshPeriodField).withConverter(v -> v == null ? 1000 : v, v -> v).bind(Tag::getRefreshPeriodMs, Tag::setRefreshPeriodMs);
-        binder.forField(uaSamplingIntervalField).withConverter(v -> (v == null || v <= 0) ? null : v, v -> v == null ? 0 : v).bind(Tag::getUaSamplingIntervalMs, Tag::setUaSamplingIntervalMs);
+        binder.forField(refreshPeriodField)
+                .withConverter(v -> v == null ? 1000 : v, v -> v)
+                .bind(Tag::getRefreshPeriodMs, Tag::setRefreshPeriodMs);
+        binder.forField(uaSamplingIntervalField)
+                .withConverter(v -> (v == null || v <= 0) ? null : v, v -> v == null ? 0 : v)
+                .bind(Tag::getUaSamplingIntervalMs, Tag::setUaSamplingIntervalMs);
         binder.forField(mqttDeadbandField)
                 .withConverter(new com.vaadin.flow.data.converter.Converter<Double, Float>() {
                     @Override
-                    public com.vaadin.flow.data.binder.Result<Float> convertToModel(Double value, ValueContext context) {
+                    public com.vaadin.flow.data.binder.Result<Float> convertToModel(Double value, ValueContext ctx) {
                         if (value == null) return com.vaadin.flow.data.binder.Result.ok(null);
-                        // Округляем до 3 знаков и приводим к Float
-                        float rounded = (float) (Math.round(value * 1000.0) / 1000.0);
-                        return com.vaadin.flow.data.binder.Result.ok(rounded);
+                        if (isIntegral(dataTypeBox.getValue()))
+                            return com.vaadin.flow.data.binder.Result.ok((float) Math.round(value));
+                        return com.vaadin.flow.data.binder.Result.ok((float) (Math.round(value * 1000.0) / 1000.0));
                     }
-
                     @Override
-                    public Double convertToPresentation(Float value, ValueContext context) {
-                        if (value == null) return null;
-                        return value.doubleValue();
+                    public Double convertToPresentation(Float value, ValueContext ctx) {
+                        return value == null ? null : value.doubleValue();
                     }
                 })
                 .withValidator(d -> d == null || d >= 0.0f, "Число должно быть >= 0")
+                .withValidator(d -> d == null || !isIntegral(dataTypeBox.getValue()) || d == Math.floor(d),
+                        "Для целочисленного типа deadband — только целое значение")
                 .bind(Tag::getMqttDeadband, Tag::setMqttDeadband);
         binder.bind(enabledCheckbox, Tag::getEnabled, Tag::setEnabled);
         binder.bind(publishMqttCheckbox, Tag::getPublishMqtt, Tag::setPublishMqtt);
@@ -23702,8 +24169,8 @@ public class TagDialog extends VerticalLayout{
     private ValidationResult validateCalcVariables(String json, ValueContext ctx) {
         if (json == null || json.isBlank()) return ValidationResult.ok();
         try {
-            java.util.Map<String, String> vars = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, new com.fasterxml.jackson.core.type.TypeReference<>() {
-            });
+            java.util.Map<String, String> vars = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readValue(json, new com.fasterxml.jackson.core.type.TypeReference<>() {});
             for (java.util.Map.Entry<String, String> e : vars.entrySet()) {
                 if (!e.getKey().matches("[A-Z]"))
                     return ValidationResult.error("Ключ переменной должен быть A–Z: '" + e.getKey() + "'");
@@ -23730,7 +24197,8 @@ public class TagDialog extends VerticalLayout{
 
     private ValidationResult validateExpression(String expr, ValueContext ctx) {
         if (sourceTypeBox.getValue() != SourceType.CALC) return ValidationResult.ok();
-        if (expr == null || expr.isBlank()) return ValidationResult.error("Для CALC-тега обязательна формула");
+        if (expr == null || expr.isBlank())
+            return ValidationResult.error("Для CALC-тега обязательна формула");
         if (calcValidator == null) return ValidationResult.ok();
         Tag probe = new Tag();
         probe.setName(nameField.getValue());
@@ -23741,6 +24209,7 @@ public class TagDialog extends VerticalLayout{
         return result.ok() ? ValidationResult.ok() : ValidationResult.error(String.join("; ", result.errors()));
     }
 
+    // ==================== layout ====================
     private void buildLayout() {
         VerticalLayout root = new VerticalLayout();
         root.setPadding(false);
@@ -23750,67 +24219,47 @@ public class TagDialog extends VerticalLayout{
         defaultValueContainer = new HorizontalLayout();
         defaultValueContainer.setWidthFull();
 
-        // ---- вкладка 1: Основное ----
         VerticalLayout tabBasicContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(
                 nameField, simulatedCheckbox, sourceTypeBox, enabledCheckbox, descriptionArea));
-
-        // ---- вкладка 2: Источник ----
         VerticalLayout tabSourceContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(
                 connectionBox, sourceItemIdField, expressionArea, calcVariablesArea, calcVarsToolbar));
-
-        // ---- вкладка 3: Тип/опрос ----
         HorizontalLayout typeRow = UiFormUtils.setupHorizontalRow(
                 dataTypeBox, readModeBox, refreshPeriodField, uaSamplingIntervalField);
         VerticalLayout tabTypeContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(typeRow));
-
-        // ---- вкладка 4: UA ----
-        VerticalLayout tabUaContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(profileBox, hierarchyNodeBox));
-
-        // ---- вкладка 5: MQTT ----
+        VerticalLayout tabUaContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(
+                profileBox, hierarchyNodeBox));
         VerticalLayout tabMqttContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(
                 publishMqttCheckbox, mqttDeadbandField, mqttHierarchyBox, mqttTopicOverrideField,
                 new Button("Заполнить из иерархии", e -> fillTopicFromHierarchy())));
-
-        // ---- вкладка 6: Default ----
         VerticalLayout tabDefaultContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(
                 useDefaultValueCheckbox, defaultValueContainer, defaultQualityModeBox));
 
-        // ---- вкладка 7: Алармы ----
-        HorizontalLayout alarmRow1 = UiFormUtils.setupHorizontalRow(
-                highPresetField, highActiveCheckbox, lowPresetField, lowActiveCheckbox);
-        HorizontalLayout alarmRow2 = UiFormUtils.setupHorizontalRow(
-                scaleFactorField, alarmOnScaledValueCheckbox);
-        alarmNumericContainer = new HorizontalLayout(highPresetField, highActiveCheckbox, lowPresetField, lowActiveCheckbox);
+        HorizontalLayout highRow = UiFormUtils.setupHorizontalRow(
+                highPresetField, highActiveCheckbox, highColorField);
+        HorizontalLayout lowRow = UiFormUtils.setupHorizontalRow(
+                lowPresetField, lowActiveCheckbox, lowColorField);
+        alarmNumericContainer = new VerticalLayout(highRow, lowRow);
+        alarmNumericContainer.setPadding(false);
+        alarmNumericContainer.setSpacing(true);
         alarmNumericContainer.setWidthFull();
-        alarmNumericContainer.setFlexGrow(1, highPresetField, lowPresetField);
-
-        HorizontalLayout scaleRow = new HorizontalLayout(scaleFactorField, alarmOnScaledValueCheckbox);
-        scaleRow.setWidthFull();
-        alarmNumericContainer.add(scaleRow);
-
         alarmBooleanContainer = new HorizontalLayout(alarmBoolBox);
         alarmBooleanContainer.setWidthFull();
         alarmBooleanContainer.setVisible(false);
-
+        alarmSharedRow = UiFormUtils.setupHorizontalRow(
+                scaleFactorField, normalColorField, alarmOnScaledValueCheckbox);
         VerticalLayout tabAlarmContent = new VerticalLayout(
                 new H4("Алармы и масштабирование"),
-                alarmNumericContainer,
-                alarmBooleanContainer);
+                alarmEnabledCheckbox,
+                alarmNumericContainer, alarmBooleanContainer, alarmSharedRow);
         tabAlarmContent.setPadding(false);
 
-        // ---- вкладка 8: Симуляция ----
-        HorizontalLayout simRow = UiFormUtils.setupHorizontalRow(simulationMinField, simulationMaxField);
-        simRow.setFlexGrow(1, simulationMinField, simulationMaxField);
+        HorizontalLayout simMinMaxRow = UiFormUtils.setupHorizontalRow(simulationMinField, simulationMaxField);
         VerticalLayout tabSimContent = new VerticalLayout(
-                simulationModeBox,
-                simulationValueField,
-                simulationBoolBox, // <-- ДОБАВИТЬ
-                simRow,
-                simulationPeriodField,
+                simulationModeBox, simulationValueField, simulationBoolBox,
+                simMinMaxRow, simulationPeriodField, simulationProbabilityField,
                 simulationQualityModeBox);
         tabSimContent.setPadding(false);
 
-        // ---- Tabs ----
         tabBasic = new Tab("Основное");
         tabSource = new Tab("Источник");
         tabType = new Tab("Тип/опрос");
@@ -23819,14 +24268,12 @@ public class TagDialog extends VerticalLayout{
         tabDefault = new Tab("Default");
         tabAlarm = new Tab("Алармы");
         tabSimulation = new Tab("Симуляция");
-
         tabs.add(tabBasic, tabSource, tabType, tabUa, tabMqtt, tabDefault, tabAlarm, tabSimulation);
 
         VerticalLayout tabContent = new VerticalLayout(tabBasicContent);
         tabContent.setPadding(false);
         tabContent.setSizeFull();
         tabContent.getStyle().set("overflow-y", "auto");
-
         tabs.addSelectedChangeListener(e -> {
             tabContent.removeAll();
             if (e.getSelectedTab() == tabBasic) tabContent.add(tabBasicContent);
@@ -23843,12 +24290,11 @@ public class TagDialog extends VerticalLayout{
             try { save(); } catch (ValidationException ex) { throw new RuntimeException(ex); }
         });
         UiFormUtils.setupPrimaryButton(saveButton, "Save");
-
         Button cancelButton = new Button("Cancel", e -> {
+            detachFromParent();
             if (onCancelCallback != null) onCancelCallback.run();
         });
         UiFormUtils.setupTertiaryButton(cancelButton, "Cancel");
-
         HorizontalLayout buttons = new HorizontalLayout(cancelButton, saveButton);
         buttons.setWidthFull();
         buttons.setJustifyContentMode(FlexComponent.JustifyContentMode.END);
@@ -23858,290 +24304,231 @@ public class TagDialog extends VerticalLayout{
         add(root);
     }
 
+    private void detachFromParent() {
+        getParent().ifPresent(p -> p.getElement().removeChild(getElement()));
+    }
+
     private void fillTopicFromHierarchy() {
         if (mqttHierarchyBox.getValue() == null) return;
         String tagName = nameField.getValue();
         if (tagName == null || tagName.isBlank()) return;
-
-        String pathByNode = mqttHierarchyBox.getValue().pathByNode();
-        // Берем базовый топик из настроек (если есть MqttProperties, лучше внедрить его)
-        String base = "gateway/default";
-        mqttTopicOverrideField.setValue(base + "/" + pathByNode + "/" + tagName);
+        mqttTopicOverrideField.setValue("gateway/default/"
+                + mqttHierarchyBox.getValue().pathByNode() + "/" + tagName);
         if (currentTag != null) currentTag.setMqttTopicAutoGenerated(true);
     }
 
-    private void applySimulatedState(boolean sim) {
-        if (sim && sourceTypeBox.getValue() == SourceType.CALC) {
-            sourceTypeBox.setValue(SourceType.DA);
-            if (currentTag != null) currentTag.setSourceType(SourceType.DA);
-        }
-
-        // УДАЛИТЬ этот блок, чтобы Default оставался активным:
-        if (tabSimulation != null) tabSimulation.setEnabled(sim);
-
-        boolean isCalc = sourceTypeBox.getValue() == SourceType.CALC;
-        // Алармы доступны для DA всегда
-        if (tabAlarm != null) tabAlarm.setEnabled(!isCalc);
-
-        expressionArea.setVisible(isCalc && !sim);
-        calcVariablesArea.setVisible(isCalc && !sim);
-        calcVarsToolbar.setVisible(isCalc && !sim);
-
-
-        updateSimulationFieldVisibility();
-    }
-
-    private void updateSimulationFieldVisibility() {
-        SimulationMode m = simulationModeBox.getValue();
-        simulationValueField.setVisible(m == SimulationMode.CONSTANT);
-        simulationMinField.setVisible(m == SimulationMode.RANDOM || m == SimulationMode.RAMP);
-        simulationMaxField.setVisible(m == SimulationMode.RANDOM || m == SimulationMode.RAMP);
-    }
-
     private void openCalcVariablesDialog() {
+        if (currentTag == null) return;
         new CalcVariablesEditDialog(currentTag, tagService.findAllNames(), updatedJson -> {
             calcVariablesArea.setValue(updatedJson != null ? updatedJson : "");
-            if (currentTag != null) currentTag.setCalcVariables(calcVariablesArea.getValue());
+            currentTag.setCalcVariables(calcVariablesArea.getValue());
             binder.validate();
         }).open();
     }
 
-    // Метод edit() больше не открывает окно, а просто подготавливает данные и строит UI
+    // ==================== edit ====================
     public void edit(Tag tag) {
-        currentTag = (tag == null) ? new Tag() : tag;
+        populating = true;
+        try {
+            currentTag = (tag == null) ? new Tag() : tag;
+            boolean isExisting = currentTag.getId() != null;
 
-        boolean isExisting = currentTag.getId() != null;
-        sourceTypeBox.setReadOnly(isExisting);
-        sourceTypeBox.setEnabled(!isExisting);
+            // items ВСЕХ ComboBox — ДО любых setValue / binder.setBean
+            connectionBox.setItems(connectionRepository.findAll());
+            profileBox.setItems(profileRepository.findAll());
+            List<HierarchyNodeDto> hierarchyItems = hierarchyService.findAllDtos();
+            hierarchyNodeBox.setItems(hierarchyItems);
+            mqttHierarchyBox.setItems(hierarchyItems);
+            simulationModeBox.setItems(SimulationMode.values());
 
-        // P0-22: ... (логика симуляции) ...
-        simulatedCheckbox.setValue(Boolean.TRUE.equals(currentTag.getSimulated()));
-        if (Boolean.TRUE.equals(currentTag.getSimulated())) {
-            SimulationConfig cfg = SimulationConfig.parse(currentTag.getSimulationConfig());
-            simulationModeBox.setValue(cfg.mode());
-            simulationValueField.setValue(cfg.value() != null ? cfg.value() : "");
-            simulationMinField.setValue(cfg.min());
-            simulationMaxField.setValue(cfg.max());
-            simulationPeriodField.setValue(cfg.periodMs() != null ? cfg.periodMs() : 1000);
-            simulationQualityModeBox.setValue(currentTag.getSimulationQualityMode() != null
-                    ? currentTag.getSimulationQualityMode() : SimulationQualityMode.UNCERTAIN_SUBSTITUTED);
-        } else {
-            simulationModeBox.setValue(SimulationMode.CONSTANT);
-            simulationValueField.clear();
-            simulationMinField.setValue(0.0);
-            simulationMaxField.setValue(100.0);
-            simulationPeriodField.setValue(1000);
-            simulationQualityModeBox.setValue(SimulationQualityMode.UNCERTAIN_SUBSTITUTED);
-        }
+            binder.setBean(currentTag);
+            sourceTypeBox.setEnabled(true);
+            sourceTypeBox.setReadOnly(isExisting);
 
-        mqttTopicOverrideField.setValue(currentTag.getMqttTopicOverride() != null ? currentTag.getMqttTopicOverride() : "");
+            if (currentTag.getHierarchyNode() != null) {
+                Long nodeId = currentTag.getHierarchyNode().getId();
+                hierarchyNodeBox.setValue(hierarchyItems.stream()
+                        .filter(d -> d.id().equals(nodeId)).findFirst().orElse(null));
+            } else {
+                hierarchyNodeBox.clear();
+            }
+            mqttTopicOverrideField.setValue(currentTag.getMqttTopicOverride() != null
+                    ? currentTag.getMqttTopicOverride() : "");
 
-        // ... (логика алармов и иерархии) ...
-        if (tag != null && tag.getSourceType() == SourceType.DA) {
-            TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
+            // Алармы + цвета + мастер-галочка
+            TagAttributesConfig cfg = TagAttributesConfig.parse(currentTag.getAttributes());
+            alarmEnabledCheckbox.setValue(cfg.effectiveAlarmEnabled());
             highPresetField.setValue(cfg.highPreset());
             highActiveCheckbox.setValue(Boolean.TRUE.equals(cfg.highActive()));
             lowPresetField.setValue(cfg.lowPreset());
             lowActiveCheckbox.setValue(Boolean.TRUE.equals(cfg.lowActive()));
             scaleFactorField.setValue(cfg.scaleFactor());
             alarmOnScaledValueCheckbox.setValue(cfg.effectiveAlarmOnScaledValue());
-        } else {
-            highPresetField.clear(); lowPresetField.clear(); scaleFactorField.clear();
-            highActiveCheckbox.setValue(false); lowActiveCheckbox.setValue(false);
-            alarmOnScaledValueCheckbox.setValue(true);
-        }
-
-        if (currentTag.getHierarchyNode() != null) {
-            hierarchyNodeBox.setValue(hierarchyService.findAllDtos().stream()
-                    .filter(d -> d.id().equals(currentTag.getHierarchyNode().getId()))
-                    .findFirst().orElse(null));
-        } else {
-            hierarchyNodeBox.clear();
-        }
-// Default Value
-        if (currentTag.getDataType() == DataType.BOOLEAN) {
-            defaultBoolBox.setValue("true".equalsIgnoreCase(currentTag.getDefaultValue()));
-        }
-//        else {
-//            updateDefaultValueComponent(currentTag.getDataType());
-//        }
-
-        // Simulation
-        if (Boolean.TRUE.equals(currentTag.getSimulated())) {
-            SimulationConfig cfg = SimulationConfig.parse(currentTag.getSimulationConfig());
-            if (currentTag.getDataType() == DataType.BOOLEAN) {
-                simulationBoolBox.setValue("true".equalsIgnoreCase(cfg.value()));
-            } else {
-                simulationValueField.setValue(cfg.value() != null ? cfg.value() : "");
-            }
-            simulationMinField.setValue(cfg.min());
-            simulationMaxField.setValue(cfg.max());
-            simulationPeriodField.setValue(cfg.periodMs() != null ? cfg.periodMs() : 1000);
-        }
-
-        // Alarms
-        TagAttributesConfig alarmCfg = TagAttributesConfig.parse(currentTag.getAttributes());
-        if (currentTag.getDataType() == DataType.BOOLEAN) {
-            if (Boolean.TRUE.equals(alarmCfg.highActive())) alarmBoolBox.setValue("Сработать при TRUE");
-            else if (Boolean.TRUE.equals(alarmCfg.lowActive())) alarmBoolBox.setValue("Сработать при FALSE");
+            highColorField.setValue(cfg.effectiveHighColor());
+            lowColorField.setValue(cfg.effectiveLowColor());
+            normalColorField.setValue(cfg.effectiveNormalColor());
+            if (Boolean.TRUE.equals(cfg.highActive())) alarmBoolBox.setValue("Сработать при TRUE");
+            else if (Boolean.TRUE.equals(cfg.lowActive())) alarmBoolBox.setValue("Сработать при FALSE");
             else alarmBoolBox.clear();
-        } else {
-            highPresetField.setValue(alarmCfg.highPreset());
-            highActiveCheckbox.setValue(Boolean.TRUE.equals(alarmCfg.highActive()));
-            lowPresetField.setValue(alarmCfg.lowPreset());
-            lowActiveCheckbox.setValue(Boolean.TRUE.equals(alarmCfg.lowActive()));
-            scaleFactorField.setValue(alarmCfg.scaleFactor());
-        }
-        alarmOnScaledValueCheckbox.setValue(alarmCfg.effectiveAlarmOnScaledValue());
-        binder.setBean(currentTag);
-        updateFieldVisibility(currentTag.getSourceType());
-        applySimulatedState(Boolean.TRUE.equals(currentTag.getSimulated()));
-        // 1. Восстанавливаем значение, так как applySimulatedState сбросил его через setItems()
-        if (currentTag.getSourceType() != null) {
-            sourceTypeBox.setValue(currentTag.getSourceType());
-        }
 
-        // 2. Используем setReadOnly вместо setEnabled(false), чтобы текст был виден
-        sourceTypeBox.setReadOnly(isExisting);
-
-        mqttDeadbandField.setVisible(Boolean.TRUE.equals(currentTag.getPublishMqtt()));
-        boolean showDefault = currentTag.getSourceType() == SourceType.DA
-                && !Boolean.TRUE.equals(currentTag.getSimulated())
-                && Boolean.TRUE.equals(currentTag.getUseDefaultValue());
-        defaultValueContainer.setVisible(showDefault);
-        defaultQualityModeBox.setVisible(showDefault);
-        updateFieldsForDataType(currentTag.getDataType());
-        // Строим UI заново
+            // Имитация
+            simulatedCheckbox.setValue(Boolean.TRUE.equals(currentTag.getSimulated()));
+            SimulationConfig scfg = SimulationConfig.parse(currentTag.getSimulationConfig());
+            simulationModeBox.setValue(scfg.mode() != null ? scfg.mode() : SimulationMode.CONSTANT);
+            simulationValueField.setValue(scfg.value() != null ? scfg.value() : "");
+            simulationBoolBox.setValue(scfg.value() != null ? Boolean.parseBoolean(scfg.value()) : null);
+            simulationMinField.setValue(scfg.min() != null ? scfg.min() : 0.0);
+            simulationMaxField.setValue(scfg.max() != null ? scfg.max() : 100.0);
+            simulationPeriodField.setValue(scfg.periodMs() != null ? scfg.periodMs() : 1000);
+            simulationProbabilityField.setValue((int) scfg.effectiveProbability());
+            simulationQualityModeBox.setValue(currentTag.getSimulationQualityMode() != null
+                    ? currentTag.getSimulationQualityMode() : SimulationQualityMode.UNCERTAIN_SUBSTITUTED);
+        } finally {
+            populating = false;
+        }
+        refreshAllVisibility();
         setWidth("100%");
     }
 
     public void edit(Tag tag, OpcDaConnection presetConnection) {
         edit(tag);
-        if (tag == null || tag.getId() == null) {
-            if (presetConnection != null) {
-                connectionBox.setItems(connectionRepository.findAll());
-                connectionRepository.findById(presetConnection.getId()).ifPresent(connectionBox::setValue);
-            }
+        if ((tag == null || tag.getId() == null) && presetConnection != null) {
+            connectionRepository.findById(presetConnection.getId()).ifPresent(connectionBox::setValue);
         }
     }
+
+    // ==================== save ====================
     private void save() throws ValidationException {
         if (!binder.validate().isOk()) {
             Notification.show("Please fix validation errors", 3000, Notification.Position.MIDDLE);
             return;
         }
+        boolean sim = Boolean.TRUE.equals(simulatedCheckbox.getValue());
+        DataType type = dataTypeBox.getValue();
+
+        if (sim && type == DataType.DATETIME) {
+            Notification.show("Симуляция для DATETIME не поддерживается", 3000, Notification.Position.MIDDLE);
+            return;
+        }
+        if (sim && type == DataType.BOOLEAN
+                && simulationModeBox.getValue() == SimulationMode.CONSTANT
+                && simulationBoolBox.getValue() == null) {
+            Notification.show("Выберите значение TRUE/FALSE для константной симуляции",
+                    3000, Notification.Position.MIDDLE);
+            return;
+        }
+        if (sim && isNumeric(type) && simulationModeBox.getValue() != SimulationMode.CONSTANT) {
+            Double min = simulationMinField.getValue(), max = simulationMaxField.getValue();
+            if (min == null || max == null || min >= max) {
+                Notification.show("Для RANDOM/RAMP укажите Min < Max", 3000, Notification.Position.MIDDLE);
+                return;
+            }
+        }
+
         binder.writeBean(currentTag);
 
-        // P0-22: инварианты симуляции
-        boolean sim = Boolean.TRUE.equals(simulatedCheckbox.getValue());
+        // ---- Имитация (независимая настройка) ----
         currentTag.setSimulated(sim);
-
         if (sim) {
             currentTag.setSourceType(SourceType.DA);
             currentTag.setCalcVariables(null);
-
-            String simValue;
-            SimulationMode effectiveMode;
-            if (currentTag.getDataType() == DataType.BOOLEAN) {
-                simValue = simulationBoolBox.getValue() != null
-                        ? String.valueOf(simulationBoolBox.getValue()) : "false";
-                effectiveMode = SimulationMode.CONSTANT; // для Boolean только CONSTANT
-            } else {
+            String simValue = null;
+            SimulationMode mode;
+            Double min = null, max = null, prob = null;
+            if (type == DataType.BOOLEAN) {
+                mode = simulationModeBox.getValue() == SimulationMode.RANDOM
+                        ? SimulationMode.RANDOM : SimulationMode.CONSTANT;
+                if (mode == SimulationMode.CONSTANT) simValue = String.valueOf(simulationBoolBox.getValue());
+                else prob = simulationProbabilityField.getValue() != null
+                        ? simulationProbabilityField.getValue().doubleValue() : 50.0;
+            } else if (type == DataType.STRING) {
+                mode = SimulationMode.CONSTANT;
                 simValue = simulationValueField.getValue();
-                effectiveMode = simulationModeBox.getValue();
+            } else {
+                mode = simulationModeBox.getValue() != null ? simulationModeBox.getValue() : SimulationMode.CONSTANT;
+                if (mode == SimulationMode.CONSTANT) simValue = simulationValueField.getValue();
+                else { min = simulationMinField.getValue(); max = simulationMaxField.getValue(); }
             }
-
-            currentTag.setSimulationConfig(new SimulationConfig(
-                    effectiveMode,
-                    simValue,
-                    simulationMinField.getValue(),
-                    simulationMaxField.getValue(),
-                    simulationPeriodField.getValue() != null ? simulationPeriodField.getValue() : 1000
-            ).toJson());
+            currentTag.setSimulationConfig(new SimulationConfig(mode, simValue, min, max,
+                    simulationPeriodField.getValue() != null ? simulationPeriodField.getValue() : 1000,
+                    prob).toJson());
             currentTag.setSimulationQualityMode(simulationQualityModeBox.getValue());
         } else {
-            // Если симуляция выключена — принудительно обнуляем конфиг (важно: Binder мог записать мусор из simulationBoolBox)
             currentTag.setSimulationConfig(null);
         }
 
-        // P0-21/Q5: mqttTopicOverride
-        if (mqttTopicOverrideField.getValue() == null || mqttTopicOverrideField.getValue().isBlank()) {
-            currentTag.setMqttTopicAutoGenerated(true);
-        }
-        currentTag.setMqttTopicOverride(
-                mqttTopicOverrideField.getValue() != null && !mqttTopicOverrideField.getValue().isBlank()
-                        ? mqttTopicOverrideField.getValue().trim() : null);
-
-        // Проверки (уникальность name)
-        if (currentTag.getId() == null && tagService.existsByName(currentTag.getName())) {
-            Notification.show("Tag name must be unique", 3000, Notification.Position.MIDDLE);
-            return;
-        }
-
-        // Иерархия
-        HierarchyNodeDto selected = hierarchyNodeBox.getValue();
-        if (selected != null) {
-            currentTag.setHierarchyNode(hierarchyService.findById(selected.id()).orElse(null));
-        } else {
-            currentTag.setHierarchyNode(null);
-        }
-
-        // Алармы / Масштабирование (только DA, не для STRING/DATETIME)
-        if (currentTag.getSourceType() == SourceType.DA
-                && currentTag.getDataType() != DataType.STRING
-                && currentTag.getDataType() != DataType.DATETIME) {
-
-            Boolean alarmOnScaled = alarmOnScaledValueCheckbox.getValue() ? null : Boolean.FALSE;
-
-            if (currentTag.getDataType() == DataType.BOOLEAN) {
-                // Boolean: High == "Сработать при TRUE", Low == "Сработать при FALSE"
-                String trigger = alarmBoolBox.getValue();
-                Double highPreset = "Сработать при TRUE".equals(trigger) ? 1.0 : null;
-                Boolean highActive = "Сработать при TRUE".equals(trigger) ? Boolean.TRUE : null;
-                Double lowPreset = "Сработать при FALSE".equals(trigger) ? 0.0 : null;
-                Boolean lowActive = "Сработать при FALSE".equals(trigger) ? Boolean.TRUE : null;
-
-                TagAttributesConfig cfg = new TagAttributesConfig(
-                        highPreset, highActive, lowPreset, lowActive,
-                        null, null, null, null, null, alarmOnScaled);
-                currentTag.setAttributes(cfg.toJson());
+        // ---- Default (независимая настройка) ----
+        if (currentTag.getSourceType() == SourceType.DA) {
+            if (Boolean.TRUE.equals(currentTag.getUseDefaultValue())) {
+                if (type == DataType.BOOLEAN) {
+                    currentTag.setDefaultValue(defaultBoolBox.getValue() != null
+                            ? String.valueOf(defaultBoolBox.getValue()) : null);
+                }
             } else {
-                // Числовые: High/Low presets + scale factor
-                TagAttributesConfig cfg = new TagAttributesConfig(
+                currentTag.setDefaultValue(null);
+            }
+        } else {
+            currentTag.setUseDefaultValue(false);
+            currentTag.setDefaultValue(null);
+            currentTag.setDefaultQualityMode(DefaultQualityMode.KEEP_ORIGINAL);
+        }
+
+        // ---- Алармы: мастер-галочка + уставки + цвета ----
+        boolean alarmCapable = currentTag.getSourceType() == SourceType.DA
+                && (isNumeric(type) || type == DataType.BOOLEAN);
+        boolean alarmEnabled = Boolean.TRUE.equals(alarmEnabledCheckbox.getValue());
+        boolean hasAlarmOrScale = alarmEnabled || hasAlarmInput() || scaleFactorField.getValue() != null;
+        if (alarmCapable && hasAlarmOrScale) {
+            Boolean alarmOnScaled = alarmOnScaledValueCheckbox.getValue() ? null : Boolean.FALSE;
+            String hc = highColorField.getValue(), lc = lowColorField.getValue(), nc = normalColorField.getValue();
+            if (type == DataType.BOOLEAN) {
+                String trigger = alarmBoolBox.getValue();
+                currentTag.setAttributes(new TagAttributesConfig(
+                        "Сработать при TRUE".equals(trigger) ? 1.0 : null,
+                        "Сработать при TRUE".equals(trigger) ? Boolean.TRUE : null,
+                        "Сработать при FALSE".equals(trigger) ? 0.0 : null,
+                        "Сработать при FALSE".equals(trigger) ? Boolean.TRUE : null,
+                        null, null, null, null,
+                        scaleFactorField.getValue(), alarmOnScaled, hc, lc, nc,
+                        alarmEnabled).toJson());
+            } else {
+                currentTag.setAttributes(new TagAttributesConfig(
                         highPresetField.getValue(),
                         Boolean.TRUE.equals(highActiveCheckbox.getValue()) ? Boolean.TRUE : null,
                         lowPresetField.getValue(),
                         Boolean.TRUE.equals(lowActiveCheckbox.getValue()) ? Boolean.TRUE : null,
                         null, null, null, null,
-                        scaleFactorField.getValue(),
-                        alarmOnScaled);
-                currentTag.setAttributes(cfg.toJson());
+                        scaleFactorField.getValue(), alarmOnScaled, hc, lc, nc,
+                        alarmEnabled).toJson());
             }
         } else {
             currentTag.setAttributes(null);
         }
 
-        // Очистка CALC-переменных, если тег не CALC или включена симуляция
-        if (currentTag.getSourceType() != SourceType.CALC || sim) {
-            currentTag.setCalcVariables(null);
+        // ---- MQTT ----
+        if (mqttTopicOverrideField.getValue() == null || mqttTopicOverrideField.getValue().isBlank()) {
+            currentTag.setMqttTopicAutoGenerated(true);
+            currentTag.setMqttTopicOverride(null);
+        } else {
+            currentTag.setMqttTopicOverride(mqttTopicOverrideField.getValue().trim());
         }
+        if (!isNumeric(type)) currentTag.setMqttDeadband(null);
 
-        // Default value для Boolean (для не-Boolean defaultValue уже установлен через listener в updateDefaultValueComponent)
-        if (currentTag.getDataType() == DataType.BOOLEAN
-                && Boolean.TRUE.equals(currentTag.getUseDefaultValue())) {
-            Boolean defVal = defaultBoolBox.getValue();
-            currentTag.setDefaultValue(defVal != null ? String.valueOf(defVal) : null);
-        } else if (currentTag.getDataType() == DataType.BOOLEAN
-                && !Boolean.TRUE.equals(currentTag.getUseDefaultValue())) {
-            // Если default отключен — не должно быть мусора
-            currentTag.setDefaultValue(null);
+        if (currentTag.getId() == null && tagService.existsByName(currentTag.getName())) {
+            Notification.show("Tag name must be unique", 3000, Notification.Position.MIDDLE);
+            return;
         }
+        HierarchyNodeDto selected = hierarchyNodeBox.getValue();
+        currentTag.setHierarchyNode(selected != null
+                ? hierarchyService.findById(selected.id()).orElse(null) : null);
+
+        if (currentTag.getSourceType() != SourceType.CALC) currentTag.setCalcVariables(null);
 
         tagService.save(currentTag);
-
+        detachFromParent();
         if (onSaveCallback != null) onSaveCallback.run();
         Notification.show("Tag saved", 2000, Notification.Position.BOTTOM_END);
     }
-
 }
 ============================================================
 

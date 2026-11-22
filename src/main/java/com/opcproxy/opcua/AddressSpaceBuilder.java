@@ -2,7 +2,9 @@ package com.opcproxy.opcua;
 
 import com.opcproxy.config.OpcUaConfig;
 import com.opcproxy.core.Quality;
+import com.opcproxy.history.HistoryIndex;
 import com.opcproxy.opcda.async.TagConfigChangedEvent;
+import com.opcproxy.opcua.history.UaHistoryProvider;
 import com.opcproxy.persistence.entity.HierarchyNode;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
@@ -40,6 +42,7 @@ public class AddressSpaceBuilder {
 
     private static final long STATUS_UNCERTAIN = 0x4000_0000L;
     private static final long STATUS_BAD = 0x8000_0000L;
+    private final HistoryIndex historyIndex;
     private final AlarmConditionService alarmConditionService;
     private OpcUaServer server;
     private CustomNamespace namespace;
@@ -58,6 +61,7 @@ public class AddressSpaceBuilder {
     private final SamplingIntervalResolver samplingResolver;
     private final ServerStatusOpcUaService serverStatusService;
     private final AssetStatsService assetStatsService;
+    private final UaHistoryProvider uaHistoryProvider;
 
     private final Map<Long, UaVariableNode> statusNodes = new ConcurrentHashMap<>();
     private final Map<Long, UaVariableNode> tagNodes = new ConcurrentHashMap<>();
@@ -78,6 +82,7 @@ public class AddressSpaceBuilder {
         built = true;
         this.server = server; // <-- Сохраняем сервер
         namespace = new CustomNamespace(server, opcUaConfig.getNamespaceUri());
+        namespace.setHistoryProvider(uaHistoryProvider);
         namespace.startup();
         buildAddressSpace();
         serverStatusService.init(namespace);
@@ -328,30 +333,6 @@ public class AddressSpaceBuilder {
         }
     }
 
-//    private void buildHierarchyNode(UaFolderNode parent, HierarchyNode node, Map<Long, List<HierarchyNode>> childrenMap) throws UaException {
-//        UaFolderNode currentFolder = folder(parent, node.getName() + " (ID:" + node.getId() + ")");
-//
-//        // Создаем статистические переменные
-//        createStatVariable(currentFolder, node.getId(), "TotalTags");
-//        createStatVariable(currentFolder, node.getId(), "GoodTags");
-//        createStatVariable(currentFolder, node.getId(), "BadTags");
-//        createStatVariable(currentFolder, node.getId(), "ActiveAlarms");
-//
-//        // Рекурсия по карте в памяти
-//        List<HierarchyNode> children = childrenMap.getOrDefault(node.getId(), List.of());
-//        for (HierarchyNode child : children) {
-//            buildHierarchyNode(currentFolder, child, childrenMap);
-//        }
-//
-//        // Теги, привязанные к этому узлу
-//        List<Tag> tags = tagRepository.findAll().stream()
-//                .filter(t -> t.getHierarchyNode() != null && t.getHierarchyNode().getId().equals(node.getId()))
-//                .toList();
-//        for (Tag tag : tags) {
-//            createTagNode(currentFolder, tag);
-//        }
-//    }
-
 
     private void createStatVariable(UaFolderNode folder, Long hierarchyNodeId, String statName) {
         NodeId nodeId = new NodeId(namespace.getNamespaceIndex(), "Stats/" + hierarchyNodeId + "/" + statName);
@@ -435,7 +416,13 @@ public class AddressSpaceBuilder {
                 .build();
         node.setMinimumSamplingInterval(samplingResolver.resolve(tag));
         node.setValue(new DataValue(new Variant(null), StatusCode.BAD, new DateTime(Instant.now())));
-
+        if (Boolean.TRUE.equals(tag.getHistorize())) {
+            // AccessLevel: CurrentRead(1) | HistoryRead(4) = 5
+            node.setAccessLevel(org.eclipse.milo.opcua.stack.core.types.builtin.unsigned.Unsigned.ubyte(5));
+            node.setUserAccessLevel(org.eclipse.milo.opcua.stack.core.types.builtin.unsigned.Unsigned.ubyte(5));
+            node.setHistorizing(true);
+            historyIndex.register(node.getNodeId(), tag.getId());
+        }
         namespace.getNodeManager().addNode(node);
         parentFolder.addOrganizes(node);
         tagNodes.put(tag.getId(), node);

@@ -6,6 +6,7 @@ import com.opcproxy.core.Variant;
 import com.opcproxy.csv.CsvConnectionService;
 import com.opcproxy.csv.CsvFormatService;
 import com.opcproxy.csv.CsvTagService;
+import com.opcproxy.history.HistoryQueryService;
 import com.opcproxy.opcda.ConnectionState;
 import com.opcproxy.opcda.OpcDaConnectionManager;
 import com.opcproxy.opcda.async.ConnectionTestService;
@@ -52,6 +53,7 @@ import com.vaadin.flow.shared.Registration;
 import com.vaadin.flow.theme.lumo.LumoUtility;
 import jakarta.annotation.security.PermitAll;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -76,6 +78,9 @@ public class MasterDetailView extends VerticalLayout {
     private final HierarchyService hierarchyService;
     private volatile boolean snapshotDirty = false;
     private Runnable tagConfigUnsubscribe;
+
+    @Autowired
+    private HistoryQueryService historyQueryService;
 
     private volatile List<Tag> tagSnapshot = List.of();
     private final OpcDaConnectionManager connectionManager;
@@ -569,7 +574,20 @@ public class MasterDetailView extends VerticalLayout {
         if (q.startsWith("Uncertain")) return "row-warning";
         return null;
     }
-
+    /** H-4: вход в ретроспективу прямо из строки тега. */
+    private com.vaadin.flow.component.Component historyCell(Tag tag) {
+        if (!Boolean.TRUE.equals(tag.getHistorize())) {
+            Span dash = new Span("—");
+            dash.getStyle().set("color", "var(--lumo-tertiary-text-color)");
+            return dash;
+        }
+        Button b = new Button(VaadinIcon.CHART.create());
+        b.addThemeVariants(ButtonVariant.LUMO_TERTIARY_INLINE, ButtonVariant.LUMO_SMALL);
+        b.setTooltipText("История тега " + tag.getName());
+        b.addClickListener(e ->
+                new com.opcproxy.ui.views.HistoryChartDialog(historyQueryService, tag).open());
+        return b;
+    }
     private void buildDetailGrid() {
         detailGrid.setSizeFull();
         detailGrid.addColumn(Tag::getName).setHeader("Tag").setFlexGrow(2).setSortable(true).setResizable(true);
@@ -579,6 +597,7 @@ public class MasterDetailView extends VerticalLayout {
         detailGrid.addComponentColumn(this::tagValueSpan).setHeader("Value").setFlexGrow(1);
         detailGrid.addComponentColumn(this::qualityBadge).setHeader("Quality").setFlexGrow(1);
         detailGrid.addComponentColumn(this::statusIcons).setHeader("Status").setFlexGrow(0).setWidth("110px");
+        detailGrid.addComponentColumn(this::historyCell).setHeader("История").setFlexGrow(0).setWidth("80px"); // ← ДОБАВИТЬ
         detailGrid.setPartNameGenerator(this::detailRowClass);
         detailGrid.setSelectionMode(Grid.SelectionMode.SINGLE);
 
@@ -838,8 +857,15 @@ public class MasterDetailView extends VerticalLayout {
         Button editBtn = new Button("Редактировать тег", new Icon(VaadinIcon.EDIT));
         editBtn.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
         editBtn.addClickListener(e -> editTag(tag.getId()));
-        Button historyBtn = new Button("История (в разработке)", new Icon(VaadinIcon.CHART));
-        historyBtn.setEnabled(false);
+        Button historyBtn = new Button("История", new Icon(VaadinIcon.CHART));
+        boolean historized = Boolean.TRUE.equals(selectedDetailTag.getHistorize());
+        historyBtn.setEnabled(historized);
+        historyBtn.setTooltipText(historized
+                ? "Ретроспектива тега (tag_history / OPC UA HistoryRead)"
+                : "Включите «Историзация» в карточке тега");
+        historyBtn.addClickListener(e ->
+                new com.opcproxy.ui.views.HistoryChartDialog(historyQueryService, selectedDetailTag).open());
+
         HorizontalLayout actions = new HorizontalLayout(editBtn, historyBtn);
         actions.setWidthFull();
         actions.setJustifyContentMode(FlexComponent.JustifyContentMode.CENTER);

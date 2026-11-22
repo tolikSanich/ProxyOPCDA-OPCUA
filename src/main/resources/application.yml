@@ -50,7 +50,7 @@ management:
       application: ${spring.application.name}
   endpoint:
     health:
-      show-details: always
+      show-details: when-authorized
     prometheus:
       enabled: true
 
@@ -65,6 +65,27 @@ app:
     enabled: true      # FIX §2.3: стенд. ПРОД: false + springdoc.api-docs.enabled=false, springdoc.swagger-ui.enabled=false
   os:
     family: windows   # windows | linux (T-18: linux => пустой список + WARN)
+  history:
+    metrics:
+      refresh-ms: 30000
+      initial-delay-ms: 15000
+    partition:
+      enabled: true
+      precreate-months: 3
+      cleanup-default-partition: true
+      cron: "0 15 3 * * *"
+    enabled: true
+    sample-ms: 1000
+    retention-days: 30
+    batch-size: 500
+    max-values-per-node: 10000
+    default-page-size: 5000
+    max-continuation-points-per-session: 250
+    max-continuation-points-global: 10000
+    max-processed-intervals: 10000
+    processed-max-samples: 200000
+    min-processing-interval-ms: 1.0
+
   opcua:
     port: 4840
     hostname: 192.168.56.1

@@ -61,7 +61,7 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         SideNav nav = new SideNav();
         nav.addItem(new SideNavItem("Servers & Tags", MasterDetailView.class));
         nav.addItem(new SideNavItem("Иерархия", HierarchyView.class, VaadinIcon.SITEMAP.create()));
-
+        nav.addItem(new SideNavItem("Тренды", TrendsView.class, VaadinIcon.CHART.create()));
         nav.addItem(new SideNavItem("Import/Export", ImportExportView.class));
         nav.addItem(new SideNavItem("MQTT Dashboard", MqttDashboardView.class));
         nav.addItem(new SideNavItem("Users", UsersView.class));          // ADMIN

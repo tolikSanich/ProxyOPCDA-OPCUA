@@ -69,7 +69,6 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
-
         <!-- Micrometer Prometheus Registry для экспорта метрик в Prometheus -->
         <dependency>
             <groupId>io.micrometer</groupId>

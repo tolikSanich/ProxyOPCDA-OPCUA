@@ -65,6 +65,8 @@ public class TagDialog extends VerticalLayout {
     private final HierarchyService hierarchyService;
     private Runnable onCancelCallback;
 
+    private final Checkbox historizeCheckbox = new Checkbox("Историзация (писать историю)");
+
     private boolean populating = false;
 
     private HorizontalLayout defaultValueContainer;
@@ -610,6 +612,7 @@ public class TagDialog extends VerticalLayout {
         binder.forField(uaSamplingIntervalField)
                 .withConverter(v -> (v == null || v <= 0) ? null : v, v -> v == null ? 0 : v)
                 .bind(Tag::getUaSamplingIntervalMs, Tag::setUaSamplingIntervalMs);
+        binder.bind(historizeCheckbox, Tag::getHistorize, Tag::setHistorize);
         binder.forField(mqttDeadbandField)
                 .withConverter(new com.vaadin.flow.data.converter.Converter<Double, Float>() {
                     @Override
@@ -694,7 +697,7 @@ public class TagDialog extends VerticalLayout {
                 dataTypeBox, readModeBox, refreshPeriodField, uaSamplingIntervalField);
         VerticalLayout tabTypeContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(typeRow));
         VerticalLayout tabUaContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(
-                profileBox, hierarchyNodeBox));
+                profileBox,historizeCheckbox, hierarchyNodeBox));
         VerticalLayout tabMqttContent = UiFormUtils.setupVerticalLayout(new VerticalLayout(
                 publishMqttCheckbox, mqttDeadbandField, mqttHierarchyBox, mqttTopicOverrideField,
                 new Button("Заполнить из иерархии", e -> fillTopicFromHierarchy())));

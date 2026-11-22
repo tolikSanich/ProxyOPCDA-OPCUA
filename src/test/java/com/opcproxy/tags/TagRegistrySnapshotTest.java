@@ -20,6 +20,10 @@ import static org.mockito.Mockito.*;
 /**
  * P-A: проверка TagValueSnapshot-семантики в TagRegistry.
  * Mockito — без Spring-контекста.
+ *
+ * <p>Контракт Q1/T-38: default-подмена применяется при сенсорных Bad/Uncertain,
+ * но НЕ применяется при обрыве сервера (Bad_NotConnected / Bad_DisconnectedByUser)
+ * и при Bad_Disabled — FORCE_GOOD не должен маскировать недоступность источника.
  */
 class TagRegistrySnapshotTest {
 
@@ -41,7 +45,9 @@ class TagRegistrySnapshotTest {
             var f = target.getClass().getDeclaredField(name);
             f.setAccessible(true);
             f.set(target, value);
-        } catch (Exception e) { throw new RuntimeException(e); }
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private Tag daTag(long id, String name) {
@@ -51,6 +57,7 @@ class TagRegistrySnapshotTest {
         t.setSourceType(SourceType.DA);
         t.setDataType(DataType.DOUBLE);
         t.setUseDefaultValue(false);
+        t.setSimulated(false);
         return t;
     }
 
@@ -111,7 +118,6 @@ class TagRegistrySnapshotTest {
         clearInvocations(publisher);
 
         registry.updateTagValue(1L, 42.0, "Bad_NotConnected", t0.plusSeconds(1));
-
         verify(publisher, atLeastOnce()).publishEvent(any());
         assertEquals("Bad_NotConnected", registry.getTagValue(1L).orElseThrow().getQuality());
     }
@@ -148,20 +154,42 @@ class TagRegistrySnapshotTest {
 
         Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
         registry.updateTagValue(1L, 42.0, "Good", t0);
-
         var status = registry.getTagValueByName("T1_status").orElseThrow();
         assertEquals(Boolean.TRUE, status.getValue());
         assertEquals("Good", status.getQuality());
 
         clearInvocations(publisher);
         registry.updateTagValue(1L, null, "Bad_NotConnected", t0.plusSeconds(1));
-
         assertEquals(Boolean.FALSE, status.getValue());
         assertEquals("Good", status.getQuality());
     }
 
+    /**
+     * T-38: подмена применяется при СЕНСОРНОМ Bad (не обрыв сервера).
+     * Было: триггер Bad_NotConnected — после Q1 он намеренно исключён,
+     * поэтому改用 Bad_SensorFailure (данные плохие, канал есть).
+     */
     @Test
     void default_value_applied_for_da_tag() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("0");
+        t.setDefaultQualityMode(DefaultQualityMode.FORCE_GOOD);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Bad_SensorFailure", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertNotNull(tv.getValue(), "Default value must be substituted for sensor-level Bad");
+        assertEquals(0.0, ((Number) tv.getValue()).doubleValue());
+        assertEquals("Good", tv.getQuality());
+    }
+
+    /** Q1: обрыв сервера НЕ маскируется подменой — FORCE_GOOD не делает Good. */
+    @Test
+    void default_value_not_applied_when_server_down() {
         Tag t = daTag(1L, "T1");
         t.setUseDefaultValue(true);
         t.setDefaultValue("0");
@@ -173,8 +201,64 @@ class TagRegistrySnapshotTest {
         registry.updateTagValue(1L, null, "Bad_NotConnected", t0);
 
         var tv = registry.getTagValue(1L).orElseThrow();
-        assertEquals(0.0, ((Number) tv.getValue()).doubleValue());
-        assertEquals("Good", tv.getQuality());
+        assertNull(tv.getValue(), "Server-down must NOT be masked by default value");
+        assertEquals("Bad_NotConnected", tv.getQuality());
+        // _status при этом = false (кружок в UI красный)
+        assertEquals(Boolean.FALSE, registry.getTagValueByName("T1_status").orElseThrow().getValue());
+    }
+
+    /** Q1: принудительное отключение пользователем тоже не маскируется. */
+    @Test
+    void default_value_not_applied_when_disconnected_by_user() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("0");
+        t.setDefaultQualityMode(DefaultQualityMode.FORCE_GOOD);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Bad_DisconnectedByUser", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertNull(tv.getValue());
+        assertEquals("Bad_DisconnectedByUser", tv.getQuality());
+    }
+
+    /** Bad_Disabled (тег выключен) — подмена не применяется. */
+    @Test
+    void default_value_not_applied_when_disabled() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("0");
+        t.setDefaultQualityMode(DefaultQualityMode.FORCE_GOOD);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Bad_Disabled", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertNull(tv.getValue());
+        assertEquals("Bad_Disabled", tv.getQuality());
+    }
+
+    /** KEEP_ORIGINAL: значение подменено, качество остаётся исходным. */
+    @Test
+    void default_value_keep_original_mode() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("7.5");
+        t.setDefaultQualityMode(DefaultQualityMode.KEEP_ORIGINAL);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Uncertain_LastUsableValue", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertEquals(7.5, ((Number) tv.getValue()).doubleValue());
+        assertEquals("Uncertain_LastUsableValue", tv.getQuality());
     }
 
     @Test

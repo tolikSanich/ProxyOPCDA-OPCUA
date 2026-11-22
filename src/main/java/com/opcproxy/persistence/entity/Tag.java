@@ -135,6 +135,10 @@ public class Tag implements Auditable {
 
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
+    /** P0-Historian: писать значения тега в tag_history и отдавать по UA HistoryRead. */
+
+    @Column(nullable = false, columnDefinition = "BOOLEAN NOT NULL DEFAULT FALSE")
+    private Boolean historize = false;
 
     @PrePersist protected void onCreate() { createdAt = updatedAt = LocalDateTime.now(); }
     @PreUpdate protected void onUpdate() { updatedAt = LocalDateTime.now(); }

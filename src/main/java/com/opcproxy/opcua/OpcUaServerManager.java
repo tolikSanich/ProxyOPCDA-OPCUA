@@ -2,6 +2,7 @@ package com.opcproxy.opcua;
 
 import com.opcproxy.config.OpcUaConfig;
 import com.opcproxy.config.UaCertificateManager;
+import com.opcproxy.opcua.history.UaHistoryProvider;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -40,6 +41,7 @@ import java.security.MessageDigest;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Slf4j
 @Component
@@ -49,10 +51,11 @@ import java.util.*;
     private final OpcUaConfig config;
     private final AddressSpaceBuilder addressSpaceBuilder;
     private final UaCertificateManager uaCertificateManager;  // Lombok подхватит
+    private final UaHistoryProvider uaHistoryProvider;
     @Getter
     private volatile OpcUaServer server;
     private final Set<X509Certificate> trustedCertificates =
-            java.util.concurrent.ConcurrentHashMap.newKeySet();
+            ConcurrentHashMap.newKeySet();
     private volatile boolean started = false;
 
     @EventListener(ApplicationReadyEvent.class)
@@ -186,6 +189,17 @@ import java.util.*;
 
             addressSpaceBuilder.build(server);
             log.info("AddressSpace built — starting server (bind :{})…", config.getPort());
+
+// P0-Historian: провайдер привязывается только к серверу.
+// CustomNamespace получит его сам через UaHistoryProvider.getInstance().
+            uaHistoryProvider.bind(server);
+            var historyServiceSet =
+                    new com.opcproxy.opcua.history.HistoryAttributeServiceSet(server, uaHistoryProvider);
+            server.getConfig().getEndpoints().stream()
+                    .map(e -> org.eclipse.milo.opcua.stack.core.util.EndpointUtil.getPath(e.getEndpointUrl()))
+                    .filter(p -> !p.endsWith("/discovery"))
+                    .distinct()
+                    .forEach(p -> server.addServiceSet(p, historyServiceSet));
 
             try {
                 server.startup().get();
