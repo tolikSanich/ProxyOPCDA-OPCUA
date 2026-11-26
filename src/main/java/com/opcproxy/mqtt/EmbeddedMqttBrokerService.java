@@ -229,7 +229,19 @@ public class EmbeddedMqttBrokerService {
             }
         }
     }
-
+    /**
+     * Перезапуск с новыми bindAddress/port.
+     *
+     * <p>start() идемпотентен ({@code if (running) return}) — смену адреса или порта
+     * он НЕ применяет. Поэтому при изменении сетевых параметров нужен явный
+     * stop() перед start(), иначе сокет остаётся на старом адресе.
+     */
+    public void restart() {
+        synchronized (mutex) {
+            stop();
+            start();
+        }
+    }
     /**
      * Применение ТЕКУЩИХ props (после Save в Settings). СИНХРОННО намеренно:
      * гарантирует, что порт уже слушает к моменту пересоздания Paho-клиента

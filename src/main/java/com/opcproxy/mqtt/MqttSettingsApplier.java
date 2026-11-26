@@ -54,6 +54,14 @@ public class MqttSettingsApplier {
         ifPresent(s, "configRefreshMs", v -> props.setConfigRefreshMs(parseInt(v, props.getConfigRefreshMs())));
         ifPresent(s, "embeddedEnabled", v -> props.getEmbedded().setEnabled(Boolean.parseBoolean(v)));
         ifPresent(s, "embeddedPort",    v -> props.getEmbedded().setPort(parseInt(v, props.getEmbedded().getPort())));
+        ifPresent(s, "embeddedBindAddress", v -> {
+            if (v.matches("^(\\d{1,3}\\.){3}\\d{1,3}$") || "localhost".equalsIgnoreCase(v)) {
+                props.getEmbedded().setBindAddress(v);
+            } else {
+                log.warn("MQTT: некорректный embeddedBindAddress='{}' — оставляю '{}'",
+                        v, props.getEmbedded().getBindAddress());
+            }
+        });
         ifPresent(s, "embeddedBind",    v -> props.getEmbedded().setBindAddress(v));
         ifPresent(s, "embeddedRequireAuth", v -> props.getEmbedded().setRequireAuth(Boolean.parseBoolean(v)));
         // ОГРАНИЧЕНИЕ: batchIntervalMs читается @Scheduled(fixedDelayString) при старте

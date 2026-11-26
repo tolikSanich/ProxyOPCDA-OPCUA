@@ -8,6 +8,7 @@ import com.opcproxy.opcua.history.UaHistoryProvider;
 import com.opcproxy.persistence.entity.HierarchyNode;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.repository.HierarchyNodeRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.persistence.repository.TagRepository;
@@ -39,7 +40,9 @@ import java.util.stream.Collectors;
 @Component
 @RequiredArgsConstructor
 public class AddressSpaceBuilder {
-
+    /** Имена stat-узлов узла иерархии — как в buildHierarchyNode/onAssetStatsUpdated. */
+    private static final List<String> STAT_NAMES =
+            List.of("TotalTags", "GoodTags", "BadTags", "ActiveAlarms");
     private static final long STATUS_UNCERTAIN = 0x4000_0000L;
     private static final long STATUS_BAD = 0x8000_0000L;
     private final HistoryIndex historyIndex;
@@ -52,7 +55,18 @@ public class AddressSpaceBuilder {
 
     private final OpcDaConnectionRepository opcDaConnectionRepository;
     private final Map<Long, UaFolderNode> hierarchyFolders = new ConcurrentHashMap<>();
+
     private final Map<Long, UaFolderNode> sourceFolders = new ConcurrentHashMap<>();
+    /** Кэш Tags/Unassigned: folder() создаёт новый узел, повторно вызывать нельзя. */
+    private UaFolderNode unassignedFolder;
+
+    /** tagId → NodeId папки, в которой узел реально лежит (для детекта переноса). */
+    private final Map<Long, NodeId> tagParentFolder = new ConcurrentHashMap<>();
+    /** tagId → DataType, с которым узел реально создан (для детекта смены типа). */
+    private final Map<Long, DataType> tagDataType =
+            new ConcurrentHashMap<>();
+    /** hierarchyNodeId → parentId (0 = Tags); для детекта смены родителя папки. */
+    private final Map<Long, Long> folderParentId = new ConcurrentHashMap<>();
 
     private final TagRegistry tagRegistry;
     private final TagRepository tagRepository;
@@ -159,70 +173,232 @@ public class AddressSpaceBuilder {
 
     private synchronized void syncAll() {
         if (namespace == null) return;
+
+        syncHierarchyFolders();
+
         Map<Long, Tag> db = tagRepository.findAll().stream()
                 .collect(Collectors.toMap(Tag::getId, t -> t));
 
-        // Удалить теги, которых больше нет
-        new HashSet<>(tagNodes.keySet()).stream()
-                .filter(id -> !db.containsKey(id))
-                .forEach(this::removeTagNode);
+        int removed = 0;
+        for (Long id : new HashSet<>(tagNodes.keySet())) {
+            if (!db.containsKey(id)) { removeTagNode(id); removed++; }
+        }
 
+        int failed = 0;
         for (Tag t : db.values()) {
-            UaVariableNode n = tagNodes.get(t.getId());
-            if (n == null) {
-                try {
-                    UaFolderNode f = t.getHierarchyNode() != null
-                            ? hierarchyFolders.getOrDefault(t.getHierarchyNode().getId(), tagsFolder)
-                            : tagsFolder;
-                    createTagNode(f, t);
-                } catch (UaException ex) {
-                    log.warn("syncAll createTagNode({}): {}", t.getName(), ex.getMessage());
-                }
-            } else {
-                n.setBrowseName(new QualifiedName(namespace.getNamespaceIndex(), t.getName()));
-                n.setDisplayName(LocalizedText.english(t.getName()));
-                n.setMinimumSamplingInterval(samplingResolver.resolve(t));
-                n.setDataType(getOpcUaDataType(t.getDataType() != null ? t.getDataType().name() : null));
-                applyRegistryValue(n, t.getId());
-            }
-
-            // _status
-            boolean needStatus = Boolean.TRUE.equals(t.getUseDefaultValue());
-            boolean hasStatus = statusNodes.containsKey(t.getId());
-            if (needStatus && !hasStatus) createStatusNode(t);
-            else if (!needStatus && hasStatus) removeStatusNode(t.getId());
-            else if (needStatus && hasStatus) {
-                UaVariableNode sn = statusNodes.get(t.getId());
-                sn.setBrowseName(new QualifiedName(namespace.getNamespaceIndex(),
-                        t.getName() + TagRegistry.STATUS_SUFFIX));
-                sn.setDisplayName(LocalizedText.english(t.getName() + TagRegistry.STATUS_SUFFIX));
-            }
-            // внутри цикла по тегам, после _status-блока:
-            if (Boolean.TRUE.equals(t.getSimulated()) && !simulationProps.containsKey(t.getId())) {
-                createSimulationProperties(t);
-            } else if (!Boolean.TRUE.equals(t.getSimulated()) && simulationProps.containsKey(t.getId())) {
-                Map<String, NodeId> props = simulationProps.remove(t.getId());
-                props.values().forEach(this::removeNodeIfPresent);
-            }
-            try { alarmConditionService.removeAlarm(t.getId()); } catch (Exception ignore) { }
-            if (TagAttributesConfig.parse(t.getAttributes()).effectiveAlarmEnabled()) {
-                UaFolderNode af = t.getHierarchyNode() != null
-                        ? hierarchyFolders.getOrDefault(t.getHierarchyNode().getId(), tagsFolder)
-                        : tagsFolder;
-                try {
-                    NodeId alarmNodeId = alarmConditionService.createAlarmForTag(server, namespace, t, af);
-                    if (alarmNodeId != null) {
-                        n.addReference(new Reference(n.getNodeId(), NodeIds.HasCondition,
-                                alarmNodeId.expanded(), true));
-                    }
-                } catch (UaException ex) {
-                    log.warn("syncAll alarm({}): {}", t.getName(), ex.getMessage());
-                }
+            // Изоляция: один проблемный тег НЕ обрывает синхронизацию остальных.
+            try {
+                syncOneTag(t);
+            } catch (Exception ex) {
+                failed++;
+                log.warn("UA syncAll tag '{}' (id={}): {}", t.getName(), t.getId(), ex.toString());
             }
         }
 
-        // Sources (P0-20): синхронизация папок серверов
         syncSourceFolders();
+        log.info("UA syncAll: тегов в БД={} · узлов в кэше={} · удалено={} · ошибок={}",
+                db.size(), tagNodes.size(), removed, failed);
+    }
+
+    /** Синхронизация одного тега: узел, _status, simulation-properties, аларм. */
+    private void syncOneTag(Tag t) throws UaException {
+        UaVariableNode n = tagNodes.get(t.getId());
+        if (n == null) {
+            createTagNode(targetFolderFor(t), t);
+            n = tagNodes.get(t.getId());          // ФИКС: узел создан — берём ссылку
+        } else {
+            n.setBrowseName(new QualifiedName(namespace.getNamespaceIndex(), t.getName()));
+            n.setDisplayName(LocalizedText.english(t.getName()));
+            n.setMinimumSamplingInterval(samplingResolver.resolve(t));
+            n.setDataType(getOpcUaDataType(t.getDataType() != null ? t.getDataType().name() : null));
+            applyRegistryValue(n, t.getId());
+            // привязка к иерархии изменилась → переносим узел
+            UaFolderNode target = targetFolderFor(t);
+            NodeId was = tagParentFolder.get(t.getId());
+            if (was == null || !was.equals(target.getNodeId())) {
+                removeTagNode(t.getId());
+                createTagNode(target, t);
+                n = tagNodes.get(t.getId());
+                log.info("UA: тег '{}' → папка '{}'", t.getName(), target.getBrowseName().getName());
+            }
+        }
+        if (n == null) return;
+
+        boolean needStatus = Boolean.TRUE.equals(t.getUseDefaultValue());
+        boolean hasStatus = statusNodes.containsKey(t.getId());
+        if (needStatus && !hasStatus) createStatusNode(t);
+        else if (!needStatus && hasStatus) removeStatusNode(t.getId());
+        else if (needStatus && hasStatus) {
+            UaVariableNode sn = statusNodes.get(t.getId());
+            sn.setBrowseName(new QualifiedName(namespace.getNamespaceIndex(),
+                    t.getName() + TagRegistry.STATUS_SUFFIX));
+            sn.setDisplayName(LocalizedText.english(t.getName() + TagRegistry.STATUS_SUFFIX));
+        }
+
+        if (Boolean.TRUE.equals(t.getSimulated()) && !simulationProps.containsKey(t.getId())) {
+            createSimulationProperties(t);
+        } else if (!Boolean.TRUE.equals(t.getSimulated()) && simulationProps.containsKey(t.getId())) {
+            simulationProps.remove(t.getId()).values().forEach(this::removeNodeIfPresent);
+        }
+
+        // removeAlarm() не снимает узел из NodeManager → пересоздание даёт
+        // NODE_ID_COLLISION. Создаём только при отсутствии.
+        NodeId alarmId = new NodeId(namespace.getNamespaceIndex(), "Alarms/" + t.getId());
+        boolean alarmExists = namespace.getNodeManager().getNode(alarmId).isPresent();
+        boolean wantAlarm = TagAttributesConfig.parse(t.getAttributes()).effectiveAlarmEnabled();
+        if (wantAlarm && !alarmExists) {
+            try {
+                NodeId created = alarmConditionService.createAlarmForTag(
+                        server, namespace, t, targetFolderFor(t));
+                if (created != null) {
+                    n.addReference(new Reference(n.getNodeId(), NodeIds.HasCondition,
+                            created.expanded(), true));
+                }
+            } catch (Exception ex) {
+                log.warn("UA alarm({}): {}", t.getName(), ex.toString());
+            }
+        } else if (!wantAlarm && alarmExists) {
+            try { alarmConditionService.removeAlarm(t.getId()); } catch (Exception ignore) { }
+            removeNodeIfPresent(alarmId);
+        }
+    }
+
+    // ==================================================================
+    // Синхронизация иерархии в AddressSpace без перезапуска
+    // ==================================================================
+
+    /** Идемпотентный доступ к Tags/Unassigned (создан в buildAddressSpace). */
+    private UaFolderNode unassignedFolder() {
+        if (unassignedFolder != null) return unassignedFolder;
+        NodeId id = new NodeId(namespace.getNamespaceIndex(),
+                tagsFolder.getBrowseName().getName() + "/Unassigned");
+        var existing = namespace.getNodeManager().getNode(id).orElse(null);
+        unassignedFolder = (existing instanceof UaFolderNode f)
+                ? f : folder(tagsFolder, "Unassigned");
+        return unassignedFolder;
+    }
+    /** Куда тег должен лежать по текущей конфигурации. */
+    private UaFolderNode targetFolderFor(Tag t) {
+        if (t.getHierarchyNode() == null) return unassignedFolder();
+        return hierarchyFolders.getOrDefault(t.getHierarchyNode().getId(), unassignedFolder());
+    }
+
+    /** Папки узлов иерархии: создать новые (+stat-узлы), переименовать, удалить. */
+    private void syncHierarchyFolders() {
+        List<HierarchyNode> all = hierarchyRepository.findAll();
+        Map<Long, HierarchyNode> byId = new HashMap<>();
+        for (HierarchyNode n : all) byId.put(n.getId(), n);
+
+        for (Long id : new HashSet<>(hierarchyFolders.keySet())) {
+            if (byId.containsKey(id)) continue;
+            for (String stat : STAT_NAMES) {
+                UaVariableNode sn = statNodes.remove(id + "." + stat);
+                if (sn != null) removeWithRef(hierarchyFolders.get(id), sn.getNodeId());
+            }
+            UaFolderNode f = hierarchyFolders.remove(id);
+            if (f != null) removeWithRef(tagsFolder, f.getNodeId());
+            log.info("UA: папка иерархии id={} удалена", id);
+        }
+
+        List<HierarchyNode> ordered = new ArrayList<>(all);
+        ordered.sort(Comparator.comparingInt(n -> hierarchyDepth(n, byId)));
+
+        for (HierarchyNode n : ordered) {
+            Long parentId = n.getParent() != null ? n.getParent().getId() : 0L;
+            UaFolderNode parent = parentId == 0L
+                    ? tagsFolder
+                    : hierarchyFolders.getOrDefault(parentId, tagsFolder);
+            String browse = n.getName() + " (ID:" + n.getId() + ")";
+
+            UaFolderNode f = hierarchyFolders.get(n.getId());
+            if (f == null) {
+                f = folder(parent, browse);
+                hierarchyFolders.put(n.getId(), f);
+                log.info("UA: создана папка '{}' под '{}'", browse, parent.getBrowseName().getName());
+            } else if (!browse.equals(f.getBrowseName().getName())) {
+                f.setBrowseName(new QualifiedName(namespace.getNamespaceIndex(), browse));
+                f.setDisplayName(LocalizedText.english(browse));
+            }
+
+            if (!statNodes.containsKey(n.getId() + ".TotalTags")) {
+                for (String stat : STAT_NAMES) createStatVariable(f, n.getId(), stat);
+            }
+        }
+    }
+
+    /**
+     * Снимает папку узла, все её папки-потомки и их stat-узлы.
+     * Узлы тегов не трогаем: их перенесёт reparentMovedTags() — он вызывает
+     * removeTagNode()/createTagNode(), а NodeId тега ("Tags/&lt;id&gt;") не меняется.
+     */
+    private void dropFolderSubtree(Long rootId, Map<Long, HierarchyNode> byId) {
+        Set<Long> affected = new HashSet<>();
+        affected.add(rootId);
+        boolean grew = true;
+        while (grew) {
+            grew = false;
+            for (HierarchyNode n : byId.values()) {
+                Long p = n.getParent() != null ? n.getParent().getId() : null;
+                if (p != null && affected.contains(p) && affected.add(n.getId())) grew = true;
+            }
+        }
+        for (Long id : affected) {
+            for (String stat : STAT_NAMES) {
+                UaVariableNode sn = statNodes.remove(id + "." + stat);
+                if (sn != null) removeNodeIfPresent(sn.getNodeId());
+            }
+            UaFolderNode f = hierarchyFolders.remove(id);
+            folderParentId.remove(id);
+            if (f != null) removeNodeIfPresent(f.getNodeId());
+        }
+    }
+
+    /**
+     * Stat-узлы узла иерархии — тем же штатным методом, что и при build(),
+     * поэтому NodeId совпадают с созданными при старте ("Stats/<id>/<name>").
+     * Guard по ключу карты: createStatVariable не идемпотентен.
+     */
+    private void ensureStatNodes(Long hierarchyNodeId, UaFolderNode folder) {
+        if (statNodes.containsKey(hierarchyNodeId + ".TotalTags")) return;
+        for (String stat : STAT_NAMES) {
+            createStatVariable(folder, hierarchyNodeId, stat);
+        }
+    }
+
+
+
+    private int hierarchyDepth(HierarchyNode n, Map<Long, HierarchyNode> byId) {
+        int d = 0;
+        Set<Long> seen = new HashSet<>();
+        HierarchyNode p = n.getParent();
+        while (p != null && d < 64) {
+            if (!seen.add(p.getId())) break;
+            d++;
+            HierarchyNode cur = byId.get(p.getId());
+            p = cur != null ? cur.getParent() : null;
+        }
+        return d;
+    }
+
+    /**
+     * Перенос узлов тегов в папки, соответствующие текущей привязке.
+     * NodeId тега ("Tags/&lt;id&gt;") не меняется, поэтому registered nodes
+     * и HistoryRead у клиента продолжают работать по тому же идентификатору.
+     */
+    private void reparentMovedTags() {
+        for (Tag t : tagRepository.findAll()) {
+            if (!tagNodes.containsKey(t.getId())) continue;
+            UaFolderNode target = targetFolderFor(t);
+            NodeId was = tagParentFolder.get(t.getId());
+            if (was != null && was.equals(target.getNodeId())) continue;
+            try {
+                removeTagNode(t.getId());
+                createTagNode(target, t);
+                log.info("UA: тег '{}' → папка '{}'", t.getName(), target.getBrowseName().getName());
+            } catch (Exception ex) {
+                log.warn("UA reparent({}): {}", t.getName(), ex.getMessage());
+            }
+        }
     }
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
     public void onConnectionConfigChanged(com.opcproxy.opcda.async.ConnectionConfigChangedEvent e) {
@@ -269,34 +445,92 @@ public class AddressSpaceBuilder {
     }
 
     private void removeNodeIfPresent(NodeId id) {
+        if (id == null || namespace == null) return;
         try {
-            namespace.getNodeManager().removeNode(id);
+            var node = namespace.getNodeManager().getNode(id).orElse(null);
+            if (node != null) namespace.getNodeManager().removeNode(node);
         } catch (Exception ex) {
-            log.debug("removeNodeIfPresent({}): {}", id, ex.getMessage());
+            log.warn("removeNodeIfPresent({}): {}", id, ex.toString());
+        }
+    }
+    /** Папка по NodeId (для снятия Organizes-ссылки при удалении). */
+    private UaFolderNode folderByNodeId(NodeId id) {
+        if (id == null || namespace == null) return null;
+        var n = namespace.getNodeManager().getNode(id).orElse(null);
+        return n instanceof UaFolderNode f ? f : null;
+    }
+
+
+
+    /**
+     * Снять узел ВМЕСТЕ с Organizes-ссылкой родителя — иначе Browse продолжает
+     * его возвращать (тот же порядок, что в ServerStatusOpcUaService).
+     */
+    private void removeWithRef(UaFolderNode parent, NodeId childId) {
+        if (childId == null || namespace == null) return;
+        if (parent != null) {
+            try {
+                parent.removeReference(new Reference(parent.getNodeId(), NodeIds.Organizes,
+                        childId.expanded(), true));
+            } catch (Exception ex) {
+                log.warn("UA: не снята ссылка {} → {}: {}", parent.getNodeId(), childId, ex.toString());
+            }
+        }
+        var node = namespace.getNodeManager().getNode(childId).orElse(null);
+        try {
+            if (node != null) namespace.getNodeManager().removeNode(node);
+        } catch (Exception ex) {
+            log.warn("UA: removeNode({}) не удался: {}", childId, ex.toString());
+        }
+        if (namespace.getNodeManager().getNode(childId).isPresent()) {
+            log.warn("UA: узел {} ОСТАЛСЯ в NodeManager — клиент продолжит его видеть", childId);
         }
     }
 
     private void removeTagNode(Long tagId) {
+        NodeId parentId = tagParentFolder.remove(tagId);
+        if (namespace != null) {
+            historyIndex.unregister(new NodeId(namespace.getNamespaceIndex(), "Tags/" + tagId));
+        }
         Map<String, NodeId> props = simulationProps.remove(tagId);
-        if (props != null) {
-            props.values().forEach(this::removeNodeIfPresent);
-        }
+        if (props != null) props.values().forEach(this::removeNodeIfPresent);
+
         UaVariableNode n = tagNodes.remove(tagId);
-        if (n != null) {
-            try { namespace.getNodeManager().removeNode(n.getNodeId()); }
-            catch (Exception ex) { log.debug("removeTagNode({}): {}", tagId, ex.getMessage()); }
-        }
+        NodeId nodeId = n != null ? n.getNodeId()
+                : new NodeId(namespace.getNamespaceIndex(), "Tags/" + tagId);
+        removeWithRef(folderByNodeId(parentId), nodeId);
+
         removeStatusNode(tagId);
         try { alarmConditionService.removeAlarm(tagId); }
-        catch (Exception ex) { log.debug("removeAlarm({}): {}", tagId, ex.getMessage()); }
+        catch (Exception ex) { log.warn("removeAlarm({}): {}", tagId, ex.toString()); }
     }
-
+    /**
+     * Тип тега изменился (автокоррекция или правка в карточке) — атрибут DataType
+     * узла UA неизменяем на живом узле, поэтому пересоздаём. NodeId = "Tags/<id>"
+     * сохраняется, registered nodes клиента продолжают работать.
+     */
+    private void rebuildIfTypeChanged() {
+        for (Tag t : tagRepository.findAll()) {
+            if (!tagNodes.containsKey(t.getId())) continue;
+            var was = tagDataType.get(t.getId());
+            if (was == t.getDataType()) continue;      // enum: сравнение по идентичности
+            UaFolderNode parent = targetFolderFor(t);
+            try {
+                removeTagNode(t.getId());
+                createTagNode(parent, t);
+                log.info("UA: тег '{}' пересоздан — DataType {} → {}",
+                        t.getName(), was, t.getDataType());
+            } catch (Exception ex) {
+                log.warn("UA rebuild type({}): {}", t.getName(), ex.getMessage());
+            }
+        }
+    }
     private void removeStatusNode(Long tagId) {
         UaVariableNode sn = statusNodes.remove(tagId);
-        if (sn != null) {
-            try { namespace.getNodeManager().removeNode(sn.getNodeId()); }
-            catch (Exception ex) { log.debug("removeStatusNode({}): {}", tagId, ex.getMessage()); }
-        }
+        NodeId id = sn != null ? sn.getNodeId()
+                : (namespace == null ? null
+                : new NodeId(namespace.getNamespaceIndex(), "Tags/" + tagId + TagRegistry.STATUS_SUFFIX));
+        removeWithRef(tagsFolder, id);
     }
     private void createReadonlyString(UaFolderNode parent, String nodeIdSuffix,
                                       String browseName, String initialValue) {
@@ -404,7 +638,15 @@ public class AddressSpaceBuilder {
     }
 
     private void createTagNode(UaFolderNode parentFolder, Tag tag) throws UaException {
+
         NodeId nodeId = new NodeId(namespace.getNamespaceIndex(), "Tags/" + tag.getId());
+        // Остаток от неудачного удаления → addNode даст NODE_ID_COLLISION,
+        // и тег не появится в дереве. Снимаем принудительно.
+        if (namespace.getNodeManager().getNode(nodeId).isPresent()) {
+            log.warn("UA: NodeId {} уже существует — снимаю остаток перед созданием '{}'",
+                    nodeId, tag.getName());
+            removeWithRef(folderByNodeId(tagParentFolder.get(tag.getId())), nodeId);
+        }
         UaVariableNode node = new UaVariableNode.UaVariableNodeBuilder(namespace.getNodeContext())
                 .setNodeId(nodeId)
                 .setBrowseName(new QualifiedName(namespace.getNamespaceIndex(), tag.getName()))
@@ -448,6 +690,14 @@ public class AddressSpaceBuilder {
         applyRegistryValue(node, tag.getId());
         if (Boolean.TRUE.equals(tag.getSimulated())) {
             createSimulationProperties(tag);
+        }
+        tagParentFolder.put(tag.getId(), parentFolder.getNodeId());
+        if (namespace.getNodeManager().getNode(nodeId).isEmpty()) {
+            log.warn("UA: тег '{}' ({}) НЕ добавлен в NodeManager — в дереве его не будет",
+                    tag.getName(), nodeId);
+        } else {
+            log.info("UA: узел '{}' создан в папке '{}' (NodeId {})",
+                    tag.getName(), parentFolder.getBrowseName().getName(), nodeId);
         }
     }
     private void createSimulationProperties(Tag tag) {
@@ -648,6 +898,11 @@ public class AddressSpaceBuilder {
                 try {
                     return new DateTime(java.util.Date.from(java.time.Instant.parse(s)));
                 } catch (Exception ignore) { /* не ISO — отдаём как есть, как было */ }
+            }
+            // FILETIME / java-millis / OLE-double / ISO-строка → DateTime
+            if (raw instanceof Number || raw instanceof String) {
+                java.time.Instant i = com.opcproxy.opcda.DaValueNormalizer.toInstant(raw);
+                if (i != null) return new DateTime(i);
             }
         }
         return raw;

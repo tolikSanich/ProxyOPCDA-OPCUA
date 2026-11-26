@@ -18,7 +18,7 @@ spring:
   jpa:
     open-in-view: false
     hibernate:
-      ddl-auto: update
+      ddl-auto: validate
     properties:
       hibernate:
 #        dialect: org.hibernate.dialect.PostgreSQLDialect
@@ -33,6 +33,7 @@ spring:
     locations: classpath:db/migration
     baseline-on-migrate: true
     baseline-version: 1
+    validate-on-migrate: true
   # Security (Базовая настройка, будет доработана в SecurityConfig)
 #  security:
 #    user:
@@ -61,6 +62,16 @@ springdoc:
     enabled: true
 
 app:
+  tags:
+    auto-type-correct:
+      enabled: true      # выключить, если типы правятся только вручную
+      max-per-run: 50
+  alarm:
+    enabled: true
+    sample-ms: 500
+    tag-refresh-ms: 10000
+    retention-days: 90
+    max-rows: 5000
   swagger:
     enabled: true      # FIX §2.3: стенд. ПРОД: false + springdoc.api-docs.enabled=false, springdoc.swagger-ui.enabled=false
   os:
@@ -112,7 +123,7 @@ app:
     status-sampling-interval-ms: 1000
 
   mqtt:
-    watchdog-interval-ms: ${MQTT_WATCHDOG_INTERVAL_MS:10000}  # P0-1: ретрай первичного коннекта
+    watchdog-interval-ms: ${MQTT_WATCHDOG_INTERVAL_MS:2000}  # P0-1: ретрай первичного коннекта
     enabled: ${MQTT_ENABLED:true}
     broker: ${MQTT_BROKER:tcp://localhost:1883}
     client-id: ${MQTT_CLIENT_ID:opc-da-ua-proxy}
@@ -129,10 +140,10 @@ app:
     # Интервал проверки конфигурации
     config-refresh-ms: ${MQTT_CONFIG_REFRESH_MS:5000}
     embedded:
-      enabled: ${MQTT_EMBEDDED_ENABLED:false}
+      enabled: ${MQTT_EMBEDDED_ENABLED:true}
       port: ${MQTT_EMBEDDED_PORT:1883}
-      bind-address: ${MQTT_EMBEDDED_BIND:127.0.0.1}   # 0.0.0.0 = доступ по сети (не для анонима в проде)
-      require-auth: ${MQTT_EMBEDDED_AUTH:false}       # клиенты = логин/пароль публикатора (Settings → MQTT)
+      bind-address: ${MQTT_EMBEDDED_BIND:0.0.0.0}   # 127.0.0.1 - 0.0.0.0 = доступ по сети (не для анонима в проде)
+      require-auth: ${MQTT_EMBEDDED_AUTH:true}       # клиенты = логин/пароль публикатора (Settings → MQTT)
   csv:
     separator: ";"
     encoding: "UTF-8"
@@ -173,6 +184,7 @@ logging:
     com.opcproxy.mqtt: WARN
     com.opcproxy.opcda: DEBUG
     com.opcproxy: INFO
+    com.opcproxy.alarm: DEBUG
     com.opcproxy.opcua: INFO
     com.opcproxy.calc: ERROR
     org.eclipse.milo: WARN

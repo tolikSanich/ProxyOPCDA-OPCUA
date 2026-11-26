@@ -50,17 +50,17 @@ public class ConnectionCredentialsResolver {
                 }
                 return new ResolvedCredentials(username, password, domain, CredentialSource.USER_OPC,
                         user.getId());
-
-//                return new ResolvedCredentials(
-//                        firstNonBlank(b.getUsernameOverride(), user.getUsername()),
-//                        passwordCipher.decrypt(firstNonBlank(
-//                                b.getPasswordOverrideEncrypted(), user.getPasswordEncrypted())),
-//                        firstNonBlank(b.getDomainOverride(), user.getDomain(), ""),
-//                        CredentialSource.USER_OPC, user.getId());
             }
         }
 
         // Legacy fallback (поля OpcDaConnection; удалим отдельным решением после обкатки)
+        if (conn.getId() != null) {
+            throw new IllegalStateException(
+                    "Подключение '" + conn.getName() + "' (id=" + conn.getId() + ") "
+                            + "не имеет привязки к учётной записи. Этап 9: legacy-поля не используются. "
+                            + "Создайте учётку в Users OPC и выберите её в подключении, "
+                            + "либо выполните перенос на /credentials-migration.");
+        }
         if (conn.getUsername() == null || conn.getUsername().isBlank()
                 || conn.getPasswordEncrypted() == null || conn.getPasswordEncrypted().isBlank()) {
             throw new IllegalStateException(

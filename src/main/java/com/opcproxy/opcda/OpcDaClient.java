@@ -702,6 +702,7 @@ public class OpcDaClient {
                     String q = OpcDaValues.parseOpcQualityDetailed(st.getQuality());
                     Object v = q.startsWith("Good")
                             ? OpcDaValues.unwrapVariant(st.getValue()) : null;
+
                     if (v instanceof String s) {
                         v = OpcDaValues.fixCyrillicMojibake(s);
                     }

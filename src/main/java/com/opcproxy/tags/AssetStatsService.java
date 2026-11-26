@@ -1,6 +1,8 @@
 package com.opcproxy.tags;
 
 import com.opcproxy.core.Quality;
+import com.opcproxy.core.Variant;
+import com.opcproxy.opcda.async.TagConfigChangedEvent;
 import com.opcproxy.persistence.entity.HierarchyNode;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.repository.HierarchyNodeRepository;
@@ -10,18 +12,48 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+/**
+ * Статистика узлов иерархии (Asset Model) в реальном времени.
+ *
+ * <p>Считает TotalTags / GoodTags / BadTags / ActiveAlarms для узла и
+ * агрегирует вверх по дереву через кэш родителей (без обращений к БД).
+ *
+ * <p>Инварианты:
+ * <ul>
+ *   <li>пересборка и обработка значений сериализованы одним монитором —
+ *       слушатель не видит наполовину очищенные карты;</li>
+ *   <li>события публикуются ВНЕ лока (UA-обновления не держат монитор);</li>
+ *   <li>после пересборки событие приходит на КАЖДЫЙ узел иерархии, а не только
+ *       на присутствующие в кэше — узел, потерявший все теги, получает нули;</li>
+ *   <li>пересборка объединяется (debounce 300 мс): burst CSV-импорта даёт один
+ *       проход вместо N;</li>
+ *   <li>обход родителей защищён от цикла в parent_id;</li>
+ *   <li>total задаётся только пересборкой — слушатель значений меняет лишь
+ *       good/bad/alarm, поэтому счётчик тегов не дрейфует.</li>
+ * </ul>
+ */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class AssetStatsService {
+
+    /** Защита от цикла в parent_id при агрегации вверх. */
+    private static final int MAX_DEPTH = 64;
 
     private final TagRepository tagRepository;
     private final HierarchyNodeRepository hierarchyRepository;
@@ -30,8 +62,11 @@ public class AssetStatsService {
 
     private final Map<Long, NodeStatsDto> statsCache = new ConcurrentHashMap<>();
     private final Map<Long, Long> tagToNodeMap = new ConcurrentHashMap<>();
-    private final Map<Long, Long> parentMap = new ConcurrentHashMap<>(); // Кеш связей
+    private final Map<Long, Long> parentMap = new ConcurrentHashMap<>();
     private final Map<Long, TagState> lastStates = new ConcurrentHashMap<>();
+
+    /** Отложенная пересборка: burst событий конфигурации → один проход. */
+    private final AtomicBoolean rebuildPending = new AtomicBoolean(false);
 
     private record TagState(boolean isGood, boolean isAlarm) {}
 
@@ -41,53 +76,89 @@ public class AssetStatsService {
         log.info("AssetStatsService initialized. Nodes in cache: {}", statsCache.size());
     }
 
-    public synchronized void rebuildCache() {
-        statsCache.clear();
-        tagToNodeMap.clear();
-        parentMap.clear();
-        lastStates.clear();
+    /**
+     * Конфигурация изменилась (тег создан/удалён/перепривязан, узел иерархии
+     * изменён). Не пересобираем синхронно — помечаем и объединяем.
+     */
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
+    public void onTagConfigChanged(TagConfigChangedEvent event) {
+        rebuildPending.set(true);
+    }
 
-        // 1. Загружаем все узлы и строим карту родителей
-        List<HierarchyNode> allNodes = hierarchyRepository.findAll();
-        for (HierarchyNode n : allNodes) {
-            if (n.getParent() != null) {
-                parentMap.put(n.getId(), n.getParent().getId());
-            }
+    /** Debounce: не чаще одного прохода в 300 мс. */
+    @Scheduled(fixedDelay = 300)
+    public void flushPendingRebuild() {
+        if (rebuildPending.compareAndSet(true, false)) {
+            rebuildCache();
         }
+    }
 
-        // 2. Загружаем все теги и строим карту привязки
-        List<Tag> allTags = tagRepository.findAll();
-        for (Tag tag : allTags) {
-            if (tag.getHierarchyNode() != null) {
-                tagToNodeMap.put(tag.getId(), tag.getHierarchyNode().getId());
+    /**
+     * Полная пересборка. Атомарна относительно onTagValueUpdated: карты
+     * подменяются целиком под тем же монитором, который берёт слушатель.
+     */
+    public void rebuildCache() {
+        List<AssetStatsUpdatedEvent> outbox = new ArrayList<>();
+
+        synchronized (this) {
+            Map<Long, NodeStatsDto> newStats = new HashMap<>();
+            Map<Long, Long> newTagToNode = new HashMap<>();
+            Map<Long, Long> newParents = new HashMap<>();
+            Map<Long, TagState> newStates = new HashMap<>();
+            Set<Long> allNodeIds = new LinkedHashSet<>();
+
+            for (HierarchyNode n : hierarchyRepository.findAll()) {
+                allNodeIds.add(n.getId());
+                if (n.getParent() != null) {
+                    newParents.put(n.getId(), n.getParent().getId());
+                }
             }
-        }
 
-        // 3. Первичный подсчет
-        for (Tag tag : allTags) {
-            Long nodeId = tagToNodeMap.get(tag.getId());
-            if (nodeId != null) {
+            for (Tag tag : tagRepository.findAll()) {
+                if (tag.getHierarchyNode() == null || tag.getId() == null) continue;
+                Long nodeId = tag.getHierarchyNode().getId();
+                newTagToNode.put(tag.getId(), nodeId);
+
                 boolean isGood = false;
                 boolean isAlarm = false;
-
                 TagValueSnapshot snap = tagRegistry.getSnapshot(tag.getId());
                 if (snap != null) {
                     isGood = Quality.of(snap.quality()).isGood();
                     isAlarm = isAlarm(snap.attributes());
                 }
-                lastStates.put(tag.getId(), new TagState(isGood, isAlarm));
-                applyDelta(nodeId, 1, isGood ? 1 : 0, isGood ? 0 : 1, isAlarm ? 1 : 0, false);
+                newStates.put(tag.getId(), new TagState(isGood, isAlarm));
+                accumulate(newStats, newParents, nodeId,
+                        1, isGood ? 1 : 0, isGood ? 0 : 1, isAlarm ? 1 : 0);
+            }
+
+            statsCache.clear();
+            statsCache.putAll(newStats);
+            tagToNodeMap.clear();
+            tagToNodeMap.putAll(newTagToNode);
+            parentMap.clear();
+            parentMap.putAll(newParents);
+            lastStates.clear();
+            lastStates.putAll(newStates);
+
+            // Событие на КАЖДЫЙ узел: пустой обязан получить нули, иначе
+            // UA-узел сохранит прежнее значение (updateStat только обновляет).
+            for (Long nodeId : allNodeIds) {
+                outbox.add(new AssetStatsUpdatedEvent(nodeId,
+                        statsCache.getOrDefault(nodeId, NodeStatsDto.EMPTY)));
             }
         }
 
-        // Оповещаем OPC UA об обновлении после пересборки
-        for (Long nodeId : statsCache.keySet()) {
-            eventPublisher.publishEvent(new AssetStatsUpdatedEvent(nodeId, getStats(nodeId)));
-        }
+        // Публикация вне лока: AddressSpaceBuilder.updateStat не должен
+        // удерживать монитор статистики.
+        outbox.forEach(eventPublisher::publishEvent);
     }
 
+    /**
+     * Изменение значения/качества/атрибутов тега.
+     * synchronized — тот же монитор, что у rebuildCache().
+     */
     @EventListener
-    public void onTagValueUpdated(TagValueUpdatedEvent event) {
+    public synchronized void onTagValueUpdated(TagValueUpdatedEvent event) {
         Long tagId = event.getTagId();
         Long nodeId = tagToNodeMap.get(tagId);
         if (nodeId == null) return;
@@ -95,53 +166,78 @@ public class AssetStatsService {
         boolean newIsGood = Quality.of(event.getQuality()).isGood();
         boolean newIsAlarm = isAlarm(event.getAttributes());
 
-        TagState oldState = lastStates.getOrDefault(tagId, new TagState(false, false));
-
-        int dGood = (newIsGood ? 1 : 0) - (oldState.isGood ? 1 : 0);
-        int dBad = (!newIsGood ? 1 : 0) - (!oldState.isGood ? 1 : 0);
-        int dAlarm = (newIsAlarm ? 1 : 0) - (oldState.isAlarm ? 1 : 0);
-
-        if (dGood != 0 || dBad != 0 || dAlarm != 0) {
-            lastStates.put(tagId, new TagState(newIsGood, newIsAlarm));
-            applyDelta(nodeId, 0, dGood, dBad, dAlarm, true);
+        TagState prev = lastStates.get(tagId);
+        if (prev != null && prev.isGood() == newIsGood && prev.isAlarm() == newIsAlarm) {
+            return;   // состояние не изменилось — нечего пересчитывать
         }
+        boolean oldIsGood = prev != null && prev.isGood();
+        boolean oldIsAlarm = prev != null && prev.isAlarm();
+        lastStates.put(tagId, new TagState(newIsGood, newIsAlarm));
+
+        // total не меняется: тег уже учтён при пересборке/привязке
+        applyDelta(nodeId, 0,
+                (newIsGood ? 1 : 0) - (oldIsGood ? 1 : 0),
+                (newIsGood ? 0 : 1) - (oldIsGood ? 0 : 1),
+                (newIsAlarm ? 1 : 0) - (oldIsAlarm ? 1 : 0),
+                true);
     }
 
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT, fallbackExecution = true)
-    public void onTagConfigChanged(com.opcproxy.opcda.async.TagConfigChangedEvent event) {
-        rebuildCache();
-    }
-
+    /** Текущая статистика узла; для неизвестного/пустого — нули. */
     public NodeStatsDto getStats(Long nodeId) {
         if (nodeId == null) return NodeStatsDto.EMPTY;
         return statsCache.getOrDefault(nodeId, NodeStatsDto.EMPTY);
     }
 
+    // ------------------------------------------------------------------
+
+    /** Применить дельту к узлу и всем предкам, с публикацией события. */
     private void applyDelta(Long nodeId, int dTotal, int dGood, int dBad, int dAlarm, boolean publish) {
         Long currentId = nodeId;
-        while (currentId != null) {
+        int depth = 0;
+        Set<Long> seen = new HashSet<>();
+        while (currentId != null && depth++ < MAX_DEPTH) {
+            if (!seen.add(currentId)) {
+                log.warn("AssetStats: цикл в parent_id на узле {} — агрегация остановлена", currentId);
+                break;
+            }
             final Long cid = currentId;
             NodeStatsDto updated = statsCache.compute(cid, (k, v) -> {
-                if (v == null) v = NodeStatsDto.EMPTY;
+                NodeStatsDto base = v == null ? NodeStatsDto.EMPTY : v;
                 return new NodeStatsDto(
-                        Math.max(0, v.totalTags() + dTotal),
-                        Math.max(0, v.goodTags() + dGood),
-                        Math.max(0, v.badTags() + dBad),
-                        Math.max(0, v.activeAlarms() + dAlarm)
-                );
+                        Math.max(0, base.totalTags() + dTotal),
+                        Math.max(0, base.goodTags() + dGood),
+                        Math.max(0, base.badTags() + dBad),
+                        Math.max(0, base.activeAlarms() + dAlarm));
             });
             if (publish) {
                 eventPublisher.publishEvent(new AssetStatsUpdatedEvent(cid, updated));
             }
-            // Идем к родителю по карте, без обращения к БД
             currentId = parentMap.get(cid);
         }
     }
 
-    private boolean isAlarm(Map<String, com.opcproxy.core.Variant> attrs) {
+    /** То же, но в локальные карты при пересборке (без публикации и без клампа). */
+    private static void accumulate(Map<Long, NodeStatsDto> target, Map<Long, Long> parents,
+                                   Long nodeId, int dTotal, int dGood, int dBad, int dAlarm) {
+        Long currentId = nodeId;
+        int depth = 0;
+        Set<Long> seen = new HashSet<>();
+        while (currentId != null && depth++ < MAX_DEPTH) {
+            if (!seen.add(currentId)) break;
+            NodeStatsDto base = target.getOrDefault(currentId, NodeStatsDto.EMPTY);
+            target.put(currentId, new NodeStatsDto(
+                    base.totalTags() + dTotal,
+                    base.goodTags() + dGood,
+                    base.badTags() + dBad,
+                    base.activeAlarms() + dAlarm));
+            currentId = parents.get(currentId);
+        }
+    }
+
+    private boolean isAlarm(Map<String, Variant> attrs) {
         if (attrs == null || attrs.isEmpty()) return false;
         return attrs.entrySet().stream()
-                .filter(e -> e.getKey().endsWith(".alarm"))
+                .filter(e -> e.getKey() != null && e.getKey().endsWith(".alarm"))
                 .anyMatch(e -> e.getValue() != null && e.getValue().asBoolean(false));
     }
 }

@@ -189,8 +189,12 @@ public class ConnectionPoller implements Runnable {
                             return false;
                         }
 
-                        // НОВЫЙ ФИЛЬТР: Matrikon роняет сессию на Write Only и ArrayOf
-                        if (lower.contains("write only") || lower.contains("arrayof") || lower.contains("read error")) {
+                        // НОВЫЙ ФИЛЬТР: Matrikon роняет сессию на Write Only / ArrayOf /
+                        // Read Error / Write Error, а также на VT_CY (Money) и массиве
+                        // качеств (Qualities) — j-Interop 2.1.8 NPE в VariantBody.decode.
+                        if (lower.contains("write only") || lower.contains("arrayof")
+                                || lower.contains("read error") || lower.contains("write error")
+                                || lower.endsWith(".money") || lower.endsWith(".qualities")) {
                             log.debug("Filtered problematic item '{}' from subscription", id);
                             return false;
                         }

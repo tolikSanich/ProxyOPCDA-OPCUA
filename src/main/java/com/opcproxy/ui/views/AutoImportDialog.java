@@ -400,23 +400,28 @@ public class AutoImportDialog extends Dialog {
                 Object sample = samples.get(node.itemId());
                 ItemMetadata meta = metadata.getOrDefault(node.itemId(), ItemMetadata.EMPTY);
 
-// Тип: живое значение → mapDataType(sample). Fallback — canonicalType от сервера.
-                DataType dt = sample != null ? mapDataType(sample)
-                        : (meta.canonicalVariantType() != null
-                        ? mapVariantType(meta.canonicalVariantType())
-                        : DataType.STRING);
-                t.setDataType(dt);
+                // Canonical VT_* — объявленный сервером тип, живое значение — проверка.
+                // По отдельности neither надёжен: canonical врёт у симуляторов
+                // (Saw-toothed .Boolean объявлен VT_R8), а класс значения теряет
+                // знаковость (VT_UI4 → Long). Поэтому: canonical, если он согласуется
+                // с фактом; иначе — факт; иначе STRING с явной пометкой в лог.
+                DataType canonical = meta.canonicalVariantType() != null
+                        ? mapVariantType(meta.canonicalVariantType()) : null;
+                DataType live = mapDataType(sample);
 
-                t.setPublishMqtt(false);
-                t.setEnabled(true);
-
-                // Description: реальное описание от DA-сервера, fallback — путь.
-                String desc = meta.description();
-                // Защита: если описание пустое, является просто числом или дублирует ItemId — ставим заглушку
-                if (desc == null || desc.isBlank() || desc.matches("^\\d+$") || desc.equals(node.name())) {
-                    desc = "Автоимпорт: " + node.itemId();
+                DataType dt;
+                if (canonical != null && (live == null || DaTypeMapper.compatible(canonical, sample))) {
+                    dt = canonical;
+                } else if (live != null) {
+                    dt = live;
+                } else {
+                    dt = DataType.STRING;
+                    log.debug("AutoImport: тип не определён для '{}' (canonical VT={}, sample={}) "
+                                    + "→ STRING; уточнится TagTypeAutoCorrector по факту значения",
+                            node.itemId(), meta.canonicalVariantType(),
+                            sample == null ? "null" : sample.getClass().getSimpleName());
                 }
-                t.setDescription(desc);
+                t.setDataType(dt);
 
                 // P-E: EU-range → chain presets (только для числовых типов)
                 if (meta.hasEURange() && isNumeric(dt)) {
@@ -501,24 +506,14 @@ public class AutoImportDialog extends Dialog {
         return out;
     }
 
-    /** VT_* (OPC DA) → наш DataType. Только для случая «живое значение не прочиталось». */
+    /**
+     * VT_* (OPC DA) → DataType. Делегирует каноническому мапперу пакета opcda.
+     * null = тип не определён/не поддерживается (массив, VT_NULL, dispatch).
+     * Прежняя реализация теряла VT_I8/VT_UI8/VT_CY/VT_DECIMAL и подставляла
+     * STRING вместо «неизвестно» — именно это ломало типы на стенде.
+     */
     private DataType mapVariantType(short vt) {
-        return switch (vt) {
-            case 1  -> DataType.BOOLEAN;   // VT_NULL → не должно сюда попадать, fallback STRING
-            case 2  -> DataType.INT16;     // VT_I2
-            case 3  -> DataType.INT32;     // VT_I4
-            case 4  -> DataType.FLOAT;     // VT_R4
-            case 5  -> DataType.DOUBLE;    // VT_R8
-            case 6  -> DataType.STRING;    // VT_CY — не наш; но безопасно
-            case 7  -> DataType.DATETIME;  // VT_DATE
-            case 8  -> DataType.STRING;    // VT_BSTR
-            case 11 -> DataType.BOOLEAN;   // VT_BOOL
-            case 16 -> DataType.SBYTE;     // VT_I1
-            case 17 -> DataType.BYTE;      // VT_UI1
-            case 18 -> DataType.UINT16;    // VT_UI2
-            case 19 -> DataType.UINT32;    // VT_UI4
-            default -> DataType.STRING;
-        };
+        return DaTypeMapper.fromVariantType(vt);
     }
 
     private boolean isNumeric(DataType dt) {
@@ -540,25 +535,20 @@ public class AutoImportDialog extends Dialog {
                         progressLabel.setText("Анализ типов " + done + "/" + leaves.size())));
             }
         } catch (Exception e) {
-            log.warn("Batch type-detect failed (fallback STRING): {}", e.getMessage());
+            log.warn("Batch type-detect failed (fallback: canonical VT_* / STRING): {}", e.getMessage());
         } finally {
             client.clearAdhocReadItems();
         }
         return out;
     }
 
+    /**
+     * Класс живого значения → DataType. Fallback, когда canonical недоступен.
+     * Добавлены BigDecimal/BigInteger (VT_CY), Long → DOUBLE (VT_I8/UI8),
+     * Instant/LocalDateTime/Milo DateTime; массивы → null.
+     */
     private DataType mapDataType(Object v) {
-        if (v instanceof Boolean) return DataType.BOOLEAN;
-        if (v instanceof Byte || v instanceof Short) return DataType.INT16;
-        if (v instanceof Integer) return DataType.INT32;
-        if (v instanceof Long) return DataType.UINT32;
-        if (v instanceof Float) return DataType.FLOAT;
-        if (v instanceof Double) return DataType.DOUBLE;
-        if (v instanceof String) return DataType.STRING;
-        if (v instanceof java.util.Date || v instanceof java.util.Calendar) return DataType.DATETIME;
-        if (v instanceof org.eclipse.milo.opcua.stack.core.types.builtin.DateTime) return DataType.DATETIME;
-        // FIX: JICurrency приводится к Double, JIArray — к String. Эти ветки теперь достигаются.
-        return DataType.STRING;
+        return DaTypeMapper.fromLiveValue(v);
     }
 
     private String leafName(BrowseNodeDto leaf) {

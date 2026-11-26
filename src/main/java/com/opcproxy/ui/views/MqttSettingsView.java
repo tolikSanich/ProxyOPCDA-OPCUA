@@ -41,6 +41,7 @@ public class MqttSettingsView extends VerticalLayout {
     private final Checkbox embeddedEnabledCheckbox = new Checkbox("Встроенный MQTT-брокер (для стенда)");
 
     private final IntegerField embeddedPortField = new IntegerField("Порт встроенного брокера");
+    private final TextField embeddedBindField = new TextField("Bind address встроенного брокера");
     private final Checkbox embeddedRequireAuthCheckbox =
             new Checkbox("Требовать аутентификацию клиентов (логин/пароль публикатора)");
 
@@ -118,6 +119,15 @@ public class MqttSettingsView extends VerticalLayout {
                         + "(поля Username/Password выше). Если креды не заданы — "
                         + "брокер не запустится (fail-closed).");
         form.add(embeddedEnabledCheckbox, embeddedPortField, embeddedRequireAuthCheckbox, new Hr());
+        embeddedBindField.setPlaceholder("127.0.0.1");
+        embeddedBindField.setWidthFull();
+        embeddedBindField.setHelperText(
+                "127.0.0.1 — только локальные клиенты; 0.0.0.0 — доступ по сети. "
+                        + "При анонимном доступе 0.0.0.0 для прода ЗАПРЕЩЕНО (ТЗ §5.10)");
+        String currentBind = embeddedBrokerService.getBindAddress();
+        embeddedBindField.setValue(currentBind == null || currentBind.isBlank()
+                ? "127.0.0.1" : currentBind);
+        form.add(embeddedBindField);
 
         bufferCapacityField.setMin(100);
         bufferCapacityField.setStep(100);
@@ -203,19 +213,41 @@ public class MqttSettingsView extends VerticalLayout {
         settings.put("configRefreshMs", String.valueOf(configRefreshField.getValue()));
         settings.put("embeddedEnabled", String.valueOf(embeddedEnabledCheckbox.getValue()));
         settings.put("embeddedRequireAuth", String.valueOf(embeddedRequireAuthCheckbox.getValue()));
-
-        if (embeddedPortField.getValue() != null) {          // null не пишем в БД
+        if (embeddedPortField.getValue() != null) { // null не пишем в БД
             settings.put("embeddedPort", String.valueOf(embeddedPortField.getValue()));
+        }
+
+        // Bind address: пустое значение = не трогаем (тот же принцип, что embeddedPort)
+        String newBind = embeddedBindField.getValue() == null
+                ? "" : embeddedBindField.getValue().trim();
+        String oldBind = embeddedBrokerService.getBindAddress();
+        int oldPort = embeddedBrokerService.getBindPort();
+        if (!newBind.isEmpty()) {
+            settings.put("embeddedBindAddress", newBind);
         }
 
         settingsService.saveSettings("mqtt", settings);
 
-        // P0-1, вариант 1: применяем НЕМЕДЛЕННО. ПОРЯДОК ВАЖЕН:
-        // 1) БД -> MqttProperties; 2) встроенный брокер (должен слушать порт
-        // ДО подключения Paho); 3) пересоздание Paho-клиента
+        // ПОРЯДОК ВАЖЕН: 1) БД -> MqttProperties; 2) брокер слушает порт;
+        // 3) пересоздание Paho-клиента.
         settingsApplier.loadFromDb();
-        embeddedBrokerService.sync();
+
+        boolean rebind = !newBind.isEmpty() && !newBind.equalsIgnoreCase(oldBind);
+        boolean report = embeddedPortField.getValue() != null
+                && embeddedPortField.getValue() != oldPort;
+        if (rebind || report) {
+            embeddedBrokerService.restart();   // stop+start: иначе сокет не перебиндится
+        } else {
+            embeddedBrokerService.sync();
+        }
         mqttPublisherService.restartClient();
+
+        if ("0.0.0.0".equals(newBind)
+                && !Boolean.TRUE.equals(embeddedRequireAuthCheckbox.getValue())) {
+            Notification.show("Брокер доступен по сети без аутентификации. "
+                            + "Для прода включите «Требовать логин/пароль» (ТЗ §5.10).",
+                    6000, Notification.Position.MIDDLE);
+        }
 
         Notification.show("Настройки MQTT применены (переподключение к брокеру выполняется)",
                 3000, Notification.Position.BOTTOM_END);

@@ -3,8 +3,6 @@ package com.opcproxy.opcda;
 import org.jinterop.dcom.core.*;
 
 import java.lang.reflect.Method;
-import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,143 +21,129 @@ public final class OpcDaValues {
     private OpcDaValues() { }
 
 
-    /** Распаковка JIVariant / JIUnsigned* в стандартные Java-типы (Da Client §4.3, ошибка №8). */
+    /** Распаковка JIVariant / JIUnsigned* / JICurrency / JIArray в стандартные Java-типы. */
     public static Object unwrapVariant(Object raw) {
-        switch (raw) {
-            case null -> {
+        if (raw == null) return null;
+
+        // JIVariant → содержимое. При ошибке значение НЕИЗВЕСТНО: возвращать сам
+        // JIVariant нельзя — он не в UA_SAFE и утечёт в реестр как "...JIVariant@hash".
+        if (raw instanceof JIVariant variant) {
+            try {
+                return unwrapVariant(variant.getObject());
+            } catch (Exception e) {
                 return null;
             }
-            case JIVariant variant -> {
-                try {
-                    return unwrapVariant(variant.getObject());
-                } catch (Exception e) {
-                    return raw;
-                }
-            }
-            case JIUnsignedByte b -> {
-                return b.getValue();
-            }
-            case JIUnsignedShort s -> {
-                return s.getValue();
-            }
-            case JIUnsignedInteger i -> {
-                return i.getValue();
-            }
-            // FIX: Поддержка JIArray и JICurrency, которые роняют j-Interop 2.1.8 при стандартном декодировании
-            case JIArray arr -> {
-                try {
-                    Object nested = arr.getArrayInstance();
-                    if (nested instanceof Object[] objArr) {
-                        return Arrays.toString(objArr);
-                    } else if (nested instanceof int[] intArr) {
-                        return Arrays.toString(intArr);
-                    } else if (nested instanceof double[] dblArr) {
-                        return Arrays.toString(dblArr);
-                    } else if (nested instanceof float[] fltArr) {
-                        return Arrays.toString(fltArr);
-                    } else if (nested instanceof short[] srtArr) {
-                        return Arrays.toString(srtArr);
-                    } else if (nested instanceof long[] lngArr) {
-                        return Arrays.toString(lngArr);
-                    } else if (nested instanceof boolean[] boolArr) {
-                        return Arrays.toString(boolArr);
-                    }
-                    return String.valueOf(nested);
-                } catch (Exception e) {
-                    return null;
-                }
-            }
-            case JICurrency cur -> {
-                try {
-                    // JICurrency — это 64-битное целое (scale 10000). Приводим к Double.
-                    return Double.parseDouble(cur.toString());
-                } catch (Exception e) {
-                    return null;
-                }
-            }
-            default -> {
-            }
         }
+
+        // Unsigned-обёртки: явные типы + reflect-fallback для JIUnsignedLong и др.
+        if (raw instanceof JIUnsignedByte b) return b.getValue();
+        if (raw instanceof JIUnsignedShort s) return s.getValue();
+        if (raw instanceof JIUnsignedInteger i) return i.getValue();
         if (raw.getClass().getName().startsWith("org.jinterop.dcom.core.JIUnsigned")) {
+            Object n = invokeNoArg(raw, "getValue");
+            if (n != null) return n;
+        }
+
+        // VT_CY / VT_DECIMAL: патченный маршаллер обычно уже отдаёт BigDecimal.
+        // Прямой JICurrency разбираем по числовому аксессору, а не по toString().
+        if (raw instanceof java.math.BigDecimal d) return d.doubleValue();
+        if (raw instanceof java.math.BigInteger bi) return bi.doubleValue();
+        if (raw instanceof JICurrency cur) {
+            for (String acc : new String[]{"getBigDecimal", "getValue", "getCurrency"}) {
+                Object v = invokeNoArg(cur, acc);
+                if (v instanceof java.math.BigDecimal bd) return bd.doubleValue();
+                if (v instanceof Number n) return n.doubleValue();
+            }
             try {
-                Method getValue = raw.getClass().getMethod("getValue");
-                return getValue.invoke(raw);
-            } catch (Exception ignore) { }
-        }
-        // JIString j-Interop'а -> обычная Java-строка (иначе Milo не сможет закодировать Variant)
-        switch (raw) {
-            case JIString js -> {
-                try {
-                    return js.getString();
-                } catch (Exception e) {
-                    return js.toString();
-                }
-            }
-
-            // Character -> Short (DA иногда отдаёт 16-битные как char; 'Û' = 219)
-            case Character c -> {
-                return (short) c.charValue();
-            }
-
-            // java.util.Date / Calendar -> OffsetDateTime (builtin DateTime в Milo)
-            case java.util.Date d -> {
-                return convertToMiloDateTime(d);
-            }
-            case Calendar cal -> {
-                return convertToMiloDateTime(cal);
-            }
-            default -> {
-                // FIX: Перехватываем SCODE (коды ошибок OPC, возвращаемые сервером вместо значения).
-                // MatrikonOPC возвращает их для тегов "Read Error.*".
-                if (raw != null && raw.getClass().getName().contains("VariantBody$SCODE")) {
-                    try {
-                        java.lang.reflect.Method m = raw.getClass().getMethod("getScode");
-                        int scode = (int) m.invoke(raw);
-                        return String.format("Error: 0x%08X", scode);
-                    } catch (Exception e) {
-                        return "Error: SCODE";
-                    }
-                }
+                String s = cur.toString();
+                if (s == null) return null;
+                s = s.replaceAll("[^0-9+\\-.eE]", "");   // снять форматирование/символ валюты
+                return s.isEmpty() ? null : Double.parseDouble(s);
+            } catch (Exception e) {
+                return null;
             }
         }
+
+        // VT_I1: j-Interop отдаёт Character. byte переполняется на 128..255
+        // ('Û'=219 → -37), поэтому Short — значение сохраняется без потери.
+        if (raw instanceof Character ch) return (short) (char) ch;
+
+        // Даты → Milo DateTime (100-нс от 1601, даты до 1970 представимы штатно)
+        if (raw instanceof java.util.Date d) return convertToMiloDateTime(d);
+        if (raw instanceof Calendar cal) return convertToMiloDateTime(cal);
+
+        // JIString → обычная строка, иначе Milo не закодирует Variant
+        if (raw instanceof JIString js) {
+            try {
+                return js.getString();
+            } catch (Exception e) {
+                return js.toString();
+            }
+        }
+
+        // Массивы: текстовое представление (подпиской не поддерживаются,
+        // ConnectionPoller их фильтрует). Все примитивные типы, включая byte/char.
+        if (raw instanceof JIArray arr) {
+            try {
+                Object n = arr.getArrayInstance();
+                if (n instanceof Object[] a) return Arrays.toString(a);
+                if (n instanceof int[] a) return Arrays.toString(a);
+                if (n instanceof double[] a) return Arrays.toString(a);
+                if (n instanceof float[] a) return Arrays.toString(a);
+                if (n instanceof short[] a) return Arrays.toString(a);
+                if (n instanceof long[] a) return Arrays.toString(a);
+                if (n instanceof boolean[] a) return Arrays.toString(a);
+                if (n instanceof byte[] a) return Arrays.toString(a);
+                if (n instanceof char[] a) return Arrays.toString(a);
+                return String.valueOf(n);
+            } catch (Exception e) {
+                return null;
+            }
+        }
+
+        // SCODE вместо значения — Matrikon отдаёт их для "Read Error.*"
+        if (raw.getClass().getName().contains("VariantBody$SCODE")) {
+            Object sc = invokeNoArg(raw, "getScode");
+            return sc instanceof Number n
+                    ? String.format("Error: 0x%08X", n.intValue())
+                    : "Error: SCODE";
+        }
+
         return raw;
     }
-
-    /**
-     * Конвертация java.util.Date из OPC DA в Milo DateTime.
-     * FIX: OPC DA (Matrikon) возвращает "Time" как 1899-12-30 (OLE Automation epoch).
-     * Milo (OPC UA) использует Unix epoch (1970-01-01).
-     * Если дата < 1970, сдвигаем её на 1970-01-01, сохраняя только время.
-     */
-    /**
-     * Безопасная конвертация Calendar из OPC DA в Milo DateTime.
-     */
-    private static org.eclipse.milo.opcua.stack.core.types.builtin.DateTime convertToMiloDateTime(java.util.Calendar cal) {
-        if (cal == null) return null;
-        long timeMs = cal.getTimeInMillis();
-        // FIX: Если дата ушла в минус (OLE Epoch 1899 или FILETIME Epoch 1601),
-        // берём только компонент времени и применяем его к 1970-01-01.
-        if (timeMs < 0) {
-            int hours = cal.get(java.util.Calendar.HOUR_OF_DAY);
-            int minutes = cal.get(java.util.Calendar.MINUTE);
-            int seconds = cal.get(java.util.Calendar.SECOND);
-            int millis = cal.get(java.util.Calendar.MILLISECOND);
-            return new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(
-                    (hours * 3600L + minutes * 60L + seconds) * 1000L + millis);
+    /** Вызов no-arg аксессора без checked-исключений; null = недоступен. */
+    private static Object invokeNoArg(Object target, String method) {
+        try {
+            Method m = target.getClass().getMethod(method);
+            return m.invoke(target);
+        } catch (Exception e) {
+            return null;
         }
-        return new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(timeMs);
     }
     /**
-     * Конвертация Date из OPC DA в Milo DateTime.
+     * Calendar из OPC DA → Milo DateTime.
+     * Milo DateTime хранит 100-нс от 1601-01-01, поэтому даты до 1970
+     * представимы штатно — сдвиг эпохи НЕ нужен и только портит данные.
+     * FILETIME == 0 (ровно 1601-01-01T00:00:00Z) трактуем как «нет метки».
      */
-    private static org.eclipse.milo.opcua.stack.core.types.builtin.DateTime convertToMiloDateTime(java.util.Date date) {
-        if (date == null) return null;
-        if (date.getTime() < 0) {
-            java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
-            cal.setTime(date);
-            return convertToMiloDateTime(cal);
+    private static org.eclipse.milo.opcua.stack.core.types.builtin.DateTime
+    convertToMiloDateTime(java.util.Calendar cal) {
+        if (cal == null) return null;
+        long ms = cal.getTimeInMillis();
+        if (ms == -11644473600000L) {
+            return org.eclipse.milo.opcua.stack.core.types.builtin.DateTime.NULL_VALUE;
         }
-        return new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(date.getTime());
+        return new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(ms);
+    }
+
+    private static org.eclipse.milo.opcua.stack.core.types.builtin.DateTime
+    convertToMiloDateTime(java.util.Date d) {
+        if (d == null) return null;
+        long ms = d.getTime();
+        if (ms == -11644473600000L) {
+            return org.eclipse.milo.opcua.stack.core.types.builtin.DateTime.NULL_VALUE;
+        }
+        return new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(ms);
     }
 
     /**

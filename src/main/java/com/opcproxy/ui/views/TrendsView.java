@@ -59,7 +59,7 @@ import java.util.TreeSet;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-
+import com.opcproxy.alarm.AlarmEventService;
 /**
  * Тренды — многоперьевой просмотр архива tag_history.
  *
@@ -70,10 +70,15 @@ import java.util.concurrent.TimeUnit;
 @PageTitle("Тренды")
 @Route(value = "trends", layout = MainLayout.class)
 @PermitAll
+@lombok.extern.slf4j.Slf4j
 public class TrendsView extends VerticalLayout {
 
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String VIEWS_KEY = "opcproxy.trends.views";
+
+    private final transient AlarmEventService alarmEvents;
+    private final Checkbox eventsCb = new Checkbox("События");
+    private List<AlarmEventService.Event> eventMarks = List.of();
 
     private static final String[] PALETTE = {
             "#1e88e5", "#e53935", "#2e7d32", "#fb8c00",
@@ -111,6 +116,7 @@ public class TrendsView extends VerticalLayout {
             """;
 
     private enum Preset {
+        ALL("Всё время", Duration.ofDays(3650)),
         M15("15 минут", Duration.ofMinutes(15)),
         H1("1 час", Duration.ofHours(1)),
         H8("8 часов", Duration.ofHours(8)),
@@ -129,6 +135,7 @@ public class TrendsView extends VerticalLayout {
     /** Перо тренда. */
     public static final class Pen {
         final long tagId; final String name; final DataType type; final String itemId; final String attrs;
+
         String color; String axis = "L"; String style = "Линия"; boolean visible = true;
         List<Pt> pts = List.of();
         double min = Double.NaN, max = Double.NaN, avg = Double.NaN;
@@ -187,7 +194,8 @@ public class TrendsView extends VerticalLayout {
     private String svg = "";
     private ScheduledExecutorService tail;
 
-    public TrendsView(HistoryQueryService history, TagRepository tags) {
+    public TrendsView(AlarmEventService alarmEvents, HistoryQueryService history, TagRepository tags) {
+        this.alarmEvents = alarmEvents;
         this.history = history;
         this.tags = tags;
 
@@ -259,6 +267,7 @@ public class TrendsView extends VerticalLayout {
     }
 
     private FlexLayout toolbar() {
+        periodBox.setValue(Preset.ALL);
         FlexLayout f = new FlexLayout(periodBox, modeBox, aggBox, intervalField, maxField,
                 sep(), scaleBox, styleBox, widthField, themeBox,
                 sep(), gridCb, fillCb, alarmCb, simCb, qualityCb, legendCb,
@@ -456,6 +465,7 @@ public class TrendsView extends VerticalLayout {
         styleBox.setWidth("120px");
         styleBox.addValueChangeListener(e -> { pens.forEach(p -> p.style = styleBox.getValue()); refreshPens(); render(); });
 
+
         widthField.setMin(1); widthField.setMax(6); widthField.setValue(2); widthField.setStep(1);
         widthField.setWidth("110px");
         widthField.addValueChangeListener(e -> render());
@@ -467,9 +477,13 @@ public class TrendsView extends VerticalLayout {
 
         gridCb.setValue(true); fillCb.setValue(false); alarmCb.setValue(true);
         simCb.setValue(true); qualityCb.setValue(true); legendCb.setValue(true);
-        for (Checkbox c : List.of(gridCb, fillCb, alarmCb, simCb, qualityCb, legendCb)) {
+        eventsCb.setValue(true);
+        eventsCb.setTooltipText("Вертикальные маркеры срабатываний аларма из журнала");
+        eventsCb.addValueChangeListener(e -> render());
+        for (Checkbox c : List.of(gridCb, fillCb, alarmCb, simCb, qualityCb, eventsCb, legendCb)) {
             c.addValueChangeListener(e -> render());
         }
+
 
         tailCb.setValue(false);
         tailCb.setTooltipText("Автообновление относительного периода");
@@ -625,6 +639,8 @@ public class TrendsView extends VerticalLayout {
         Preset pr = periodBox.getValue() == null ? Preset.H1 : periodBox.getValue();
         Instant end = Instant.now();
         Instant start = end.minus(pr.span);
+        final Instant fStart = start;
+        final Instant fEnd = end;
         boolean agg = "Агрегаты".equals(modeBox.getValue());
         String aggName = aggBox.getValue() == null ? "Average" : aggBox.getValue();
         int iv = (intervalField.getValue() == null ? 60 : intervalField.getValue()) * 1000;
@@ -660,6 +676,8 @@ public class TrendsView extends VerticalLayout {
                         : label + " · " + (agg ? aggName + " / " + (iv / 1000) + " с" : "Raw")
                         + " · перьев: " + active.size());
                 refreshPens();
+                eventMarks = alarmEvents.forTags(
+                        pens.stream().map(p -> p.tagId).toList(), fStart, fEnd, 500);
                 render();
             });
         });
@@ -855,7 +873,25 @@ public class TrendsView extends VerticalLayout {
                 }
             }
         }
-
+        if (Boolean.TRUE.equals(eventsCb.getValue()) && !eventMarks.isEmpty()) {
+            for (AlarmEventService.Event ev : eventMarks) {
+                long et = ev.ts().toEpochMilli();
+                if (et < t0 || et > t1) continue;
+                int ex = px(et, t0, t1, pw);
+                String c = ev.color() == null ? "#d81b60" : ev.color();
+                s.append("<line x1='").append(ex).append("' y1='").append(MT).append("' x2='")
+                        .append(ex).append("' y2='").append(MT + ph).append("' stroke='").append(c)
+                        .append("' stroke-width='1' stroke-dasharray='3 3' opacity='")
+                        .append(ev.active() ? ".9" : ".45").append("'/>");
+                if (ev.active()) {
+                    s.append("<path d='M ").append(ex).append(",").append(MT)
+                            .append(" l 5,7 l -10,0 Z' fill='").append(c).append("'/>");
+                    s.append("<text x='").append(ex + 7).append("' y='").append(MT + 10)
+                            .append("' font-size='9' font-family='sans-serif' fill='").append(c).append("'>")
+                            .append(esc(ev.level())).append("</text>");
+                }
+            }
+        }
         // курсор
         long ct = t0 + (long) ((t1 - t0) * cursor);
         int cx = px(ct, t0, t1, pw);

@@ -62,6 +62,7 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         nav.addItem(new SideNavItem("Servers & Tags", MasterDetailView.class));
         nav.addItem(new SideNavItem("Иерархия", HierarchyView.class, VaadinIcon.SITEMAP.create()));
         nav.addItem(new SideNavItem("Тренды", TrendsView.class, VaadinIcon.CHART.create()));
+        nav.addItem(new SideNavItem("Журнал алармов", AlarmJournalView.class, VaadinIcon.BELL.create()));
         nav.addItem(new SideNavItem("Import/Export", ImportExportView.class));
         nav.addItem(new SideNavItem("MQTT Dashboard", MqttDashboardView.class));
         nav.addItem(new SideNavItem("Users", UsersView.class));          // ADMIN
@@ -69,6 +70,8 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         nav.addItem(new SideNavItem("Audit", AuditView.class));          // ADMIN (ТЗ §5.9)
         nav.addItem(new SideNavItem("Profile", ProfileView.class));
         nav.addItem(new SideNavItem("Settings", SettingsView.class));
+        nav.addItem(new SideNavItem("Приёмка", AcceptanceView.class, VaadinIcon.CLIPBOARD_CHECK.create()));
+        nav.addItem(new SideNavItem("Миграция учётных данных", CredentialsMigrationView.class, VaadinIcon.KEY.create()));
         drawerLayout.add(nav);
         addToDrawer(drawerLayout);
     }
