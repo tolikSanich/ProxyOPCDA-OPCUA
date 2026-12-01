@@ -4,11 +4,10 @@ import com.opcproxy.csv.CsvTagService;
 import com.opcproxy.rest.dto.RestDtos.ImportResultDto;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.annotation.security.RolesAllowed;
 import lombok.RequiredArgsConstructor;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
+import org.springframework.http.*;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -18,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 @RestController
 @RequestMapping("/api/v1")
 @RequiredArgsConstructor
+@RolesAllowed({"ADMIN", "OPERATOR"})
 public class CsvApiController {
 
     private final CsvTagService csvTagService;
@@ -43,6 +43,7 @@ public class CsvApiController {
 
     @Operation(summary = "Импорт CSV (multipart; mode=merge|replace)")
     @PostMapping(value = "/import/csv", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @RolesAllowed({"ADMIN", "OPERATOR"})
     public ImportResultDto importCsv(@RequestParam("file") MultipartFile file,
                                      @RequestParam(defaultValue = "merge") String mode) throws Exception {
         if (file.isEmpty()) {
@@ -53,10 +54,17 @@ public class CsvApiController {
         }
         var report = csvTagService.importCsv(file.getInputStream(), "replace".equals(mode));
         if (report.hasErrors()) {
-            // Ошибки валидации: 422 с деталями первой ошибки (полный отчёт — в лог)
             throw new IllegalArgumentException("Ошибки валидации: "
                     + report.errors().get(0).line() + ": " + report.errors().get(0).error());
         }
         return new ImportResultDto(report.total(), report.created(), report.updated(), 0);
+    }
+    /** RBAC: отказ method security (@RolesAllowed) → 403, а не 500 через internal(). */
+    @ExceptionHandler(AccessDeniedException.class)
+    public ProblemDetail forbidden(AccessDeniedException e) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.FORBIDDEN,
+                "Недостаточно прав для операции");
+        pd.setTitle("Forbidden");
+        return pd;
     }
 }

@@ -15,6 +15,7 @@ import org.springframework.security.web.SecurityFilterChain;
 @Configuration
 @EnableMethodSecurity
 public class SecurityConfig {
+
     /**
      * FIX §2.3 (FR-SEC-05): Swagger открыт ТОЛЬКО при явном включении.
      * Дефолт false (fail-closed): в проде /swagger-ui и /v3/api-docs
@@ -23,10 +24,18 @@ public class SecurityConfig {
      */
     @Value("${app.swagger.enabled:false}")
     private boolean swaggerEnabled;
+
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         http
                 .authorizeHttpRequests(auth -> {
+                    // REST и actuator. anyRequest() ЗДЕСЬ НЕ ВЫЗЫВАТЬ:
+                    // VaadinSecurityConfigurer в init() сам добавляет матчеры
+                    // внутренних URL Vaadin и catch-all правило. anyRequest()
+                    // «запечатывает» реестр → IllegalStateException
+                    // "Can't configure requestMatchers after anyRequest".
+                    // Доступ к Vaadin-view регулируется аннотациями
+                    // @RolesAllowed / @PermitAll на классах view (RBAC).
                     auth.requestMatchers("/api/v1/**").authenticated()
                             .requestMatchers("/actuator/health", "/actuator/health/**",
                                     "/actuator/info").permitAll()

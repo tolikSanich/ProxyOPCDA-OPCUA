@@ -1,5 +1,6 @@
 package com.opcproxy.ui;
 
+import com.opcproxy.ui.security.UiRoles;
 import com.opcproxy.ui.services.UserService;
 import com.opcproxy.ui.views.*;
 import com.vaadin.flow.component.applayout.AppLayout;
@@ -59,21 +60,56 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         VerticalLayout drawerLayout = new VerticalLayout();
         drawerLayout.addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         SideNav nav = new SideNav();
+
+        // Общие для всех аутентифицированных (просмотр)
         nav.addItem(new SideNavItem("Servers & Tags", MasterDetailView.class));
         nav.addItem(new SideNavItem("Иерархия", HierarchyView.class, VaadinIcon.SITEMAP.create()));
         nav.addItem(new SideNavItem("Тренды", TrendsView.class, VaadinIcon.CHART.create()));
         nav.addItem(new SideNavItem("Журнал алармов", AlarmJournalView.class, VaadinIcon.BELL.create()));
-        nav.addItem(new SideNavItem("Import/Export", ImportExportView.class));
-        nav.addItem(new SideNavItem("MQTT Dashboard", MqttDashboardView.class));
-        nav.addItem(new SideNavItem("Users", UsersView.class));          // ADMIN
-        nav.addItem(new SideNavItem("Users OPC", UsersOpcView.class));   // ADMIN
-        nav.addItem(new SideNavItem("Audit", AuditView.class));          // ADMIN (ТЗ §5.9)
         nav.addItem(new SideNavItem("Profile", ProfileView.class));
-        nav.addItem(new SideNavItem("Settings", SettingsView.class));
-        nav.addItem(new SideNavItem("Приёмка", AcceptanceView.class, VaadinIcon.CLIPBOARD_CHECK.create()));
-        nav.addItem(new SideNavItem("Миграция учётных данных", CredentialsMigrationView.class, VaadinIcon.KEY.create()));
+
+        // ADMIN + OPERATOR: экраны с мутациями (импорт CSV, управление брокером)
+        if (UiRoles.canEdit()) {
+            nav.addItem(new SideNavItem("Import/Export", ImportExportView.class));
+            nav.addItem(new SideNavItem("MQTT Dashboard", MqttDashboardView.class));
+        }
+
+        // Только ADMIN (ТЗ §5.10): пользователи, справочник кредов, аудит,
+        // настройки, приёмка, миграция. Дублируется аннотациями на views —
+        // прямой ввод URL тоже отсекается NavigationAccessControl.
+        if (UiRoles.isAdmin()) {
+            nav.addItem(new SideNavItem("Users", UsersView.class));
+            nav.addItem(new SideNavItem("Users OPC", UsersOpcView.class));
+            nav.addItem(new SideNavItem("Audit", AuditView.class));
+            nav.addItem(new SideNavItem("Settings", SettingsView.class));
+//            nav.addItem(new SideNavItem("Приёмка", AcceptanceView.class, VaadinIcon.CLIPBOARD_CHECK.create()));
+//            nav.addItem(new SideNavItem("Миграция учётных данных",
+//                    CredentialsMigrationView.class, VaadinIcon.KEY.create()));
+        }
+
         drawerLayout.add(nav);
         addToDrawer(drawerLayout);
+    }
+
+    /** Проверка роли текущего пользователя. */
+    private boolean hasRole(String role) {
+        var auth = new VaadinAwareSecurityContextHolderStrategy().getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) return false;
+        return auth.getAuthorities().stream()
+                .anyMatch(a -> a.getAuthority().equals("ROLE_" + role));
+    }
+
+    /** Проверка наличия хотя бы одной из ролей. */
+    private boolean hasAnyRole(String... roles) {
+        var auth = new VaadinAwareSecurityContextHolderStrategy().getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) return false;
+        for (String role : roles) {
+            if (auth.getAuthorities().stream()
+                    .anyMatch(a -> a.getAuthority().equals("ROLE_" + role))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

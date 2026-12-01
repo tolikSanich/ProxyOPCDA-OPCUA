@@ -139,11 +139,12 @@ public class OpcDaClient {
     // Метаданные OPC DA (IOPCItemProperties) — через reflection
     // ================================================================
 
+    // ✅ СТАЛО:
     /**
-     * Utgard {@code Server} не выставляет {@code OPCServer} публично.
-     * Забираем приватное поле {@code server} через reflection, вызываем
-     * {@code getProperties()}. Reflection-объекты кэшируются — стоимость
-     * только при первом вызове на подключение.
+     * Метаданные OPC DA-item'ов через IOPCItemProperties.
+     * <p>После патча {@code Server.java} метод {@code getProperties()} публичный —
+     * reflection не нужен. Возвращает null, если сервер не подключён или
+     * сервер не поддерживает IOPCItemProperties (редкие legacy-случаи).
      */
     private OPCItemProperties accessOpcItemProperties() {
         if (server == null) return null;

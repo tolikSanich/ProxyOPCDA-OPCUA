@@ -35,7 +35,7 @@ public class AuditInterceptor implements Interceptor {
             eventPublisher.publishEvent(new AuditEvent(
                     (Long) id, entity.getClass().getSimpleName(), "CREATE",
                     null, formatState(propertyNames, state), currentActor(),
-                    entity));                     // NEW: id появится после INSERT
+                    entity, AuditContext.current()));
         }
         return Interceptor.super.onPersist(entity, id, state, propertyNames, types);
     }
@@ -53,7 +53,8 @@ public class AuditInterceptor implements Interceptor {
         if (entity instanceof Auditable) {
             eventPublisher.publishEvent(new AuditEvent(
                     (Long) id, entity.getClass().getSimpleName(), "DELETE",
-                    formatState(propertyNames, state), null, currentActor(), null));
+                    formatState(propertyNames, state), null, currentActor(), null,
+                    AuditContext.current()));
         }
         Interceptor.super.onRemove(entity, id, state, propertyNames, types);
     }
@@ -66,7 +67,7 @@ public class AuditInterceptor implements Interceptor {
                     (Long) id, entity.getClass().getSimpleName(), "UPDATE",
                     formatState(propertyNames, previousState),
                     formatState(propertyNames, currentState),
-                    currentActor(), null));
+                    currentActor(), null, AuditContext.current()));
         }
         return Interceptor.super.onFlushDirty(entity, id, currentState, previousState,
                 propertyNames, types);

@@ -1,0 +1,51 @@
+/*
+ * Пуш-обновления: включение Vaadin Push.
+ *
+ * ЭТОТ ФАЙЛ — ОБРАЗЕЦ, он лежит вне src/ нарочно: в приложении может быть
+ * свой класс-настройчик AppShell, а Flow требует РОВНО ОДНА реализация
+ * AppShellConfigurator. Если такая реализация уже есть — просто перенесите
+ * туда аннотации @Push/@CssImport и удалите этот файл.
+ *
+ * Если класса AppShell нет:
+ *   1) скопируйте файл в src/main/java/com/opcproxy/ui/AppShell.java
+ *   2) переименуйте класс, если он конфликтует с существующим
+ *   3) добавьте зависимость vaadin-push (см. pom-push.xml.snippet)
+ *
+ * Без push экран тоже работает: LiveUpdatePump сам падает на укороченный
+ * poll (это видно в логе INFO «Vaadin Push не активен»), но задержка
+ * обновления будет равна интервалу опроса.
+ */
+package com.opcproxy.ui;
+
+import com.vaadin.flow.component.page.AppShellConfigurator;
+import com.vaadin.flow.component.page.Push;
+import com.vaadin.flow.component.page.PushMode;
+import com.vaadin.flow.component.page.Transport;
+import com.vaadin.flow.theme.Theme;
+
+/**
+ * @Push — единственная вещь, которая даёт «обновление без задержки»:
+ * сервер сам присылает diff, когда значение тега пришло из DA-потока, вместо
+ * ожидания следующего тика UI.poll.
+ *
+ * WEBSOCKET_XHR выбран специально: он работает и там, где чистый websocket
+ * режет корпоративный прокси/DCOM-хост, деградируя в XHR без разрыва сессии.
+ *
+ * Лайфхаки по таймаутам, которые обычно и остаются причиной «потом всё зависло»:
+ *  - Spring Boot: server.servlet.session.timeout >= 30m, иначе UI отваливается
+ *    раньше, чем переподключается push;
+ *  - если приложение за nginx: proxy_read_timeout 60s+ и
+ *    proxy_http_version 1.1 + Upgrade-заголовки для /VAADIN/push.
+ */
+@Push(value = Transport.WEBSOCKET_XHR, mode = PushMode.AUTOMATIC)
+@Theme("opcproxy")   // <-- имя ВАШЕЙ папки в src/main/frontend/themes/, иначе сборка упадёт
+public class AppShell implements AppShellConfigurator {
+
+    /*
+     * Vaadin 25 больше не подхватывает Lumo «сам»: если после апгрейда
+     * кнопки стали чёрно-белыми, раскомментируйте явную загрузку стилей
+     * (или верните @Theme, как здесь):
+     *
+     * @CssImport("./themes/opcproxy/styles.css")
+     */
+}

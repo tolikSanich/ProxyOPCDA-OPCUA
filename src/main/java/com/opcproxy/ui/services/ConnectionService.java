@@ -54,35 +54,32 @@ public class ConnectionService {
         return connectionRepository.existsByName(name);
     }
 
-    /**
-     * ТЗ §11.3.1: сохранение + событие. Подключение — асинхронно (AFTER_COMMIT).
-     */
+/**
+ * ТЗ §11.3.1: сохранение + событие. Подключение — асинхронно (AFTER_COMMIT).
+ *
+ * Пароль:
+ *  - маска из UI (••••••••) → сбрасываем в null, не меняем;
+ *  - plaintext → шифруем в ENC(...);
+ *  - ENC(...) → оставляем как есть;
+ *  - null при редактировании → не меняем (поле @Transient, старого в БД нет).
+ */
     @Transactional
     public OpcDaConnection save(OpcDaConnection connection) {
         String pwd = connection.getPasswordEncrypted();
-        // 1) Маска из UI попала в entity — восстанавливаем старый пароль
+
+        // 1) Маска из UI попала в entity — сбрасываем, чтобы не затереть реальный пароль
         if (pwd != null && (pwd.contains("•") || pwd.contains("(установлен)"))) {
-            connectionRepository.findById(connection.getId())
-                    .ifPresent(old -> connection.setPasswordEncrypted(old.getPasswordEncrypted()));
+            connection.setPasswordEncrypted(null);
+            pwd = null;
         }
-        // 2) P0-фикс: пустой пароль = не менять (обязательство, которое раньше
-        //    выполнялось только комментарием; теперь реально подтягиваем старое из БД —
-        //    чинит стирание пароля в REST PUT /connections/{id})
-        if (connection.getPasswordEncrypted() == null && connection.getId() != null) {
-            connectionRepository.findById(connection.getId())
-                    .ifPresent(old ->
-                            connection.setPasswordEncrypted(old.getPasswordEncrypted()));
-        }
-        // 3) Plaintext → ENC(...)
-        if (connection.getPasswordEncrypted() != null
-                && !passwordCipher.isEncrypted(connection.getPasswordEncrypted())) {
-            connection.setPasswordEncrypted(passwordCipher.encrypt(
-                    connection.getPasswordEncrypted()));
+
+        // 2) Plaintext → ENC(...)
+        if (pwd != null && !pwd.isBlank() && !passwordCipher.isEncrypted(pwd)) {
+            connection.setPasswordEncrypted(passwordCipher.encrypt(pwd));
         }
 
         boolean isNew = connection.getId() == null;
         OpcDaConnection saved = connectionRepository.save(connection);
-
         eventPublisher.publishEvent(new ConnectionConfigChangedEvent(
                 saved.getId(),
                 isNew ? ChangeType.CREATED : ChangeType.UPDATED,

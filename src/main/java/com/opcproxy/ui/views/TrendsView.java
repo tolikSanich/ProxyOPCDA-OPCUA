@@ -8,6 +8,7 @@ import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.repository.TagRepository;
 import com.opcproxy.ui.MainLayout;
+import com.opcproxy.ui.TagValueFormatter;
 import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.DetachEvent;
@@ -635,7 +636,6 @@ public class TrendsView extends VerticalLayout {
         if (loading) return;
         List<Pen> active = pens.stream().filter(p -> p.visible).toList();
         if (active.isEmpty()) { pens.forEach(p -> p.pts = List.of()); render(); return; }
-
         Preset pr = periodBox.getValue() == null ? Preset.H1 : periodBox.getValue();
         Instant end = Instant.now();
         Instant start = end.minus(pr.span);
@@ -646,11 +646,9 @@ public class TrendsView extends VerticalLayout {
         int iv = (intervalField.getValue() == null ? 60 : intervalField.getValue()) * 1000;
         int max = Math.max(100, Math.min(MAX_POINTS, maxField.getValue() == null ? 3000 : maxField.getValue()));
         String label = TS.format(start) + " → " + TS.format(end);
-
         loading = true;
         statusLine.setText("Загрузка " + active.size() + " перьев…");
         UI ui = UI.getCurrent();
-
         Thread.ofVirtual().name("trends-load").start(() -> {
             Map<Long, List<Pt>> data = new LinkedHashMap<>();
             String err = null;
@@ -669,6 +667,15 @@ public class TrendsView extends VerticalLayout {
                 rangeLabel = label;
                 for (Pen p : pens) {
                     List<Pt> pts = data.getOrDefault(p.tagId, List.of());
+                    // D-DT: DATETIME не рисуем линией по epoch-числу; значение
+                    // показываем датой в курсоре/легенде (num=null → текстовый режим).
+                    if (p.type == DataType.DATETIME) {
+                        pts = pts.stream().map(q -> new Pt(q.ts(), null,
+                                q.num() != null
+                                        ? TagValueFormatter.format(q.num(), DataType.DATETIME)
+                                        : q.text(),
+                                q.quality(), q.sim())).toList();
+                    }
                     p.pts = pts;
                     computeStats(p);
                 }
@@ -1400,6 +1407,7 @@ public class TrendsView extends VerticalLayout {
     }
 
     private static String fmt(double v, DataType t) {
+        if (t == DataType.DATETIME) return TagValueFormatter.format(v, DataType.DATETIME);
         if (t == DataType.BOOLEAN) return v != 0 ? "TRUE" : "FALSE";
         if (t != null && (t == DataType.INT16 || t == DataType.UINT16 || t == DataType.INT32
                 || t == DataType.UINT32 || t == DataType.BYTE || t == DataType.SBYTE)) {

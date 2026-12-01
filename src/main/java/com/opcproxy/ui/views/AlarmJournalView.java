@@ -29,6 +29,7 @@ import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.router.PageTitle;
 import com.vaadin.flow.router.Route;
 import com.vaadin.flow.spring.security.AuthenticationContext;
+import com.vaadin.flow.spring.security.VaadinAwareSecurityContextHolderStrategy;
 import jakarta.annotation.security.PermitAll;
 
 import java.nio.charset.StandardCharsets;
@@ -108,6 +109,7 @@ public class AlarmJournalView extends VerticalLayout {
 
     private Component header() {
         H2 t = new H2("Журнал алармов");
+        boolean canAck = hasAnyRole("ADMIN", "OPERATOR");
         t.getStyle().set("margin", "0").set("color", "#fff").set("font-size", "22px");
         Span s = new Span("Срабатывания и возвраты в норму · квитирование · выгрузка");
         s.getStyle().set("color", "rgba(255,255,255,.82)").set("font-size", "13px");
@@ -115,8 +117,11 @@ public class AlarmJournalView extends VerticalLayout {
         left.setPadding(false); left.setSpacing(false);
 
         Button ackSel = new Button("Квитировать выбранные", VaadinIcon.CHECK_CIRCLE_O.create(), e -> ackSelected());
+        ackSel.setVisible(canAck);
+
         Button ackAll = new Button("Квитировать все видимые", VaadinIcon.CHECK_CIRCLE.create(), e -> ackVisible());
         Button csv = new Button("CSV", VaadinIcon.FILE_TEXT_O.create(), e -> exportCsv());
+        ackAll.setVisible(canAck);
         for (Button b : List.of(ackSel, ackAll, csv)) {
             b.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
             b.getElement().getStyle().set("color", "#fff");
@@ -183,41 +188,41 @@ public class AlarmJournalView extends VerticalLayout {
                     .set("color", "#fff").set("padding", "2px 8px").set("border-radius", "999px")
                     .set("background", e.color() == null ? "#607d8b" : e.color());
             return chip;
-        }).setHeader("Уровень").setWidth("100px").setFlexGrow(0);
+        }).setHeader("Уровень").setWidth("100px").setFlexGrow(0).setAutoWidth(true);
         grid.addComponentColumn(e -> {
             Span s = new Span(e.stateLabel());
             s.getStyle().set("font-weight", "600")
                     .set("color", e.active() ? "#c62828" : "#2e7d32");
             return s;
-        }).setHeader("Состояние").setWidth("120px").setFlexGrow(0);
+        }).setHeader("Состояние").setWidth("120px").setFlexGrow(0).setAutoWidth(true);
         grid.addColumn(e -> num(e.value())).setHeader("Значение").setWidth("120px").setFlexGrow(0);
         // «Уровень» → «Уставка»: это ИМЯ порога, а не серьёзность события
-        grid.addComponentColumn(e -> {
-            Span chip = new Span(e.level());
-            String c = e.color() == null ? "#607d8b" : e.color();
-            chip.getStyle().set("font-size", "11px").set("font-weight", "700")
-                    .set("padding", "2px 8px").set("border-radius", "999px");
-            if (e.active()) {
-                chip.getStyle().set("color", "#fff").set("background", c);
-            } else {
-                chip.getStyle().set("color", c).set("background", "transparent")
-                        .set("border", "1px solid " + c).set("opacity", ".7");
-            }
-            chip.getElement().setAttribute("title",
-                    "Порог" + num(e.preset()));
-            return chip;
-        }).setHeader("Уставка").setWidth("110px").setFlexGrow(0);
+//        grid.addComponentColumn(e -> {
+//            Span chip = new Span(e.level());
+//            String c = e.color() == null ? "#607d8b" : e.color();
+//            chip.getStyle().set("font-size", "11px").set("font-weight", "700")
+//                    .set("padding", "2px 8px").set("border-radius", "999px");
+//            if (e.active()) {
+//                chip.getStyle().set("color", "#fff").set("background", c);
+//            } else {
+//                chip.getStyle().set("color", c).set("background", "transparent")
+//                        .set("border", "1px solid " + c).set("opacity", ".7");
+//            }
+//            chip.getElement().setAttribute("title",
+//                    "Порог" + num(e.preset()));
+//            return chip;
+//        }).setHeader("Уставка").setWidth("110px").setFlexGrow(0);
 
         // «Состояние» → «Событие»: направление перехода видно сразу
-        grid.addComponentColumn(e -> {
-            Span s = new Span(e.stateLabel());
-            s.getStyle().set("font-weight", "600").set("white-space", "nowrap")
-                    .set("color", e.active() ? "#c62828" : "#2e7d32");
-            s.getElement().setAttribute("title", e.eventHint());
-            return s;
-        }).setHeader("Событие").setWidth("150px").setFlexGrow(0);
+//        grid.addComponentColumn(e -> {
+//            Span s = new Span(e.stateLabel());
+//            s.getStyle().set("font-weight", "600").set("white-space", "nowrap")
+//                    .set("color", e.active() ? "#c62828" : "#2e7d32");
+//            s.getElement().setAttribute("title", e.eventHint());
+//            return s;
+//        }).setHeader("Событие").setWidth("150px").setFlexGrow(0);
 
-        grid.addColumn(e -> nz(e.quality())).setHeader("Качество").setWidth("150px").setFlexGrow(0);
+        grid.addColumn(e -> nz(e.quality())).setHeader("Качество").setWidth("150px").setFlexGrow(0).setAutoWidth(true);
         grid.addComponentColumn(e -> {
             Span s = new Span(e.ack() ? "✓" : "—");
             s.getStyle().set("font-weight", "700")
@@ -227,8 +232,8 @@ public class AlarmJournalView extends VerticalLayout {
                     + (nz(e.note()).isEmpty() ? "" : "\n" + e.note()))
                     : "Не квитировано");
             return s;
-        }).setHeader("Квит.").setWidth("80px").setFlexGrow(0);
-        grid.addColumn(e -> nz(e.ackBy())).setHeader("Кто").setWidth("130px").setFlexGrow(0);
+        }).setHeader("Квит.").setWidth("80px").setFlexGrow(0).setAutoWidth(true);
+        grid.addColumn(e -> nz(e.ackBy())).setHeader("Кто").setWidth("130px").setFlexGrow(0).setAutoWidth(true);
 
         grid.setEmptyStateText("Нет событий за выбранный период — расширьте период или снимите фильтры");
         grid.setSizeFull();
@@ -348,4 +353,23 @@ public class AlarmJournalView extends VerticalLayout {
     }
 
     private static String nz(String s) { return s == null ? "" : s; }
+
+    private boolean hasRole(String role) {
+        var auth = new VaadinAwareSecurityContextHolderStrategy().getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) return false;
+        return auth.getAuthorities().stream()
+                .anyMatch(a -> a.getAuthority().equals("ROLE_" + role));
+    }
+
+    private boolean hasAnyRole(String... roles) {
+        var auth = new VaadinAwareSecurityContextHolderStrategy().getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) return false;
+        for (String role : roles) {
+            if (auth.getAuthorities().stream()
+                    .anyMatch(a -> a.getAuthority().equals("ROLE_" + role))) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

@@ -73,7 +73,7 @@ public class TagRegistry {
     private boolean shouldApplyDefaultValue(String quality) {
         Quality q = Quality.of(quality);
         if (q == Quality.BAD_DISABLED) return false;
-        // Q1: обрыв сервера НЕ маскируется подменой — FORCE_GOOD не должен
+        // TG-02: обрыв сервера НЕ маскируется подменой — FORCE_GOOD не должен
         // делать кружок зелёным, когда OPC DA недоступен.
         if (q == Quality.BAD_NOT_CONNECTED) return false;
         if ("Bad_DisconnectedByUser".equals(quality)) return false;
@@ -96,11 +96,9 @@ public class TagRegistry {
                                TagUpdateSource source) {
         TagValue tagValue = tagValues.get(tagId);
         if (tagValue == null) return;
-
         Object effectiveValue = value;
         String effectiveQuality = quality;
 
-        // Default value применяется только для DA и не для simulated
         Tag tagConfig = tagConfigCache.get(tagId);
         if (tagConfig == null) {
             tagConfig = tagRepository.findById(tagId).orElse(null);
@@ -108,7 +106,6 @@ public class TagRegistry {
         }
         boolean isSimulated = tagConfig != null && Boolean.TRUE.equals(tagConfig.getSimulated());
 
-        // P0-22: при симуляции DA/CALC-источники пишут только в underlying
         if (isSimulated && (source == TagUpdateSource.DA || source == TagUpdateSource.CALC)) {
             Object variantInput = (effectiveValue instanceof
                     org.eclipse.milo.opcua.stack.core.types.builtin.DateTime dt)
@@ -118,6 +115,7 @@ public class TagRegistry {
             return;
         }
 
+        // P0-Default: применяем default value только при Bad/Uncertain (не при обрыве)
         if (!isSimulated && shouldApplyDefaultValue(quality)
                 && tagConfig != null
                 && tagConfig.getSourceType() == SourceType.DA
@@ -127,26 +125,26 @@ public class TagRegistry {
         }
 
         TagValueSnapshot old = tagValue.snapshot();
-
         Object variantInput = (effectiveValue instanceof
                 org.eclipse.milo.opcua.stack.core.types.builtin.DateTime dt)
                 ? dt.getJavaDate().toInstant() : effectiveValue;
-
         Variant newValue = Variant.valueOf(variantInput);
-        SubscriptionState newSub = SubscriptionState.fromQuality(effectiveQuality);
+
+        // ФИКС: subscriptionState считаем из ИСХОДНОГО качества (до маскировки FORCE_GOOD).
+        // Иначе Bad_DeviceFailure + FORCE_GOOD давал CONNECTED, и тег считался Good в статистике
+        // узла иерархии (AssetStatsService). TG-02: обрыв/ошибка источника не маскируется.
+        SubscriptionState newSub = SubscriptionState.fromQuality(quality);
 
         tagValue.updatePrimary(newValue, effectiveQuality, timestamp, newSub);
-        TagValueSnapshot updated = tagValue.snapshot();
 
+        TagValueSnapshot updated = tagValue.snapshot();
         boolean valueChanged = !old.value().equals(updated.value());
         boolean qualityChanged = !old.quality().equals(updated.quality());
         boolean subChanged = old.subscriptionState() != updated.subscriptionState();
         boolean attrsChanged = !old.attributes().equals(updated.attributes());
         boolean timestampChanged = !old.timestamp().equals(updated.timestamp());
-
         boolean publish = valueChanged || qualityChanged || subChanged || attrsChanged
                 || (!ignoreTimestampOnlyChange && timestampChanged);
-
         if (publish) {
             Object eventValue = updated.value().isNull() ? null : updated.value().getValue();
             eventPublisher.publishEvent(new TagValueUpdatedEvent(
@@ -208,22 +206,6 @@ public class TagRegistry {
         }
     }
 
-    private void syncStatusTag(Tag tag) {
-        if (tag == null) return;
-        boolean needStatus = Boolean.TRUE.equals(tag.getUseDefaultValue())
-                && tag.getSourceType() != null;   // DA + CALC оба
-        String statusName = tag.getName() + STATUS_SUFFIX;
-
-        if (needStatus && !tagValuesByName.containsKey(statusName)) {
-            TagValue statusValue = new TagValue(statusName);
-            statusValue.updatePrimary(
-                    Variant.valueOf(Quality.of(tagQualityOf(tag.getId())).isGood()),
-                    "Good", Instant.now(), SubscriptionState.CONNECTED);
-            tagValuesByName.put(statusName, statusValue);
-        } else if (!needStatus && tagValuesByName.containsKey(statusName)) {
-            tagValuesByName.remove(statusName);
-        }
-    }
 
     private String tagQualityOf(Long tagId) {
         TagValue tv = tagValues.get(tagId);
@@ -273,9 +255,27 @@ public class TagRegistry {
         }
         tagValues.put(tag.getId(), fresh);
         tagValuesByName.put(fresh.getName(), fresh);
-
         configureChain(tag, fresh);
         fresh.setSimulatedFlag(Boolean.TRUE.equals(tag.getSimulated()));
+
+        // P0-Default: применить default value при регистрации тега для DA-тегов.
+        // Отфильтрованные из подписки теги (.money/.qualities/write error) сразу
+        // получают configured default вместо Bad/null — иначе UI показывает «—»
+        // и красный статус, хотя пользователь явно задал подстановку (ТЗ TG-03).
+        // TG-02: блокировка Bad_NotConnected сохранена в shouldApplyDefaultValue —
+        // при реальном обрыве сервера default value НЕ применяется.
+        if (!Boolean.TRUE.equals(tag.getSimulated())
+                && tag.getSourceType() == SourceType.DA
+                && Boolean.TRUE.equals(tag.getUseDefaultValue())) {
+            Object defaultVal = parseDefaultValue(tag.getDefaultValue(), tag.getDataType());
+            String defaultQuality = applyQualityMode(
+                    tag.getDefaultQualityMode() != null ? tag.getDefaultQualityMode()
+                            : com.opcproxy.persistence.enums.DefaultQualityMode.KEEP_ORIGINAL,
+                    "Bad");
+            SubscriptionState defaultSub = SubscriptionState.fromQuality(defaultQuality);
+            fresh.updatePrimary(
+                    Variant.valueOf(defaultVal), defaultQuality, Instant.now(), defaultSub);
+        }
 
         if (Boolean.TRUE.equals(tag.getUseDefaultValue())) {
             String statusName = fresh.getName() + STATUS_SUFFIX;
@@ -283,7 +283,8 @@ public class TagRegistry {
             if (oldStatus != null) {
                 statusValue.copyPrimaryFrom(oldStatus);
             } else {
-                // ФИКС п.1: стартуем из качества родителя, а не с FALSE
+                // ФИКС: статус берётся из УЖЕ обновлённого fresh (после default value),
+                // а не из начального Bad/null.
                 boolean parentGood = Quality.of(fresh.getQuality()).isGood();
                 statusValue.updatePrimary(Variant.valueOf(parentGood), "Good",
                         Instant.now(), SubscriptionState.CONNECTED);
@@ -314,31 +315,12 @@ public class TagRegistry {
     }
 
     private void addAlarmIfPresent(TagAttributesConfig cfg, TagValue tagValue) {
-        // Мастер-галочка «Включить аларм»: выключено → chain-item не добавляется,
-        // аларм-атрибуты не вычисляются (уставки сохранены в JSON и не теряются).
+        // Мастер-галочка выключена → chain-item не добавляется,
+        // аларм-атрибуты не вычисляются (уставки сохранены в JSON).
         if (!cfg.effectiveAlarmEnabled() || !cfg.hasLevelAlarm()) return;
-        LevelAlarmChainItem item = new LevelAlarmChainItem(null);
-        Map<String, Variant> bind = new HashMap<>();
-        if (cfg.highPreset() != null)
-            bind.put(LevelAlarmChainItem.HIGH_PRESET, Variant.valueOf(cfg.highPreset()));
-        if (cfg.highActive() != null)
-            bind.put(LevelAlarmChainItem.HIGH_ACTIVE, Variant.valueOf(cfg.highActive()));
-        if (cfg.lowPreset() != null)
-            bind.put(LevelAlarmChainItem.LOW_PRESET, Variant.valueOf(cfg.lowPreset()));
-        if (cfg.lowActive() != null)
-            bind.put(LevelAlarmChainItem.LOW_ACTIVE, Variant.valueOf(cfg.lowActive()));
-        if (cfg.highHighPreset() != null)
-            bind.put(LevelAlarmChainItem.HIGHHIGH_PRESET, Variant.valueOf(cfg.highHighPreset()));
-        if (cfg.highHighActive() != null)
-            bind.put(LevelAlarmChainItem.HIGHHIGH_ACTIVE, Variant.valueOf(cfg.highHighActive()));
-        if (cfg.lowLowPreset() != null)
-            bind.put(LevelAlarmChainItem.LOWLOW_PRESET, Variant.valueOf(cfg.lowLowPreset()));
-        if (cfg.lowLowActive() != null)
-            bind.put(LevelAlarmChainItem.LOWLOW_ACTIVE, Variant.valueOf(cfg.lowLowActive()));
-        item.setAttributes(bind);
+        LevelAlarmChainItem item = new LevelAlarmChainItem(null, cfg);
         tagValue.addChainElement(IODirection.INPUT, item);
     }
-
 
     public void unregisterTag(Long tagId) {
         TagValue removed = tagValues.remove(tagId);

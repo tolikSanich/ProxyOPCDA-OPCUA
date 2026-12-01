@@ -32,6 +32,7 @@ import com.vaadin.flow.router.PageTitle;
 import com.vaadin.flow.router.Route;
 import com.vaadin.flow.server.StreamResource;
 import com.vaadin.flow.server.streams.UploadHandler;
+import com.vaadin.flow.spring.security.VaadinAwareSecurityContextHolderStrategy;
 import jakarta.annotation.security.PermitAll;
 
 import java.io.ByteArrayInputStream;
@@ -79,7 +80,7 @@ public class HierarchyView extends VerticalLayout {
     private void createHeader() {
         H2 title = new H2("Структура предприятия");
         title.addClassName("margin-b-none");
-
+        boolean canEdit = hasAnyRole("ADMIN", "OPERATOR");
         // 1. Фильтр сдвинут влево (сразу после заголовка)
         searchField.setPlaceholder("Поиск по имени, тегу или описанию...");
         searchField.setClearButtonVisible(true);
@@ -125,6 +126,7 @@ public class HierarchyView extends VerticalLayout {
         upload.setDropAllowed(false); // Скрываем зону drag&drop для компактности
 
         Button addRootBtn = new Button("Добавить Завод", new Icon(VaadinIcon.PLUS));
+        addRootBtn.setVisible(canEdit);
         addRootBtn.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
         addRootBtn.addClickListener(e -> openDetailsPanel(null, null));
 
@@ -171,7 +173,24 @@ public class HierarchyView extends VerticalLayout {
         d.add(content);
         d.open();
     }
+    private boolean hasRole(String role) {
+        var auth = new VaadinAwareSecurityContextHolderStrategy().getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) return false;
+        return auth.getAuthorities().stream()
+                .anyMatch(a -> a.getAuthority().equals("ROLE_" + role));
+    }
 
+    private boolean hasAnyRole(String... roles) {
+        var auth = new VaadinAwareSecurityContextHolderStrategy().getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) return false;
+        for (String role : roles) {
+            if (auth.getAuthorities().stream()
+                    .anyMatch(a -> a.getAuthority().equals("ROLE_" + role))) {
+                return true;
+            }
+        }
+        return false;
+    }
     private void createTreeGrid() {
         treeGrid.setSizeFull();
 

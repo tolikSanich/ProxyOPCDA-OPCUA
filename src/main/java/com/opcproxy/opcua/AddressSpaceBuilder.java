@@ -62,6 +62,8 @@ public class AddressSpaceBuilder {
 
     /** tagId → NodeId папки, в которой узел реально лежит (для детекта переноса). */
     private final Map<Long, NodeId> tagParentFolder = new ConcurrentHashMap<>();
+    /** tagId → NodeId папки, в которой лежит _status узел (для удаления). */
+    private final Map<Long, NodeId> statusParentFolder = new ConcurrentHashMap<>();
     /** tagId → DataType, с которым узел реально создан (для детекта смены типа). */
     private final Map<Long, DataType> tagDataType =
             new ConcurrentHashMap<>();
@@ -226,7 +228,7 @@ public class AddressSpaceBuilder {
 
         boolean needStatus = Boolean.TRUE.equals(t.getUseDefaultValue());
         boolean hasStatus = statusNodes.containsKey(t.getId());
-        if (needStatus && !hasStatus) createStatusNode(t);
+        if (needStatus && !hasStatus) createStatusNode(t, targetFolderFor(t));
         else if (!needStatus && hasStatus) removeStatusNode(t.getId());
         else if (needStatus && hasStatus) {
             UaVariableNode sn = statusNodes.get(t.getId());
@@ -527,10 +529,11 @@ public class AddressSpaceBuilder {
     }
     private void removeStatusNode(Long tagId) {
         UaVariableNode sn = statusNodes.remove(tagId);
+        NodeId parentId = statusParentFolder.remove(tagId);
         NodeId id = sn != null ? sn.getNodeId()
                 : (namespace == null ? null
                 : new NodeId(namespace.getNamespaceIndex(), "Tags/" + tagId + TagRegistry.STATUS_SUFFIX));
-        removeWithRef(tagsFolder, id);
+        removeWithRef(folderByNodeId(parentId), id);
     }
     private void createReadonlyString(UaFolderNode parent, String nodeIdSuffix,
                                       String browseName, String initialValue) {
@@ -636,12 +639,8 @@ public class AddressSpaceBuilder {
         }
         return f;
     }
-
     private void createTagNode(UaFolderNode parentFolder, Tag tag) throws UaException {
-
         NodeId nodeId = new NodeId(namespace.getNamespaceIndex(), "Tags/" + tag.getId());
-        // Остаток от неудачного удаления → addNode даст NODE_ID_COLLISION,
-        // и тег не появится в дереве. Снимаем принудительно.
         if (namespace.getNodeManager().getNode(nodeId).isPresent()) {
             log.warn("UA: NodeId {} уже существует — снимаю остаток перед созданием '{}'",
                     nodeId, tag.getName());
@@ -658,8 +657,11 @@ public class AddressSpaceBuilder {
                 .build();
         node.setMinimumSamplingInterval(samplingResolver.resolve(tag));
         node.setValue(new DataValue(new Variant(null), StatusCode.BAD, new DateTime(Instant.now())));
+        // D-DESC: UA-атрибут Description из Tag.description (импорт/ручная правка)
+        if (tag.getDescription() != null && !tag.getDescription().isBlank()) {
+            node.setDescription(LocalizedText.english(tag.getDescription()));
+        }
         if (Boolean.TRUE.equals(tag.getHistorize())) {
-            // AccessLevel: CurrentRead(1) | HistoryRead(4) = 5
             node.setAccessLevel(org.eclipse.milo.opcua.stack.core.types.builtin.unsigned.Unsigned.ubyte(5));
             node.setUserAccessLevel(org.eclipse.milo.opcua.stack.core.types.builtin.unsigned.Unsigned.ubyte(5));
             node.setHistorizing(true);
@@ -668,12 +670,8 @@ public class AddressSpaceBuilder {
         namespace.getNodeManager().addNode(node);
         parentFolder.addOrganizes(node);
         tagNodes.put(tag.getId(), node);
-
-        // Создаем аларм, если у тега есть уставки
         if (tag.getAttributes() != null && !tag.getAttributes().isBlank()) {
             NodeId alarmNodeId = alarmConditionService.createAlarmForTag(this.server, this.namespace, tag, parentFolder);
-
-            // ДОБАВИТЬ: создаем ссылку HasCondition от узла тега к узлу аларма
             if (alarmNodeId != null) {
                 node.addReference(new Reference(
                         node.getNodeId(),
@@ -683,9 +681,10 @@ public class AddressSpaceBuilder {
                 ));
             }
         }
-
         if (Boolean.TRUE.equals(tag.getUseDefaultValue())) {
-            createStatusNode(tag);
+            // ФИКС: _status создаётся в ТОЙ ЖЕ папке, что и родительский тег
+            // (сигнатура createStatusNode(Tag, UaFolderNode) — патч размещения).
+            createStatusNode(tag, parentFolder);
         }
         applyRegistryValue(node, tag.getId());
         if (Boolean.TRUE.equals(tag.getSimulated())) {
@@ -767,11 +766,14 @@ public class AddressSpaceBuilder {
     /**
      * Создание UA-узла для виртуального _status тега (Boolean).
      */
-    private void createStatusNode(Tag tag) {
+    /**
+     * Создание UA-узла для виртуального _status тега (Boolean).
+     * Узел добавляется в ту же папку, где лежит родительский тег.
+     */
+    private void createStatusNode(Tag tag, UaFolderNode parentFolder) {
         String statusName = tag.getName() + TagRegistry.STATUS_SUFFIX;
         NodeId statusNodeId = new NodeId(namespace.getNamespaceIndex(),
                 "Tags/" + tag.getId() + TagRegistry.STATUS_SUFFIX);
-
         UaVariableNode statusNode = new UaVariableNode.UaVariableNodeBuilder(namespace.getNodeContext())
                 .setNodeId(statusNodeId)
                 .setBrowseName(new QualifiedName(namespace.getNamespaceIndex(), statusName))
@@ -781,17 +783,15 @@ public class AddressSpaceBuilder {
                 .setAccessLevel(EnumSet.of(AccessLevel.CurrentRead))
                 .setUserAccessLevel(EnumSet.of(AccessLevel.CurrentRead))
                 .build();
-
         statusNode.setMinimumSamplingInterval(opcUaConfig.getStatusSamplingIntervalMs());
         statusNode.setValue(new DataValue(
                 new Variant(false),
                 StatusCode.GOOD,
                 new DateTime(Instant.now())));
-
         namespace.getNodeManager().addNode(statusNode);
-        tagsFolder.addOrganizes(statusNode);
+        parentFolder.addOrganizes(statusNode);
         statusNodes.put(tag.getId(), statusNode);
-
+        statusParentFolder.put(tag.getId(), parentFolder.getNodeId());
         // Применяем текущее значение из реестра
         applyStatusRegistryValue(statusNode, tag.getName());
     }
@@ -879,27 +879,24 @@ public class AddressSpaceBuilder {
         }
     }
     /**
-     * ФИКС DateTime: Date/Calendar/Instant -> Milo DateTime, ЕСЛИ узел объявлен
-     * DataType=DateTime. Value обязан соответствовать DataType узла (Part 3,
-     * reference.opcfoundation.org/specs/OPC-10000-3/3) — иначе клиенты получают
-     * нечитаемое значение.
+     * ФИКС DateTime: Java-времена → Milo DateTime, ЕСЛИ узел объявлен DateTime.
+     * D-DT: DateTime(long) в Milo 1.2 — 100-нс от 1601. Все Java-значения
+     * передаём через Date/Instant-конструкторы; Long из реестра — epoch millis.
      */
     private Object toUaValue(NodeId nodeDataType, Object raw) {
         if (raw == null || nodeDataType == null) return raw;
         if (NodeIds.DateTime.equals(nodeDataType)) {
-            if (raw instanceof java.util.Date d) return new DateTime(d.getTime());
-            if (raw instanceof java.util.Calendar c) return new DateTime(c.getTimeInMillis());
-            if (raw instanceof java.time.Instant i) return new DateTime(java.util.Date.from(i));
-            // P-A: getValue() на TagValue для Instant теперь возвращает Long (epoch ms),
-            // т.к. Variant.resolveValue(Instant) → Long. Для DA-дат (Milo DateTime)
-            // getValue() также возвращает Long. Обратная совместимость с UA.
-            if (raw instanceof Long l) return new DateTime(l);
+            if (raw instanceof java.util.Date d) return new DateTime(d);
+            if (raw instanceof java.util.Calendar c) return new DateTime(c.getTime());
+            if (raw instanceof java.time.Instant i) return new DateTime(i);
+            // Variant.resolveValue(Instant) → Long (epoch millis)
+            if (raw instanceof Long l) return new DateTime(java.time.Instant.ofEpochMilli(l));
             if (raw instanceof String s) {
                 try {
-                    return new DateTime(java.util.Date.from(java.time.Instant.parse(s)));
-                } catch (Exception ignore) { /* не ISO — отдаём как есть, как было */ }
+                    return new DateTime(java.time.Instant.parse(s));
+                } catch (Exception ignore) { /* не ISO — нормализатор ниже */ }
             }
-            // FILETIME / java-millis / OLE-double / ISO-строка → DateTime
+            // FILETIME / java-millis / OLE-double / ISO-строка → Instant
             if (raw instanceof Number || raw instanceof String) {
                 java.time.Instant i = com.opcproxy.opcda.DaValueNormalizer.toInstant(raw);
                 if (i != null) return new DateTime(i);

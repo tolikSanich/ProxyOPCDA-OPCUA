@@ -100,18 +100,28 @@ public class AuditService {
             row.setActor(e.actor() != null ? e.actor() : "system");
             row.setAction(e.action());
             row.setEntityType(e.entityType());
-            row.setEntityId(e.entityId() != null ? e.entityId() : idOf(e.entity())); // фикс №1
+            row.setEntityId(e.entityId() != null ? e.entityId() : idOf(e.entity()));
             row.setOldValue(e.oldValue());
             row.setNewValue(e.newValue());
+// Мини-ТЗ этап B: correlationId для массовых операций.
+// Колонки correlation_id в схеме нет (миграции immutable) — кладём в details JSON.
+            if (e.correlationId() != null && !e.correlationId().isBlank()) {
+                row.setDetails("{\"correlationId\":\"" + escape(e.correlationId()) + "\"}");
+            }
             rows.add(row);
         }
         try {
-            auditLogRepository.saveAll(rows);    // S-14: один INSERT-батч
+            auditLogRepository.saveAll(rows);
             log.debug("Audit flushed: {} rows", rows.size());
         } catch (Exception ex) {
             log.error("Failed to write audit batch ({} rows): {}", rows.size(), ex.getMessage());
         }
         return rows.size();
+    }
+    /** Простейший escape для JSON-значения (только кавычки и обратный слэш). */
+    private static String escape(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     private Long idOf(Object entity) {

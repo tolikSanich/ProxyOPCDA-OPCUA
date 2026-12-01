@@ -2,10 +2,12 @@ package com.opcproxy.ui.views;
 
 import com.opcproxy.calc.CalcDependencyValidator;
 import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
+import com.opcproxy.ui.TagValueFormatter;
 import com.opcproxy.ui.UiPollRegistry;
 import com.opcproxy.ui.services.HierarchyService;
 import com.opcproxy.ui.services.TagService;
@@ -53,6 +55,9 @@ public class TagsView extends VerticalLayout {
 
     // Ссылки на Span со значением по id тега — для живого обновления
     private final Map<Long, Span> valueSpans = new ConcurrentHashMap<>();
+    /** Тип тега для форматирования (DATETIME → дата, не epoch-число). */
+    private final Map<Long, DataType> valueTypes = new ConcurrentHashMap<>();
+
     private final HierarchyService hierarchyService;
     private Registration pollRegistration;
 
@@ -104,7 +109,6 @@ public class TagsView extends VerticalLayout {
         grid.setWidthFull();
         grid.setHeight("600px");
         grid.setSelectionMode(Grid.SelectionMode.SINGLE);
-
         grid.addColumn(Tag::getName).setHeader("Name")
                 .setFlexGrow(2)
                 .setSortable(true);
@@ -113,19 +117,17 @@ public class TagsView extends VerticalLayout {
         grid.addColumn(tag -> tag.getConnection() != null ? tag.getConnection()
                 .getName() : "-").setHeader("Connection").setFlexGrow(1);
         grid.addColumn(Tag::getSourceItemId).setHeader("Item ID").setFlexGrow(2);
-
         // Колонка значения — Span сохраняем в map и обновляем по poll
         grid.addComponentColumn(tag -> {
             Span valueSpan = new Span();
             valueSpan.addClassName(LumoUtility.FontSize.SMALL);
             valueSpans.put(tag.getId(), valueSpan);
+            valueTypes.put(tag.getId(), tag.getDataType());
             applyValue(tag.getId());
             return valueSpan;
         }).setHeader("Current Value").setFlexGrow(1);
-
         grid.addComponentColumn(this::createQualityBadge).setHeader("Quality").setFlexGrow(1);
         grid.addColumn(tag -> tag.getRefreshPeriodMs() + " ms").setHeader("Polling").setFlexGrow(1);
-
         grid.addComponentColumn(tag -> {
             Span badge = new Span(tag.getEnabled() ? "YES" : "NO");
             badge.addClassNames(LumoUtility.Padding.Horizontal.SMALL, LumoUtility.Padding.Vertical.XSMALL, LumoUtility.BorderRadius.MEDIUM, LumoUtility.FontSize.XSMALL, LumoUtility.FontWeight.BOLD);
@@ -137,26 +139,23 @@ public class TagsView extends VerticalLayout {
                 badge.getStyle().set("color", "var(--lumo-error-color)");
             }
             return badge;
-        }).setHeader("Enabled").setFlexGrow(1);
-        addActionColumn(); // <-- кнопки Edit/Delete (см. раздел 3)
+        }).setHeader("Enaёbled").setFlexGrow(1);
+        addActionColumn();
         add(grid);
     }
     /** Обновляет Span одного тега данными из реестра. */
     private void applyValue(Long tagId) {
         Span span = valueSpans.get(tagId);
         if (span == null) return;
-
         Object value = tagRegistry.getTagValue(tagId)
                 .map(TagRegistry.TagValue::getValue).orElse(null);
         String quality = tagRegistry.getTagValue(tagId)
                 .map(TagRegistry.TagValue::getQuality).orElse("Unknown");
-
-        String newText = value != null ? String.valueOf(value) : "—";
+        // DATETIME: epoch-millis → человекочитаемая дата
+        String newText = TagValueFormatter.format(value, valueTypes.get(tagId));
         String newColor = quality.startsWith("Good") ? "var(--lumo-success-color)"
                 : quality.startsWith("Uncertain") ? "var(--lumo-warning-color)"
                 : "var(--lumo-error-color)";
-
-        // Обновляем DOM только при изменении — экономим трафик Push
         if (!newText.equals(span.getText())
                 || !newColor.equals(span.getElement().getStyle().get("color"))) {
             getUI().ifPresent(ui -> ui.access(() -> {

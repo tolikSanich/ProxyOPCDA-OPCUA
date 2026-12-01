@@ -48,4 +48,22 @@ public interface HierarchyNodeRepository extends JpaRepository<HierarchyNode, Lo
     @EntityGraph(attributePaths = {"parent", "children"})
     @Query("select (count(h) > 0) from HierarchyNode h where h.parent is null and h.node = ?1")
     boolean existsByParentIsNullAndNode(String node);
+    /**
+     * MINI-ТЗ п.1.7: id узла и всех его потомков одним рекурсивным запросом.
+     *
+     * <p>UNION (без ALL) дедуплицирует строки → цикл в parent_id не зацикливает
+     * запрос (PostgreSQL завершает рекурсию, когда новых строк нет).
+     * Индекс по parent_id создаётся Hibernate/Flyway для FK; при росте дерева
+     * добавить явный CREATE INDEX hierarchy_node_parent_id_idx.
+     */
+    @Query(value = """
+        WITH RECURSIVE subtree AS (
+            SELECT id FROM hierarchy_node WHERE id = :rootId
+            UNION
+            SELECT c.id FROM hierarchy_node c JOIN subtree s ON c.parent_id = s.id
+        )
+        SELECT id FROM subtree
+        """, nativeQuery = true)
+    List<Long> findSubtreeIds(@Param("rootId") Long rootId);
+
 }

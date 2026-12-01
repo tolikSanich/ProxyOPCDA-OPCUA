@@ -1,6 +1,7 @@
 package com.opcproxy.tags;
 
 import com.opcproxy.core.Quality;
+import com.opcproxy.core.SubscriptionState;
 import com.opcproxy.core.Variant;
 import com.opcproxy.opcda.async.TagConfigChangedEvent;
 import com.opcproxy.persistence.entity.HierarchyNode;
@@ -118,12 +119,13 @@ public class AssetStatsService {
                 if (tag.getHierarchyNode() == null || tag.getId() == null) continue;
                 Long nodeId = tag.getHierarchyNode().getId();
                 newTagToNode.put(tag.getId(), nodeId);
-
                 boolean isGood = false;
                 boolean isAlarm = false;
                 TagValueSnapshot snap = tagRegistry.getSnapshot(tag.getId());
                 if (snap != null) {
-                    isGood = Quality.of(snap.quality()).isGood();
+                    // ФИКС: та же логика, что в onTagValueUpdated — транспорт + качество
+                    isGood = snap.subscriptionState() == SubscriptionState.CONNECTED
+                            && Quality.of(snap.quality()).isGood();
                     isAlarm = isAlarm(snap.attributes());
                 }
                 newStates.put(tag.getId(), new TagState(isGood, isAlarm));
@@ -163,18 +165,21 @@ public class AssetStatsService {
         Long nodeId = tagToNodeMap.get(tagId);
         if (nodeId == null) return;
 
-        boolean newIsGood = Quality.of(event.getQuality()).isGood();
+        // ФИКС: тег считается Good только если транспорт активен И качество Good.
+        // FORCE_GOOD маскирует качество в UA/MQTT/UI, но не должно маскировать в статистике:
+        // Bad_DeviceFailure + FORCE_GOOD → subscriptionState=ERROR → статистика Bad.
+        boolean newIsGood = event.getSubscriptionState() == SubscriptionState.CONNECTED
+                && Quality.of(event.getQuality()).isGood();
         boolean newIsAlarm = isAlarm(event.getAttributes());
 
         TagState prev = lastStates.get(tagId);
         if (prev != null && prev.isGood() == newIsGood && prev.isAlarm() == newIsAlarm) {
-            return;   // состояние не изменилось — нечего пересчитывать
+            return;
         }
         boolean oldIsGood = prev != null && prev.isGood();
         boolean oldIsAlarm = prev != null && prev.isAlarm();
         lastStates.put(tagId, new TagState(newIsGood, newIsAlarm));
 
-        // total не меняется: тег уже учтён при пересборке/привязке
         applyDelta(nodeId, 0,
                 (newIsGood ? 1 : 0) - (oldIsGood ? 1 : 0),
                 (newIsGood ? 0 : 1) - (oldIsGood ? 0 : 1),

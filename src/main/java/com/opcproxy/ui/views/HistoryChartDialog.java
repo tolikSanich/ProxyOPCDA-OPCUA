@@ -6,6 +6,7 @@ import com.opcproxy.history.HistoryQueryService.FlaggedSample;
 import com.opcproxy.history.HistoryQueryService.Processed;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
+import com.opcproxy.ui.TagValueFormatter;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.button.Button;
@@ -668,9 +669,11 @@ public class HistoryChartDialog extends Dialog {
     private void buildExtraControls() {
         stats.getStyle().set("font-size", "var(--lumo-font-size-s)")
                 .set("color", "var(--lumo-secondary-text-color)");
-
         grid.addColumn(p -> TS.format(p.ts())).setHeader("Время").setFlexGrow(1);
-        grid.addColumn(Point::display).setHeader("Значение").setFlexGrow(0).setWidth("150px");
+        // D-DT: DATETIME в архиве хранится как epoch-millis (num) → человекочитаемая дата
+        grid.addColumn(p -> tag.getDataType() == DataType.DATETIME && p.num() != null
+                ? TagValueFormatter.format(p.num(), DataType.DATETIME)
+                : p.display()).setHeader("Значение").setFlexGrow(0).setWidth("150px");
         grid.addComponentColumn(p -> {
             Span s = new Span(nz(p.quality()));
             s.getStyle().set("color", qualityColor(p.quality()));
@@ -684,12 +687,10 @@ public class HistoryChartDialog extends Dialog {
             return s;
         }).setHeader("Источник").setFlexGrow(0).setWidth("90px");
         grid.setHeight("240px");
-
         csvArea.setWidthFull();
         csvArea.setReadOnly(true);
         csvArea.setHeight("150px");
         csvArea.setVisible(false);
-
         copyBtn.setVisible(false);
         copyBtn.addClickListener(e -> {
             UI.getCurrent().getPage().executeJs("navigator.clipboard.writeText($0)", csvArea.getValue());
@@ -802,13 +803,14 @@ public class HistoryChartDialog extends Dialog {
             String txt = null;
             if (raw instanceof Number n) num = n.doubleValue();
             else if (raw instanceof Boolean b) num = b ? 1.0 : 0.0;
+                // D-DT: HistoryQueryService.cast для DATETIME возвращает Milo DateTime
+            else if (raw instanceof DateTime d) num = d.isNull() ? null : (double) d.getJavaTime();
             else if (raw != null) txt = String.valueOf(raw);
             out.add(new Point(ts, num, txt, statusText(v.getStatusCode()), simBuckets.contains(i)));
             i++;
         }
         return out;
     }
-
     // ------------------------------------------------------------------
     // Отрисовка из кэша
     // ------------------------------------------------------------------

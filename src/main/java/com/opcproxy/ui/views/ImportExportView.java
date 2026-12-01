@@ -20,12 +20,13 @@ import com.vaadin.flow.server.StreamResource;
 import com.vaadin.flow.server.streams.UploadHandler;
 import com.vaadin.flow.theme.lumo.LumoUtility;
 import jakarta.annotation.security.PermitAll;
+import jakarta.annotation.security.RolesAllowed;
 
 import java.io.ByteArrayInputStream;
 
 @PageTitle("Import / Export")
 @Route(value = "importexport", layout = MainLayout.class)
-@PermitAll
+@RolesAllowed({"ADMIN", "OPERATOR"})
 public class ImportExportView extends VerticalLayout {
 
     private final CsvTagService csvTagService;

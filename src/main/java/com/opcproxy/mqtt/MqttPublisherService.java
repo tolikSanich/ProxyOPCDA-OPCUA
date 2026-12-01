@@ -2,6 +2,7 @@ package com.opcproxy.mqtt;
 
 import com.opcproxy.core.Quality;
 import com.opcproxy.core.SubscriptionState;
+import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.repository.TagRepository;
 import com.opcproxy.simulation.SimulationConfig;
 import com.opcproxy.tags.TagRegistry;
@@ -75,7 +76,8 @@ public class MqttPublisherService implements MqttCallbackExtended {
     private record TagConf(String name, boolean publish,
                            Double deadband, boolean enabled,
                            String mqttTopicOverride, boolean useDefaultValue,
-                           boolean simulated, String simulationMode) {
+                           boolean simulated, String simulationMode,
+                           DataType dataType) {
     }
 
     /**
@@ -268,7 +270,7 @@ public class MqttPublisherService implements MqttCallbackExtended {
     @EventListener
     public void onTagValueUpdated(TagValueUpdatedEvent event) {
         if (!props.isEnabled()) return;
-        // === НОВОЕ: обработка виртуального _status тега ===
+        // === обработка виртуального _status тега ===
         if (event.getTagName() != null && com.opcproxy.tags.TagRegistry.isStatusTag(event.getTagName())) {
             publishStatusTag(event);
             return;
@@ -278,7 +280,6 @@ public class MqttPublisherService implements MqttCallbackExtended {
             Map<Long, TagConf> confs = this.tagConfigs;      // D4: один согласованный снимок
             TagConf conf = confs.get(tagId);
             if (conf == null || !conf.publish() || !conf.enabled()) return;
-
             Object value = event.getValue();
             String quality = event.getQuality() != null ? event.getQuality() : "Bad";
             Double numValue = null;
@@ -293,22 +294,18 @@ public class MqttPublisherService implements MqttCallbackExtended {
             } else {
                 lastPublishedNumeric.remove(tagId);
             }
-
-            // Формируем payload и кладём в batchBuffer
+            // D-DT: dataType передаётся для ISO-форматирования DATETIME
             byte[] payload = buildJson(conf.name(), value, quality,
-                    event.getSubscriptionState(), conf.simulated(), conf.simulationMode())
+                    event.getSubscriptionState(), conf.simulated(), conf.simulationMode(),
+                    conf.dataType())
                     .getBytes(StandardCharsets.UTF_8);
-
-            // ИСПОЛЬЗУЕМ ПЕРЕОПРЕДЕЛЕННЫЙ ТОПИК (Этап 4)
             String topic = resolveTopic(conf);
-
             BufferedMessage msg = new BufferedMessage(topic, payload, props.getQos(), props.isRetain());
             if (!batchBuffer.offer(msg)) {
                 metrics.recordMessageDropped();
                 log.warn("MQTT batch buffer full, message dropped for tag: {}", conf.name());
             } else {
-                // P2-2: обновляем базу deadband только при РЕАЛЬНОЙ постановке в батч —
-                // иначе dropped-сообщение сдвигало бы базу и «проглатывало» следующие изменения
+                // P2-2: база deadband обновляется только при реальной постановке в батч
                 if (numValue != null) lastPublishedNumeric.put(tagId, numValue);
                 metrics.updateBufferSize(batchBuffer.size());
             }
@@ -385,7 +382,6 @@ public class MqttPublisherService implements MqttCallbackExtended {
                 if (Boolean.TRUE.equals(c.getSimulated())) {
                     simMode = SimulationConfig.parse(c.getSimulationConfig()).mode().name();
                 }
-
                 TagConf conf = new TagConf(
                         c.getName(),
                         true,
@@ -394,13 +390,13 @@ public class MqttPublisherService implements MqttCallbackExtended {
                         c.getMqttTopicOverride(),
                         Boolean.TRUE.equals(c.getUseDefaultValue()),
                         Boolean.TRUE.equals(c.getSimulated()),
-                        simMode);
+                        simMode,
+                        c.getDataType());
                 newById.put(c.getId(), conf);
                 newByName.put(c.getName(), conf);
             }
             this.tagConfigs = newById;
             this.tagConfigsByName = newByName;
-
             if (lastPublishedNumeric.size() > newById.size() * 2) {
                 lastPublishedNumeric.keySet().retainAll(newById.keySet());
             }
@@ -452,14 +448,18 @@ public class MqttPublisherService implements MqttCallbackExtended {
         if (drained > 0) log.info("MQTT outbox drained: {} messages", drained);
         metrics.updateBufferSize(batchBuffer.size() + outbox.size());
     }
-
     private String buildJson(String tag, Object value, String quality,
-                             SubscriptionState sub, boolean simulated, String simulationMode) {
+                             SubscriptionState sub, boolean simulated, String simulationMode,
+                             DataType dataType) {
         quality = Quality.of(quality).baseLabel();
-
         String v;
         if (value == null) {
             v = "null";
+        } else if (dataType == DataType.DATETIME) {
+            // D-DT: реестр хранит DATETIME как Long (epoch millis) → ISO-8601 в payload.
+            // Подписчик получает читаемую дату, а не 1795838113000.
+            Long ms = value instanceof Number n ? n.longValue() : null;
+            v = ms != null ? "\"" + TS_FMT.format(Instant.ofEpochMilli(ms)) + "\"" : "null";
         } else if (value instanceof Number || value instanceof Boolean) {
             v = value.toString();
         } else if (value instanceof org.eclipse.milo.opcua.stack.core.types.builtin.DateTime dt) {
@@ -467,7 +467,6 @@ public class MqttPublisherService implements MqttCallbackExtended {
         } else {
             v = "\"" + value.toString().replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
         }
-
         StringBuilder sb = new StringBuilder(128);
         sb.append("{\"tag\":\"").append(tag).append("\"")
                 .append(",\"value\":").append(v)
@@ -485,10 +484,11 @@ public class MqttPublisherService implements MqttCallbackExtended {
         return sb.toString();
     }
 
-    // Совместимость
+    // Совместимость (_status — Boolean, dataType не нужен)
     private String buildJson(String tag, Object value, String quality, SubscriptionState sub) {
-        return buildJson(tag, value, quality, sub, false, null);
+        return buildJson(tag, value, quality, sub, false, null, null);
     }
+
     private String buildJson(String tag, Object value, String quality) {
         return buildJson(tag, value, quality, null);
     }

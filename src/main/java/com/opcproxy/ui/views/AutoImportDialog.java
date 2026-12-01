@@ -348,21 +348,16 @@ public class AutoImportDialog extends Dialog {
     // ------------------------------------------------------------------
     // Импорт
     // ------------------------------------------------------------------
-
     private void doImport() {
         Collection<BrowseNodeDto> toImport = tagGrid.getSelectedItems();
-
         if (toImport.isEmpty()) {
             if (gridDataProvider != null) {
                 toImport = gridDataProvider.getItems();
             }
         }
-
         if (toImport.isEmpty()) return;
-
         List<BrowseNodeDto> finalList = new ArrayList<>(toImport);
         boolean atomic = "Всё или ничего".equals(mode.getValue());
-
         importButton.setEnabled(false);
         folderTree.setEnabled(false);
         tagGrid.setEnabled(false);
@@ -372,43 +367,28 @@ public class AutoImportDialog extends Dialog {
         progressBar.setValue(0);
         progressLabel.setVisible(true);
         progressLabel.setText("Анализ типов 0/" + finalList.size());
-
         Set<String> used = new HashSet<>();
         tagService.findAll().forEach(t -> used.add(t.getName()));
-
         executor.submitBackground(connection.getId(), "auto-import", () -> {
-
             OpcDaClient client = connectionManager.getClient(connection.getId()).orElse(null);
             Map<String, Object> samples = (client != null && client.isConnected())
                     ? readTypeSamples(client, finalList) : Map.of();
-            // NEW: metadata (description / canonicalType / EU) — параллельно с типами
             Map<String, ItemMetadata> metadata = (client != null && client.isConnected())
                     ? readItemMetadata(client, finalList) : Map.of();
-
             List<Tag> allTags = new ArrayList<>(finalList.size());
+            int descApplied = 0;
             for (BrowseNodeDto node : finalList) {
                 if (cancelled.get()) return Map.entry(-1, List.<String>of());
-
-
-
                 Tag t = new Tag();
                 t.setName(uniqueName(leafName(node), used));
                 t.setConnection(connection);
                 t.setSourceItemId(node.itemId());
                 t.setSourceType(SourceType.DA);
-
                 Object sample = samples.get(node.itemId());
                 ItemMetadata meta = metadata.getOrDefault(node.itemId(), ItemMetadata.EMPTY);
-
-                // Canonical VT_* — объявленный сервером тип, живое значение — проверка.
-                // По отдельности neither надёжен: canonical врёт у симуляторов
-                // (Saw-toothed .Boolean объявлен VT_R8), а класс значения теряет
-                // знаковость (VT_UI4 → Long). Поэтому: canonical, если он согласуется
-                // с фактом; иначе — факт; иначе STRING с явной пометкой в лог.
                 DataType canonical = meta.canonicalVariantType() != null
                         ? mapVariantType(meta.canonicalVariantType()) : null;
                 DataType live = mapDataType(sample);
-
                 DataType dt;
                 if (canonical != null && (live == null || DaTypeMapper.compatible(canonical, sample))) {
                     dt = canonical;
@@ -422,19 +402,25 @@ public class AutoImportDialog extends Dialog {
                             sample == null ? "null" : sample.getClass().getSimpleName());
                 }
                 t.setDataType(dt);
-
-                // P-E: EU-range → chain presets (только для числовых типов)
+                if (meta.hasDescription()) {
+                    t.setDescription(meta.description());
+                    descApplied++;
+                }
+                // D-EU-HINT: EURange — подсказка (предзаполнение + PERCENT-режим),
+                // но НЕ включает технологические аварии: active=false, мастер=false.
                 if (meta.hasEURange() && isNumeric(dt)) {
                     TagAttributesConfig cfg = new TagAttributesConfig(
-                            meta.highEU(), Boolean.TRUE,
-                            meta.lowEU(),  Boolean.TRUE,
-                            null, null, null, null, null, null);
+                            meta.highEU(), Boolean.FALSE,
+                            meta.lowEU(),  Boolean.FALSE,
+                            null, null, null, null, null, null,
+                            null, null, null, Boolean.FALSE)
+                            .withEuRange(meta.highEU(), meta.lowEU());
                     t.setAttributes(cfg.toJson());
                 }
-
                 allTags.add(t);
             }
-
+            log.info("AutoImport '{}': описаний применено {}/{}",
+                    connection.getName(), descApplied, allTags.size());
             int created = 0;
             List<String> errors = new ArrayList<>();
             if (atomic) {
@@ -469,17 +455,14 @@ public class AutoImportDialog extends Dialog {
                     folderTree.setEnabled(true);
                     tagGrid.setEnabled(true);
                     cancelButton.setEnabled(true);
-
                     if (ex != null) {
                         Notify.show("Ошибка импорта: " + ex.getMessage());
                         return;
                     }
                     if (res.getKey() < 0) return;
-
                     Notify.show("Импортировано: " + res.getKey() +
                             (res.getValue().isEmpty() ? "" : ", ошибок: " + res.getValue().size()));
                     res.getValue().stream().limit(3).forEach(Notify::show);
-
                     if (!cancelled.get()) {
                         onDone.run();
                         close();

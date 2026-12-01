@@ -17,6 +17,7 @@ import com.opcproxy.ui.services.ConnectionService;
 import com.opcproxy.ui.services.IntervalProfileService;
 import com.opcproxy.ui.services.TagService;
 import io.swagger.v3.oas.annotations.Operation;
+import jakarta.annotation.security.RolesAllowed;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -34,6 +35,7 @@ import java.util.List;
 @RestController
 @RequestMapping("/api/v1")
 @RequiredArgsConstructor
+@RolesAllowed({"ADMIN", "OPERATOR"})
 public class GatewayApiController {
 
     private static final DateTimeFormatter TS_FMT = DateTimeFormatter.ISO_INSTANT;
@@ -116,6 +118,7 @@ public class GatewayApiController {
 
     @Operation(summary = "Создать подключение (пароль шифруется автоматически)")
     @PostMapping("/connections")
+    @RolesAllowed({"ADMIN", "OPERATOR"})
     public ResponseEntity<ConnectionDto> createConnection(@RequestBody ConnectionCreateRequest req) {
         if (connectionService.existsByName(req.name())) {
             throw new IllegalArgumentException("Connection name must be unique: " + req.name());
@@ -133,6 +136,7 @@ public class GatewayApiController {
                     + "В прод-сегментах используйте UI (ФТ-SEC-06: секреты — только ENC); "
                     + "REST-трафик может логироваться промежуточными прокси.")
     @PutMapping("/connections/{id}")
+    @RolesAllowed({"ADMIN", "OPERATOR"})
     public ConnectionDto updateConnection(@PathVariable Long id,
                                           @RequestBody ConnectionCreateRequest req) {
         OpcDaConnection c = connectionService.findById(id)
@@ -140,9 +144,9 @@ public class GatewayApiController {
         applyToEntity(c, req);
         // пароль: пусто в запросе = не менять (политика Jasypt)
         if (req.password() == null || req.password().isBlank()) {
-            c.setPasswordEncrypted(null);   // save() подставит старое из БД
+            c.setPasswordEncrypted(null);
         } else {
-            c.setPasswordEncrypted(req.password());   // plaintext -> save() зашифрует
+            c.setPasswordEncrypted(req.password());
         }
         c = connectionService.save(c);
         return ConnectionDto.of(c, connectionService.getStatus(id),
@@ -152,12 +156,14 @@ public class GatewayApiController {
     @Operation(summary = "Удалить подключение")
     @DeleteMapping("/connections/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
+    @RolesAllowed({"ADMIN", "OPERATOR"})
     public void deleteConnection(@PathVariable Long id) {
         connectionService.delete(id);
     }
 
     @Operation(summary = "Переподключить")
     @PostMapping("/connections/{id}/reconnect")
+    @RolesAllowed({"ADMIN", "OPERATOR"})
     public ConnectionDto reconnect(@PathVariable Long id) {
         connectionService.reconnect(id);
         var c = connectionService.findById(id)
@@ -189,6 +195,7 @@ public class GatewayApiController {
 
     @Operation(summary = "Включить/выключить тег")
     @PostMapping("/tags/{id}/enabled")
+    @RolesAllowed({"ADMIN", "OPERATOR"})
     public TagDto setTagEnabled(@PathVariable Long id, @RequestParam boolean value) {
         tagService.setEnabled(id, value);
         return tagService.findById(id).map(this::toDto)

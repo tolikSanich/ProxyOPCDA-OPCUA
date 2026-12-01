@@ -133,17 +133,16 @@ public final class OpcDaValues {
         if (ms == -11644473600000L) {
             return org.eclipse.milo.opcua.stack.core.types.builtin.DateTime.NULL_VALUE;
         }
-        return new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(ms);
+        return new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(cal.getTime());
     }
 
     private static org.eclipse.milo.opcua.stack.core.types.builtin.DateTime
     convertToMiloDateTime(java.util.Date d) {
         if (d == null) return null;
-        long ms = d.getTime();
-        if (ms == -11644473600000L) {
+        if (d.getTime() == -11644473600000L) {
             return org.eclipse.milo.opcua.stack.core.types.builtin.DateTime.NULL_VALUE;
         }
-        return new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(ms);
+        return new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(d);
     }
 
     /**

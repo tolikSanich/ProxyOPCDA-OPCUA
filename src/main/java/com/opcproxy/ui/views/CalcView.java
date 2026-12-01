@@ -2,11 +2,13 @@ package com.opcproxy.ui.views;
 
 import com.opcproxy.calc.CalcDependencyValidator;
 import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.enums.SourceType;
 import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
+import com.opcproxy.ui.TagValueFormatter;
 import com.opcproxy.ui.UiPollRegistry;
 import com.opcproxy.ui.services.HierarchyService;
 import com.opcproxy.ui.services.TagService;
@@ -57,6 +59,8 @@ public class CalcView extends VerticalLayout {
     private final TextField filterField = new TextField("Фильтр по имени или формуле");
 
     private final Map<Long, Span> valueSpans = new ConcurrentHashMap<>();
+    private final Map<Long, DataType> valueTypes = new ConcurrentHashMap<>();
+
     private final Map<Long, Span> qualitySpans = new ConcurrentHashMap<>();
     private final HierarchyService hierarchyService;
     private Registration pollRegistration;
@@ -202,6 +206,7 @@ public class CalcView extends VerticalLayout {
         Span span = new Span("—");
         span.addClassNames(LumoUtility.FontSize.SMALL);
         valueSpans.put(tag.getId(), span);
+        valueTypes.put(tag.getId(), tag.getDataType());
         applyValue(tag.getId());
         return span;
     }
@@ -235,11 +240,9 @@ public class CalcView extends VerticalLayout {
     private void applyValue(Long tagId) {
         Span span = valueSpans.get(tagId);
         if (span == null) return;
-
-        String newText = tagRegistry.getTagValue(tagId)
-                .map(tv -> tv.getValue() != null ? String.valueOf(tv.getValue()) : "—")
-                .orElse("—");
-
+        Object value = tagRegistry.getTagValue(tagId)
+                .map(TagRegistry.TagValue::getValue).orElse(null);
+        String newText = TagValueFormatter.format(value, valueTypes.get(tagId));
         if (!newText.equals(span.getText())) {
             getUI().ifPresent(ui -> ui.access(() -> span.setText(newText)));
         }
@@ -276,15 +279,14 @@ public class CalcView extends VerticalLayout {
 
     private void refreshGrid() {
         String filter = filterField.getValue() != null ? filterField.getValue().toLowerCase() : "";
-
         List<Tag> filteredTags = tagService.findAll().stream()
                 .filter(t -> t.getSourceType() == SourceType.CALC)
                 .filter(t -> filter.isEmpty() ||
                         (t.getName() != null && t.getName().toLowerCase().contains(filter)) ||
                         (t.getExpression() != null && t.getExpression().toLowerCase().contains(filter)))
                 .collect(Collectors.toList());
-
         valueSpans.clear();
+        valueTypes.clear();
         qualitySpans.clear();
         grid.setItems(filteredTags);
     }

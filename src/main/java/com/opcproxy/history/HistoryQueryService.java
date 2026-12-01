@@ -226,17 +226,28 @@ public class HistoryQueryService {
     private Map<Integer, Double> aggregateByBucket(long tagId, Instant start, Instant end,
                                                    double intervalMs, String agg) {
         String fn = aggregateFn(agg);
-        String sql = "SELECT floor(extract(epoch from (ts - ?::timestamptz)) / ?) AS bucket, "
-                + fn + "(num) AS v "
+        // D-H3: GROUP BY по ЯВНОМУ выражению бакета, не по ordinal «1».
+        // Ordinal в GROUP BY трактуется движками по-разному (в T-SQL-семействе «1» —
+        // константа): неагрегированное выражение бакета выпадает из группировки и
+        // сервер отклоняет запрос («Column 'num' is invalid in the select list…»).
+        // Повтор выражения в GROUP BY однозначен; ORDER BY по алиасу bucket
+        // допустим и в PostgreSQL, и в T-SQL.
+        String bucket = "floor(extract(epoch from (ts - ?::timestamptz)) / ?)";
+        String sql = "SELECT " + bucket + " AS bucket, " + fn + "(num) AS v "
                 + "FROM tag_history "
                 + "WHERE tag_id = ? AND ts >= ? AND ts < ? AND num IS NOT NULL "
-                + "GROUP BY 1 ORDER BY 1";
+                + "GROUP BY " + bucket + " ORDER BY bucket";
         Map<Integer, Double> out = new HashMap<>();
+        // Порядок параметров: bucket в SELECT (2), bucket в GROUP BY (2), WHERE (3)
         jdbc.query(sql, rs -> {
                     double v = rs.getDouble(2);
                     if (!rs.wasNull()) out.put(rs.getInt(1), v);
-                }, Timestamp.from(start), intervalMs / 1000.0, tagId,
-                Timestamp.from(start), Timestamp.from(end));
+                },
+                Timestamp.from(start), intervalMs / 1000.0,
+                Timestamp.from(start), intervalMs / 1000.0,
+                tagId,
+                Timestamp.from(start),
+                Timestamp.from(end));
         return out;
     }
 
@@ -310,6 +321,8 @@ public class HistoryQueryService {
             case BYTE, SBYTE -> d.byteValue();
             case FLOAT -> d.floatValue();
             case STRING -> String.valueOf(d);
+            // D-DT: архив хранит epoch-millis в num; UA-клиент обязан получить DateTime
+            case DATETIME -> new DateTime(java.time.Instant.ofEpochMilli(d.longValue()));
             default -> d;
         };
     }

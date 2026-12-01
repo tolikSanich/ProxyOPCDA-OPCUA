@@ -1,6 +1,7 @@
 package com.opcproxy.persistence.repository;
 
 import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.enums.SourceType;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -67,28 +68,31 @@ public interface TagRepository extends JpaRepository<Tag, Long>,
      * S-3: проекция для MQTT-снапшота (каждые 5 с) — вместо 7000 entity с джойнами
      * отдаём только поля конфигурации публикации. Фильтр publishMqtt=true:
      * конфиг остальных тегов публикатору не нужен (conf==null => скип).
+     * D-DT: dataType нужен для ISO-форматирования DATETIME в payload.
      */
     @Query("""
-            select t.id as id, t.name as name,
-                   coalesce(t.mqttDeadband, ip.mqttDeadband) as mqttDeadband,
-                   t.mqttTopicOverride as mqttTopicOverride,
-                   t.useDefaultValue as useDefaultValue,
-                   t.simulated as simulated,
-                   t.simulationConfig as simulationConfig
-            from Tag t
-            left join t.intervalProfile ip
-            where t.enabled = true and t.publishMqtt = true
-            """)
+    select t.id as id, t.name as name,
+    coalesce(t.mqttDeadband, ip.mqttDeadband) as mqttDeadband,
+    t.mqttTopicOverride as mqttTopicOverride,
+    t.useDefaultValue as useDefaultValue,
+    t.simulated as simulated,
+    t.simulationConfig as simulationConfig,
+    t.dataType as dataType
+    from Tag t
+    left join t.intervalProfile ip
+    where t.enabled = true and t.publishMqtt = true
+    """)
     List<MqttConf> findMqttConfigs();
 
     interface MqttConf {
         Long getId();
         String getName();
-        Float getMqttDeadband(); // Будет брать либо из тега, либо из профиля
+        Float getMqttDeadband();
         String getMqttTopicOverride();
         Boolean getUseDefaultValue();
         Boolean getSimulated();
         String getSimulationConfig();
+        DataType getDataType();
     }
 
     /** S-12: все id одним запросом — вместо existsById в цикле по 7000 узлов (syncAll). */

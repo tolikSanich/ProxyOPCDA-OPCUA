@@ -23,4 +23,7 @@ code.txt
 .mvn/
 ./migration
 /logs/
-
+/lib/
+code.txt
+/sql/
+opdat.txt

@@ -1,0 +1,25 @@
+<!-- ==========================================================================
+     Пуш-обновления (LiveUpdatePump + @Push).
+     Vaadin 24/25: поддержка push живёт в отдельном артефакте vaadin-push.
+     Если проект собран на vaadin-spring-boot-starter и @Push уже работал —
+     ничего добавлять не нужно; snippet нужен только когда push раньше не
+     использовался (в логе видно "Push is not enabled" / отсутствие
+     Atmosphere-сервлета).
+     ======================================================================= -->
+<dependencies>
+    <dependency>
+        <groupId>com.vaadin</groupId>
+        <artifactId>vaadin-push</artifactId>
+        <!-- версию берёт vaadin-bom; явно указывать не нужно -->
+    </dependency>
+</dependencies>
+
+<!-- Spring Boot: сессия должна пережить переподключение websocket, иначе UI
+     «отваливается» каждые несколько минут и таблица снова выглядит замершей -->
+<server>
+    <servlet>
+        <session>
+            <timeout>30m</timeout>
+        </session>
+    </servlet>
+</server>
