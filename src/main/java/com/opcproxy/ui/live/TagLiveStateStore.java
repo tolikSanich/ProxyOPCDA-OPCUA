@@ -167,7 +167,7 @@ public final class TagLiveStateStore {
 
         String value = TagValueFormatter.format(tv != null ? tv.getValue() : null, t.getDataType());
         String quality = raw == null ? "Нет данных" : Quality.of(raw).baseLabel();
-        LocalDateTime ts = tv != null ? tv.getTimestamp() : null;
+        LocalDateTime ts = tv != null ? LocalDateTime.from(tv.getTimestamp()) : null;
 
         TagAttributesConfig cfg = cfgOf(t);
         boolean alarmOn = cfg != null && cfg.effectiveAlarmEnabled();
@@ -215,7 +215,7 @@ public final class TagLiveStateStore {
         }
 
         long stamp = Objects.hash(value, quality, rank, marks, alarmText, alarmColor,
-                ts == null ? 0L : ts.toSecondOfDay());
+                ts == null ? 0L : ts.getSecond());
         return new State(stamp, value, quality, raw == null ? "нет данных" : raw,
                 fg(rank), bg(rank), rank, marks.toString(),
                 alarmText, alarmColor, ts == null ? "—" : TS.format(ts), spark);
@@ -267,8 +267,8 @@ public final class TagLiveStateStore {
                 case "H" -> cssColor(cfg.effectiveHighColor(), WARN_COLOR);
                 case "LL" -> cssColor(cfg.effectiveLowLowColor(), BAD_COLOR);
                 case "L" -> cssColor(cfg.effectiveLowColor(), WARN_COLOR);
-                default -> cfg.effectiveAlarmEnabled()
-                        ? cssColor(cfg.effectiveNormalColor(), GOOD_COLOR) : MUTED_COLOR;
+                // Аларм без привязки к конкретному порогу — тоже тревога, а не «норма».
+                default -> BAD_COLOR;
             };
         } catch (Exception e) {
             return BAD_COLOR;

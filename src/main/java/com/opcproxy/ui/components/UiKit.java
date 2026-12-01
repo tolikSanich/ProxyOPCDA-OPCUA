@@ -89,8 +89,8 @@ public final class UiKit {
         Span summary = new Span(title);
         summary.getElement().getClassList().add("opc-sec__t");
         Details d = new Details();
-        d.setSummaryComponent(summary);
-        d.setContent(body);
+        d.setSummary(summary);
+        d.add(body);
         d.setOpened(opened);
         d.getElement().getClassList().add("opc-sec");
         d.setWidthFull();

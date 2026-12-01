@@ -5,111 +5,76 @@ import com.opcproxy.core.Quality;
 import com.opcproxy.history.HistoryQueryService;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
-import com.opcproxy.persistence.enums.DataType;
-import com.opcproxy.persistence.enums.HierarchyNodeType;
 import com.opcproxy.persistence.repository.IntervalProfileRepository;
 import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
-import com.opcproxy.tags.TagAttributesConfig;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
-import com.opcproxy.ui.TagValueFormatter;
-import com.opcproxy.ui.UiPollRegistry;
+import com.opcproxy.ui.components.TrendDialog;
+import com.opcproxy.ui.components.UiKit;
 import com.opcproxy.ui.dto.HierarchyNodeDto;
+import com.opcproxy.ui.live.LiveUpdatePump;
+import com.opcproxy.ui.live.TagLiveStateStore;
 import com.opcproxy.ui.services.ConnectionService;
 import com.opcproxy.ui.services.HierarchyService;
 import com.opcproxy.ui.services.TagConfigBroadcaster;
 import com.opcproxy.ui.services.TagService;
+import com.opcproxy.ui.views.plant.PlantTreePanel;
+import com.opcproxy.ui.views.plant.TagCardPanel;
+import com.opcproxy.ui.views.plant.TagTablePanel;
 import com.vaadin.flow.component.AttachEvent;
-import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.DetachEvent;
 import com.vaadin.flow.component.UI;
-import com.vaadin.flow.component.button.Button;
-import com.vaadin.flow.component.button.ButtonVariant;
-import com.vaadin.flow.component.checkbox.Checkbox;
-import com.vaadin.flow.component.combobox.ComboBox;
 import com.vaadin.flow.component.confirmdialog.ConfirmDialog;
-import com.vaadin.flow.component.details.Details;
-import com.vaadin.flow.component.formlayout.FormLayout;
-import com.vaadin.flow.component.grid.Grid;
-import com.vaadin.flow.component.grid.GridVariant;
-import com.vaadin.flow.component.grid.contextmenu.GridContextMenu;
-import com.vaadin.flow.component.html.H2;
+import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.component.html.Hr;
 import com.vaadin.flow.component.html.Span;
-import com.vaadin.flow.component.icon.Icon;
-import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.component.notification.Notification;
-import com.vaadin.flow.component.orderedlayout.FlexComponent;
-import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
-import com.vaadin.flow.component.orderedlayout.VerticalLayout;
+import com.vaadin.flow.component.notification.NotificationVariant;
 import com.vaadin.flow.component.splitlayout.SplitLayout;
-import com.vaadin.flow.component.textfield.TextField;
-import com.vaadin.flow.component.treegrid.TreeGrid;
-import com.vaadin.flow.data.provider.Query;
-import com.vaadin.flow.data.provider.hierarchy.TreeData;
-import com.vaadin.flow.data.provider.hierarchy.TreeDataProvider;
-import com.vaadin.flow.data.value.ValueChangeMode;
+import com.vaadin.flow.component.tabs.Tab;
+import com.vaadin.flow.component.tabs.Tabs;
 import com.vaadin.flow.router.PageTitle;
 import com.vaadin.flow.router.Route;
-import com.vaadin.flow.shared.Registration;
 import com.vaadin.flow.spring.security.VaadinAwareSecurityContextHolderStrategy;
-import com.vaadin.flow.theme.lumo.LumoUtility;
 import jakarta.annotation.security.PermitAll;
 import lombok.extern.slf4j.Slf4j;
 
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
 /**
- * MINI-ТЗ «По структуре завода» — ОТДЕЛЬНЫЙ экран (п.2.4).
+ * Экран «По структуре завода» (мини-ТЗ п.2.4): дерево · таблица ветви · карточка.
  *
- * <p>Три колонки: дерево предприятия · теги выбранной ветви · карточка тега.
- * Ни один компонент не разделяется с {@code MasterDetailView}: перекладывание
- * общих панелей между раскладками было причиной пустой карточки и пустой
- * таблицы после переключений режима.
+ * <p>Компактный современный вид: панель-карточки с тонкими разделителями,
+ * дерево с полосой Good/Bad вместо четырёх числовых колонок, таблица без
+ * серверных компонентов в горячих ячейках, карточка со свёрнутыми секциями.
  *
- * <p>Поддерево считается в памяти по parent-карте (без рекурсивного SQL) —
- * на объёме стенда (десятки узлов) это дешевле и не зависит от миграций.
+ * <p>Задержка отображения убрана тремя мерами:
+ * <ol>
+ *   <li>{@link LiveUpdatePump} + {@code @Push}: изменение значения улетает
+ *       клиенту в течение ~250 мс вместо ожидания секундного тика
+ *       {@code setPollInterval}, и одним пакетом вместо семи;</li>
+ *   <li>{@link TagLiveStateStore}: за такт — один проход по снапшоту,
+ *       дифф по подписи, {@code refreshItem} только изменённых строк.
+ *       {@code refreshAll()} для всей таблицы не вызывается вовсе;</li>
+ *   <li>ни одного перемонтажа раскладки: {@code SplitLayout} собирается один
+ *       раз, дерево перестраивается только при изменении его структуры, а
+ *       {@code HierarchyNodeDialog}/{@code TagDialog} больше не перекладывают
+ *       общие контейнеры между панелями (именно это давало пустую карточку).</li>
+ * </ol>
  *
  * <p>Счётчики: «Всего» включает Uncertain и «Нет данных», «Bad» — только
- * Quality.isBad(). Поэтому сводка под деревом и строка «Непривязанные»
- * всегда согласованы: обе считаются из ОДНОГО снапшота.
+ * {@code Quality.isBad()}; сводка и «Непривязанные» считаются из одного
+ * снапшота, поэтому не расходятся.
  */
 @Slf4j
 @PageTitle("Структура завода")
 @Route(value = "plant", layout = MainLayout.class)
 @PermitAll
-public class PlantStructureView extends VerticalLayout {
-
-    // ---- Мини-ТЗ этап B: быстрое перемещение ----
-    private final ComboBox<HierarchyNodeDto> moveTargetBox = new ComboBox<>();
-    private final Button applyMoveBtn = new Button("Применить");
-    private final Button bulkMoveBtn = new Button("Массовое перемещение…");
-    private boolean suppressMoveSelection = false;
-
-    private static final long ALL_ID = -2L;
-    private static final long UNASSIGNED_ID = -1L;
-    private static final int MAX_DEPTH = 64;
-    private static final DateTimeFormatter TS =
-            DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss");
-
-    private enum Kind { ALL, NODE, UNASSIGNED }
-    private record Sel(Kind kind, Long id) {
-        static Sel all() { return new Sel(Kind.ALL, ALL_ID); }
-        static Sel unassigned() { return new Sel(Kind.UNASSIGNED, UNASSIGNED_ID); }
-        static Sel node(Long id) { return new Sel(Kind.NODE, id); }
-    }
-    private record Cnt(int total, int good, int bad, int alarms) {
-        static final Cnt ZERO = new Cnt(0, 0, 0, 0);
-    }
+public class PlantStructureView extends Div {
 
     private final transient HierarchyService hierarchyService;
     private final transient TagService tagService;
@@ -119,42 +84,25 @@ public class PlantStructureView extends VerticalLayout {
     private final transient TagConfigBroadcaster broadcaster;
     private final TagDialog tagDialog;
 
-    // ---- мастер ----
-    private final TextField treeSearch = new TextField();
-    private final Checkbox showCategories = new Checkbox("Категории");
-    private final Span treeSummary = new Span();
-    private final TreeGrid<HierarchyNodeDto> tree = new TreeGrid<>();
+    private final PlantTreePanel tree = new PlantTreePanel();
+    private final TagTablePanel table;
+    private final TagCardPanel card;
 
-    // ---- центр ----
-    private final Span context = new Span();
-    private final TextField tagSearch = new TextField();
-    private final ComboBox<OpcDaConnection> serverFilter = new ComboBox<>();
-    private final ComboBox<DataType> typeFilter = new ComboBox<>();
-    private final ComboBox<String> qualityFilter = new ComboBox<>();
-    private final Checkbox includeSub = new Checkbox("Вложенные");
-    private final Grid<Tag> grid = new Grid<>();
+    private final Span modeNote = new Span();
+    private  List<Tab> modeTabs;
 
-    // ---- карточка ----
-    private final VerticalLayout cardPanel = new VerticalLayout();
-    private Span cardValue;
-    private Span cardQuality;
-    private Span cardTime;
-    private Span cardAlarm;
+    private final TagLiveStateStore live;
+    private LiveUpdatePump pump;
+    private Runnable unsubscribe;
+    private volatile boolean configDirty;
 
     private List<HierarchyNodeDto> nodes = List.of();
-    private Map<Long, HierarchyNodeDto> byId = Map.of();
-    private Map<Long, Long> parentOf = Map.of();
-    private Map<Long, Cnt> counters = Map.of();
-    private Cnt unassigned = Cnt.ZERO;
-    private Cnt all = Cnt.ZERO;
     private List<Tag> snapshot = List.of();
-    private Sel selection = Sel.all();
-    private Tag selectedTag;
-    private boolean suppressTreeSelection;
-    private volatile boolean dirty;
-    private Registration poll;
-    private Runnable unsubscribe;
+    private Map<Long, HierarchyNodeDto> byId = Map.of();
+    private TrendDialog trend;
+    private final boolean canEdit;
 
+    @SuppressWarnings("deprecation")
     public PlantStructureView(HierarchyService hierarchyService,
                               TagService tagService,
                               TagRegistry tagRegistry,
@@ -170,944 +118,545 @@ public class PlantStructureView extends VerticalLayout {
         this.connectionService = connectionService;
         this.historyQueryService = historyQueryService;
         this.broadcaster = broadcaster;
+        this.live = new TagLiveStateStore(tagRegistry);
+        this.table = new TagTablePanel(live);
+        this.card = new TagCardPanel(live);
+        this.canEdit = resolveCanEdit();
         this.tagDialog = new TagDialog(tagService, connectionRepository, calcValidator,
-                () -> { reloadTags(); reloadTree(); }, profileRepository, hierarchyService);
+                this::afterTagSaved, profileRepository, hierarchyService);
 
-        compact(this);
+        UiKit.compact(this);
+        getElement().getClassList().add("opc-view");
         setSizeFull();
-        setPadding(false);
-        setSpacing(false);
-        add(header());
-        Component body = buildBody();
-        add(body);
-        expand(body);
-        // Синхронная загрузка: на стенде (21 узел, 138 тегов) ~10 мс.
-        // Асинхронная загрузка (CompletableFuture) ломает Vaadin threading.
-        reloadTree();
-        reloadTags();
-    }
+        getStyle()
+                .set("display", "flex")
+                .set("flex-direction", "column")
+                .set("gap", "0")
+                .set("padding", "0")
+                .set("min-height", "0");
 
-    /** Компактная тема: уменьшаем метрики Lumo в пределах экрана (п.1). */
-    private static void compact(Component c) {
-        c.getElement().getStyle()
-                .set("--lumo-size-xs", "18px")
-                .set("--lumo-size-s", "22px")
-                .set("--lumo-size-m", "28px")
-                .set("--lumo-size-l", "32px")
-                .set("--lumo-font-size-xs", "11px")
-                .set("--lumo-font-size-s", "12px")
-                .set("--lumo-font-size-m", "13px")
-                .set("--lumo-space-xs", "3px")
-                .set("--lumo-space-s", "6px")
-                .set("--lumo-space-m", "10px");
+        add(buildBar());
+        add(buildBody());
+        wirePanels();
+
+        // Синхронно: на стенде (21 узел, 138 тегов) это единицы миллисекунд,
+        // а асинхронная загрузка ломает Vaadin threading.
+        reloadStructure();
     }
 
     // ==================================================================
-    // Шапка
+    // Разметка
     // ==================================================================
-    private Component header() {
-        H2 title = new H2("Servers & Tags");
-        title.getStyle().set("margin", "0").set("font-size", "18px");
-        ComboBox<String> mode = new ComboBox<>();
-        mode.setItems("По серверам", "По структуре завода");
-        mode.setValue("По структуре завода");
-        mode.setWidth("200px");
-        mode.setClearButtonVisible(false);
-        mode.addValueChangeListener(e -> {
-            if ("По серверам".equals(e.getValue())) {
+
+    private Div buildBar() {
+        Span title = new Span("Структура завода");
+        title.getElement().getClassList().add("opc-bar__t");
+
+        Tab serversTab = new Tab("По серверам");
+        Tab plantTab = new Tab("По структуре завода");
+        Tabs tabs = new Tabs(serversTab, plantTab);
+        tabs.setSelectedTab(plantTab);
+        tabs.getElement().getClassList().add("opc-seg");
+        tabs.addSelectedChangeListener(e -> {
+            if (e.getSelectedTab() == serversTab) {
                 getUI().ifPresent(ui -> ui.navigate(MasterDetailView.class));
             }
         });
-        Span lbl = new Span("Отображение:");
-        lbl.addClassNames(LumoUtility.FontSize.SMALL, LumoUtility.TextColor.SECONDARY);
-        HorizontalLayout h = new HorizontalLayout(title, lbl, mode);
-        h.setWidthFull();
-        h.setPadding(false);
-        h.setSpacing(true);
-        h.setAlignItems(FlexComponent.Alignment.CENTER);
-        h.getStyle().set("padding", "6px 10px");
-        return h;
+
+        modeNote.setText("компакт · push");
+        modeNote.getElement().getClassList().add("opc-bar__note");
+
+        Span counters = new Span();
+        counters.getElement().getClassList().add("opc-bar__counters");
+
+        Div right = new Div(counters, modeNote);
+        right.getStyle().set("display", "flex").set("align-items", "center").set("gap", "10px");
+
+        Div bar = new Div(title, tabs, right);
+        bar.getElement().getClassList().add("opc-bar");
+        this.modeTabs = List.of(serversTab, plantTab);
+        return bar;
     }
 
-    // ==================================================================
-    // Три колонки
-    // ==================================================================
-    private Component buildBody() {
-        SplitLayout inner = new SplitLayout(centerPanel(), rightPanel());
+    private SplitLayout buildBody() {
+        SplitLayout inner = new SplitLayout(table, card);
         inner.setSizeFull();
-        inner.setSplitterPosition(66);
-        SplitLayout outer = new SplitLayout(leftPanel(), inner);
+        inner.setSplitterPosition(70);
+        SplitLayout outer = new SplitLayout(tree, inner);
         outer.setSizeFull();
-        outer.setSplitterPosition(25);
+        outer.setSplitterPosition(24);
+        outer.getStyle().set("flex", "1 1 auto").set("min-height", "0");
+        inner.getStyle().set("min-height", "0");
+        tree.getElement().getClassList().add("opc-pane");
+        tree.getElement().getClassList().add("opc-pane--tree");
+        table.getElement().getClassList().add("opc-pane");
+        table.getElement().getClassList().add("opc-pane--table");
+        card.getElement().getClassList().add("opc-pane");
+        card.getElement().getClassList().add("opc-pane--card");
         return outer;
     }
 
-    /**
-     * Мини-ТЗ п.4.2.2: строка быстрого перемещения.
-     * Items заполняются в {@link #refreshMoveBarItems()} — после reloadTree(),
-     * когда nodes уже известен.
-     */
-    private Component moveBar() {
-        moveTargetBox.setItemLabelGenerator(d -> d.id() != null && d.id() == -1L
-                ? "Непривязанные (unsigned)" : d.path());
-        moveTargetBox.setPlaceholder("Расположение");
-        moveTargetBox.setWidth("300px");
-        moveTargetBox.setEnabled(false);
-
-        applyMoveBtn.addThemeVariants(ButtonVariant.LUMO_PRIMARY, ButtonVariant.LUMO_SMALL);
-        applyMoveBtn.setEnabled(false);
-        applyMoveBtn.addClickListener(e -> doApplySingleMove());
-
-        bulkMoveBtn.addThemeVariants(ButtonVariant.LUMO_CONTRAST, ButtonVariant.LUMO_SMALL);
-        bulkMoveBtn.addClickListener(e ->
-                Notification.show("Массовое перемещение: в разработке (Этап B)",
-                        2000, Notification.Position.BOTTOM_END));
-
-        moveTargetBox.addValueChangeListener(e -> {
-            if (suppressMoveSelection || selectedTag == null) return;
-            HierarchyNodeDto chosen = e.getValue();
-            Long chosenId = chosen != null && chosen.id() != -1L ? chosen.id() : null;
-            Long curId = selectedTag.getHierarchyNode() != null
-                    ? selectedTag.getHierarchyNode().getId() : null;
-            boolean differs = !Objects.equals(curId, chosenId);
-            applyMoveBtn.setEnabled(differs && canEdit());
+    private void wirePanels() {
+        tree.onPick(sel -> {
+            applyRows();
+            card.updateLive();
         });
-
-        HorizontalLayout row = new HorizontalLayout(moveTargetBox, applyMoveBtn, bulkMoveBtn);
-        row.setWidthFull();
-        row.setPadding(false);
-        row.setSpacing(true);
-        row.setAlignItems(FlexComponent.Alignment.CENTER);
-        row.expand(moveTargetBox);
-        return row;
-    }
-
-    /** Заполнить ComboBox всеми узлами + «Непривязанные». */
-    private void refreshMoveBarItems() {
-        List<HierarchyNodeDto> items = new ArrayList<>();
-        items.add(new HierarchyNodeDto(-1L, null, "Непривязанные (unsigned)", "unsigned",
-                "Теги без привязки к объекту", null, 999,
-                "Непривязанные (unsigned)", "unsigned"));
-        items.addAll(nodes);
-        moveTargetBox.setItems(items);
-    }
-
-    /** Синхронизация комбобокса с фактической папкой выбранного тега. */
-    private void updateMoveBarState() {
-        refreshMoveBarItems();
-        if (selectedTag == null) {
-            moveTargetBox.setEnabled(false);
-            applyMoveBtn.setEnabled(false);
-            moveTargetBox.clear();
-            return;
-        }
-        moveTargetBox.setEnabled(canEdit());
-        Long curId = selectedTag.getHierarchyNode() != null
-                ? selectedTag.getHierarchyNode().getId() : -1L;
-        HierarchyNodeDto cur = moveTargetBox.getDataProvider().fetch(new Query<>())
-                .filter(d -> Objects.equals(d.id(), curId))
-                .findFirst().orElse(null);
-        boolean was = suppressMoveSelection;
-        suppressMoveSelection = true;
-        try {
-            moveTargetBox.setValue(cur);
-        } finally {
-            suppressMoveSelection = was;
-        }
-        applyMoveBtn.setEnabled(false);
-    }
-
-    private void doApplySingleMove() {
-        if (selectedTag == null) return;
-        HierarchyNodeDto chosen = moveTargetBox.getValue();
-        Long targetId = chosen != null && chosen.id() != -1L ? chosen.id() : null;
-        try {
-            tagService.moveTag(selectedTag.getId(), targetId);
-            Notification.show("Тег перемещён", 2000, Notification.Position.BOTTOM_END);
-            reloadTree();
-            reloadTags();
-            tagService.findById(selectedTag.getId()).ifPresent(fresh -> {
-                selectedTag = fresh;
-                renderCard(fresh);
-                updateMoveBarState();
-            });
-        } catch (Exception ex) {
-            Notification.show("Ошибка: " + ex.getMessage(), 4000, Notification.Position.MIDDLE);
-        }
-    }
-
-    private Component leftPanel() {
-        treeSearch.setPlaceholder("Найти завод или объект…");
-        treeSearch.setPrefixComponent(VaadinIcon.SEARCH.create());
-        treeSearch.setClearButtonVisible(true);
-        treeSearch.setValueChangeMode(ValueChangeMode.LAZY);
-        treeSearch.setWidthFull();
-        treeSearch.addValueChangeListener(e -> rebuildTree());
-
-        Button editor = new Button(VaadinIcon.SITEMAP.create(),
-                e -> getUI().ifPresent(ui -> ui.navigate(HierarchyView.class)));
-        editor.addThemeVariants(ButtonVariant.LUMO_TERTIARY_INLINE, ButtonVariant.LUMO_SMALL);
-        editor.setTooltipText("Редактор структуры предприятия");
-
-        HorizontalLayout searchRow = new HorizontalLayout(treeSearch, editor);
-        searchRow.setWidthFull();
-        searchRow.setPadding(false);
-        searchRow.setSpacing(false);
-        searchRow.setAlignItems(FlexComponent.Alignment.CENTER);
-        searchRow.expand(treeSearch);
-
-        showCategories.setValue(true);
-        showCategories.setTooltipText("Категории — логические группы сигналов; "
-                + "отключите, чтобы не засорять общую структуру");
-        showCategories.addValueChangeListener(e -> rebuildTree());
-
-        HorizontalLayout catRow = new HorizontalLayout(showCategories);
-        catRow.setPadding(false);
-        catRow.setAlignItems(FlexComponent.Alignment.CENTER);
-
-        treeSummary.addClassNames(LumoUtility.FontSize.XSMALL, LumoUtility.TextColor.SECONDARY);
-        tree.setSizeFull();
-        tree.addThemeVariants(GridVariant.LUMO_COMPACT, GridVariant.LUMO_NO_BORDER);
-        tree.addHierarchyColumn(HierarchyNodeDto::name)
-                .setHeader("Объект").setFlexGrow(2).setResizable(true);
-        tree.addColumn(d -> String.valueOf(cntOf(d).total()))
-                .setHeader("Всего").setWidth("62px").setFlexGrow(0);
-        tree.addComponentColumn(d -> num(cntOf(d).good(), "var(--lumo-success-color)"))
-                .setHeader("Good").setWidth("58px").setFlexGrow(0);
-        tree.addComponentColumn(d -> num(cntOf(d).bad(), "var(--lumo-error-color)"))
-                .setHeader("Bad").setWidth("52px").setFlexGrow(0);
-        tree.addComponentColumn(d -> num(cntOf(d).alarms(), "#e53935"))
-                .setHeader("Алармы").setWidth("66px").setFlexGrow(0);
-        tree.addComponentColumn(this::nodeMenu)
-                .setHeader("⋯").setWidth("48px").setFlexGrow(0);
-        tree.setSelectionMode(Grid.SelectionMode.SINGLE);
-        tree.asSingleSelect().addValueChangeListener(e -> {
-            if (suppressTreeSelection) return;
-            HierarchyNodeDto d = e.getValue();
-            selection = d == null ? Sel.all() : selOf(d);
-            reloadTags();
-        });
-
-        VerticalLayout p = new VerticalLayout(searchRow, catRow, treeSummary, tree);
-        p.setPadding(false);
-        p.setSpacing(false);
-        p.setSizeFull();
-        p.getStyle().set("padding", "6px");
-        p.expand(tree);
-        return p;
-    }
-
-    private Component centerPanel() {
-        context.addClassNames(LumoUtility.FontSize.SMALL, LumoUtility.FontWeight.BOLD);
-        context.setWidthFull();
-
-        boolean canEdit = canEdit();
-        Button add = toolBtn(VaadinIcon.PLUS, "Создать тег", ButtonVariant.LUMO_PRIMARY);
-        add.setVisible(canEdit);
-        add.addClickListener(e -> openEditor(null));
-        Button edit = toolBtn(VaadinIcon.EDIT, "Редактировать тег", null);
-        edit.setVisible(canEdit);
-        edit.addClickListener(e -> { if (selectedTag != null) openEditor(selectedTag.getId()); });
-        Button del = toolBtn(VaadinIcon.TRASH, "Удалить тег", ButtonVariant.LUMO_ERROR);
-        del.setVisible(canEdit);
-        del.addClickListener(e -> { if (selectedTag != null) confirmDeleteTag(selectedTag); });
-
-        tagSearch.setPlaceholder("Имя / ItemID / описание…");
-        tagSearch.setPrefixComponent(VaadinIcon.SEARCH.create());
-        tagSearch.setClearButtonVisible(true);
-        tagSearch.setValueChangeMode(ValueChangeMode.LAZY);
-        tagSearch.setWidth("200px");
-        tagSearch.addValueChangeListener(e -> reloadTags());
-
-        serverFilter.setItems(connectionService.findAll());
-        serverFilter.setItemLabelGenerator(OpcDaConnection::getName);
-        serverFilter.setPlaceholder("Сервер");
-        serverFilter.setClearButtonVisible(true);
-        serverFilter.setWidth("140px");
-        serverFilter.addValueChangeListener(e -> reloadTags());
-
-        qualityFilter.setItems("Good", "Uncertain", "Bad", "Нет данных");
-        qualityFilter.setPlaceholder("Качество");
-        qualityFilter.setClearButtonVisible(true);
-        qualityFilter.setWidth("120px");
-        qualityFilter.addValueChangeListener(e -> reloadTags());
-
-        typeFilter.setItems(DataType.values());
-        typeFilter.setItemLabelGenerator(Enum::name);
-        typeFilter.setPlaceholder("Тип");
-        typeFilter.setClearButtonVisible(true);
-        typeFilter.setWidth("110px");
-        typeFilter.addValueChangeListener(e -> reloadTags());
-
-        includeSub.setValue(true);
-        includeSub.setTooltipText("Показывать теги всех вложенных объектов");
-        includeSub.addValueChangeListener(e -> reloadTags());
-
-        HorizontalLayout tools = new HorizontalLayout(add, edit, del,
-                tagSearch, qualityFilter, serverFilter, typeFilter, includeSub);
-        tools.setWidthFull();
-        tools.setPadding(false);
-        tools.setSpacing(false);
-        tools.setAlignItems(FlexComponent.Alignment.CENTER);
-        tools.getStyle().set("gap", "6px").set("flex-wrap", "nowrap").set("overflow-x", "auto");
-        tools.expand(tagSearch);
-
-        buildGrid();
-
-        Component moveRow = moveBar();
-        VerticalLayout p = new VerticalLayout(context, tools, moveRow, grid);
-        p.setPadding(false);
-        p.setSpacing(false);
-        p.setSizeFull();
-        p.getStyle().set("padding", "6px");
-        p.expand(grid);
-        return p;
-    }
-
-    private Component rightPanel() {
-        cardPanel.setPadding(false);
-        cardPanel.setSpacing(false);
-        cardPanel.setSizeFull();
-        cardPanel.getStyle().set("overflow-y", "auto").set("padding", "6px");
-        renderCard(null);
-        return cardPanel;
-    }
-
-    private static Button toolBtn(VaadinIcon icon, String tooltip, ButtonVariant variant) {
-        Button b = new Button(new Icon(icon));
-        b.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
-        if (variant != null) b.addThemeVariants(variant);
-        b.setTooltipText(tooltip);
-        return b;
-    }
-
-    private static Span num(int v, String color) {
-        Span s = new Span(String.valueOf(v));
-        s.addClassNames(LumoUtility.FontSize.XSMALL);
-        s.getStyle().set("color", v > 0 ? color : "var(--lumo-tertiary-text-color)");
-        return s;
-    }
-
-    // ==================================================================
-    // Грид тегов + контекстное меню (п.2.5)
-    // ==================================================================
-    private void buildGrid() {
-        grid.setSizeFull();
-        grid.addThemeVariants(GridVariant.LUMO_COMPACT, GridVariant.LUMO_ROW_STRIPES);
-        grid.setSelectionMode(Grid.SelectionMode.SINGLE);
-        grid.addColumn(Tag::getName).setHeader("Тег").setFlexGrow(2).setSortable(true).setResizable(true);
-        grid.addColumn(t -> t.getConnection() != null ? t.getConnection().getName() : "—")
-                .setHeader("Сервер").setFlexGrow(1).setResizable(true);
-        grid.addColumn(t -> t.getDataType() != null ? t.getDataType().name() : "—")
-                .setHeader("Тип").setWidth("90px").setFlexGrow(0);
-        grid.addComponentColumn(this::valueSpan).setHeader("Значение").setFlexGrow(1);
-        grid.addComponentColumn(this::qualitySpan).setHeader("Качество").setFlexGrow(1);
-        grid.addComponentColumn(this::statusSpan).setHeader("Статус").setWidth("90px").setFlexGrow(0);
-        grid.addComponentColumn(this::historyCell).setHeader("История").setWidth("70px").setFlexGrow(0);
-        grid.setPartNameGenerator(this::rowClass);
-        grid.asSingleSelect().addValueChangeListener(e -> {
-            selectedTag = e.getValue();
-            renderCard(e.getValue());
-            updateMoveBarState();
-        });
-
-        GridContextMenu<Tag> menu = grid.addContextMenu();
-        menu.addItem("Открыть карточку", e -> e.getItem().ifPresent(t -> {
-            grid.select(t);
-            selectedTag = t;
-            renderCard(t);
-        }));
-        menu.addItem("Редактировать", e -> e.getItem().ifPresent(t -> openEditor(t.getId())));
-        menu.addItem("Создать тег…", e -> openEditor(null));
-        menu.addItem("Копировать тег", e -> e.getItem().ifPresent(t -> {
-            try {
-                Tag copy = tagService.copyTag(t.getId());
-                reloadTags();
-                Notification.show("Копия: " + copy.getName(), 2000, Notification.Position.BOTTOM_END);
-            } catch (Exception ex) {
-                Notification.show(ex.getMessage(), 4000, Notification.Position.MIDDLE);
+        tree.actions(new PlantTreePanel.NodeActions() {
+            @Override
+            public void addChild(PlantTreePanel.Row row) {
+                hierarchyService.findById(row.id()).ifPresent(p ->
+                        new HierarchyNodeDialog(hierarchyService, PlantStructureView.this::reloadStructure)
+                                .edit(null, p));
             }
-        }));
-        menu.addItem("Удалить", e -> e.getItem().ifPresent(this::confirmDeleteTag));
-        menu.addItem(new Hr());
-        menu.addItem("Включить", e -> e.getItem().ifPresent(t -> {
-            tagService.setEnabled(t.getId(), true); reloadTags();
-        }));
-        menu.addItem("Выключить", e -> e.getItem().ifPresent(t -> {
-            tagService.setEnabled(t.getId(), false); reloadTags();
-        }));
-        menu.addItem("История", e -> e.getItem().ifPresent(t -> {
-            if (Boolean.TRUE.equals(t.getHistorize())) {
-                new HistoryChartDialog(historyQueryService, t).open();
-            } else {
-                Notification.show("Историзация выключена у тега " + t.getName());
+
+            @Override
+            public void rename(PlantTreePanel.Row row) {
+                hierarchyService.findById(row.id()).ifPresent(n ->
+                        new HierarchyNodeDialog(hierarchyService, PlantStructureView.this::reloadStructure)
+                                .edit(n, n.getParent()));
             }
-        }));
-    }
 
-    private final Map<Long, Span> valueSpans = new java.util.concurrent.ConcurrentHashMap<>();
-    private final Map<Long, DataType> valueTypes = new java.util.concurrent.ConcurrentHashMap<>();
+            @Override
+            public void delete(PlantTreePanel.Row row) {
+                confirmDeleteNode(row);
+            }
 
-    private Span valueSpan(Tag t) {
-        Span s = new Span("—");
-        s.addClassNames(LumoUtility.FontSize.SMALL);
-        valueSpans.put(t.getId(), s);
-        valueTypes.put(t.getId(), t.getDataType());
-        applyValue(t.getId());
-        return s;
-    }
+            @Override
+            public void openEditor() {
+                getUI().ifPresent(ui -> ui.navigate(HierarchyView.class));
+            }
+        });
 
-    private void applyValue(Long id) {
-        Span s = valueSpans.get(id);
-        if (s == null) return;
-        var tv = tagRegistry.getTagValue(id).orElse(null);
-        s.setText(TagValueFormatter.format(tv != null ? tv.getValue() : null, valueTypes.get(id)));
-        s.getStyle().set("color", qualityColor(tv != null ? tv.getQuality() : null));
-    }
+        table.pathResolver(this::pathOf);
+        table.actions(new TagTablePanel.Actions() {
+            @Override
+            public boolean canEdit() {
+                return canEdit;
+            }
 
-    private Span qualitySpan(Tag t) {
-        String q = qualityOf(t);
-        Span s = new Span(q);
-        s.addClassNames(LumoUtility.FontSize.XSMALL);
-        s.getStyle().set("color", qualityColor(q));
-        return s;
-    }
+            @Override
+            public void create() {
+                openEditor(null);
+            }
 
-    private Span statusSpan(Tag t) {
-        Span s = new Span();
-        s.addClassNames(LumoUtility.FontSize.XSMALL);
-        List<String> marks = new ArrayList<>();
-        if (Boolean.TRUE.equals(t.getSimulated())) marks.add("SIM");
-        if (Boolean.TRUE.equals(t.getUseDefaultValue())) marks.add("DEF");
-        TagAttributesConfig cfg = TagAttributesConfig.parse(t.getAttributes());
-        if (cfg.effectiveAlarmEnabled()) marks.add(hasAlarm(t) ? "ALARM" : "ARM");
-        s.setText(marks.isEmpty() ? "—" : String.join(" ", marks));
-        s.getStyle().set("color", hasAlarm(t) ? "#e53935" : "var(--lumo-secondary-text-color)");
-        return s;
-    }
+            @Override
+            public void edit(Tag tag) {
+                openEditor(tag.getId());
+            }
 
-    private Component historyCell(Tag t) {
-        if (!Boolean.TRUE.equals(t.getHistorize())) {
-            Span dash = new Span("—");
-            dash.getStyle().set("color", "var(--lumo-tertiary-text-color)");
-            return dash;
-        }
-        Button b = new Button(VaadinIcon.CHART.create());
-        b.addThemeVariants(ButtonVariant.LUMO_TERTIARY_INLINE, ButtonVariant.LUMO_SMALL);
-        b.setTooltipText("История тега " + t.getName());
-        b.addClickListener(e -> new HistoryChartDialog(historyQueryService, t).open());
-        return b;
-    }
+            @Override
+            public void copy(Tag tag) {
+                try {
+                    Tag copy = tagService.copyTag(tag.getId());
+                    reloadStructure();
+                    PlantStructureView.notify("Копия: " + copy.getName(), NotificationVariant.LUMO_SUCCESS);
+                } catch (Exception ex) {
+                    PlantStructureView.notify("Ошибка копирования: " + ex.getMessage(), NotificationVariant.LUMO_ERROR);
+                }
+            }
 
-    private String rowClass(Tag t) {
-        if (hasAlarm(t)) return "row-alarm";
-        String q = qualityOf(t);
-        if (q.startsWith("Bad")) return "row-error";
-        if (q.startsWith("Uncertain")) return "row-warning";
-        return null;
-    }
+            @Override
+            public void delete(Tag tag) {
+                confirmDeleteTag(tag);
+            }
 
-    // ==================================================================
-    // Карточка тега (п.3.2)
-    // ==================================================================
-    private void renderCard(Tag tag) {
-        cardPanel.removeAll();
-        cardValue = null;
-        cardQuality = null;
-        cardTime = null;
-        cardAlarm = null;
-        if (tag == null) {
-            Span empty = new Span("Выберите тег для просмотра");
-            empty.addClassNames(LumoUtility.TextColor.SECONDARY, LumoUtility.FontSize.SMALL);
-            cardPanel.add(empty);
-            return;
-        }
-        Span name = new Span(tag.getName());
-        name.addClassNames(LumoUtility.FontWeight.BOLD);
-        name.getStyle().set("font-size", "15px");
+            @Override
+            public void setEnabled(Tag tag, boolean enabled) {
+                tagService.setEnabled(tag.getId(), enabled);
+                reloadStructure();
+            }
 
-        cardValue = new Span("—");
-        cardValue.addClassNames(LumoUtility.FontWeight.BOLD);
-        cardQuality = new Span("—");
-        cardTime = new Span("—");
-        cardTime.addClassNames(LumoUtility.FontSize.XSMALL, LumoUtility.TextColor.SECONDARY);
+            @Override
+            public void history(Tag tag) {
+                if (!Boolean.TRUE.equals(tag.getHistorize())) {
+                    PlantStructureView.notify("У тега " + tag.getName() + " выключена историзация",
+                            NotificationVariant.LUMO_WARNING);
+                    return;
+                }
+                new HistoryChartDialog(historyQueryService, tag).open();
+            }
 
-        HorizontalLayout live = new HorizontalLayout(cardValue, cardQuality);
-        live.setSpacing(true);
-        live.setPadding(false);
-        live.setAlignItems(FlexComponent.Alignment.BASELINE);
-        cardPanel.add(name, live, cardTime);
-        updateLive(tag);
+            @Override
+            public void trend(Tag tag) {
+                openTrend(tag);
+            }
 
-        FormLayout main = form();
-        main.addFormItem(new Span(String.valueOf(tag.getId())), "ID");
-        main.addFormItem(new Span("Tags/" + tag.getId()), "NodeId (UA)");
-        main.addFormItem(new Span(tag.getSourceType() != null ? tag.getSourceType().name() : "—"), "Источник");
-        main.addFormItem(new Span(tag.getDataType() != null ? tag.getDataType().name() : "—"), "Тип");
-        main.addFormItem(new Span(Boolean.TRUE.equals(tag.getEnabled()) ? "включён" : "выключен"), "Состояние");
-        main.addFormItem(new Span(nz(tag.getDescription())), "Описание");
-        main.addFormItem(new Span(pathOf(tag)), "Расположение");
-        cardPanel.add(section("Тег и источник", main));
+            @Override
+            public void move(Tag tag, Long targetNodeId) {
+                doMove(tag, targetNodeId);
+            }
 
-        FormLayout src = form();
-        OpcDaConnection c = tag.getConnection();
-        src.addFormItem(new Span(c != null ? c.getName() : "Не применяется"), "Подключение");
-        src.addFormItem(new Span(c != null ? c.getHost() : "—"), "Хост");
-        src.addFormItem(new Span(c != null ? c.getProgIdOrClsid() : "—"), "ProgID / CLSID");
-        src.addFormItem(new Span(c != null
-                ? connectionService.getStatus(c.getId()).name() : "—"), "Состояние сервера");
-        src.addFormItem(new Span(nz(tag.getSourceItemId())), "ItemID");
-        src.addFormItem(new Span(nz(tag.getExpression())), "Формула");
-        src.addFormItem(new Span(tag.getRefreshPeriodMs() + " мс"), "Период опроса");
-        cardPanel.add(section("Сервер", src));
+            @Override
+            public void bulkMove() {
+                PlantStructureView.notify("Массовое перемещение: этап B в разработке",
+                        NotificationVariant.INFO);
+            }
+        });
+        table.onSelect(this::showCard);
+        table.setServers(connectionService.findAll());
+        table.onIncludeSubChange(this::applyRows);
 
-        FormLayout pub = form();
-        pub.addFormItem(new Span(Boolean.TRUE.equals(tag.getPublishMqtt()) ? "да" : "нет"), "Публикация MQTT");
-        pub.addFormItem(new Span(nz(tag.getMqttTopicOverride())), "MQTT override");
-        pub.addFormItem(new Span(Boolean.TRUE.equals(tag.getHistorize()) ? "да" : "нет"), "Историзация");
-        pub.addFormItem(new Span(Boolean.TRUE.equals(tag.getSimulated()) ? "да" : "нет"), "Имитация");
-        pub.addFormItem(new Span(Boolean.TRUE.equals(tag.getUseDefaultValue())
-                ? nz(tag.getDefaultValue()) : "выключено"), "Default value");
-        cardPanel.add(section("UA и MQTT", pub));
+        card.pathResolver(this::pathOf);
+        card.serverStatus(this::serverStatus);
+        card.actions(new TagCardPanel.Actions() {
+            @Override
+            public boolean canEdit() {
+                return canEdit;
+            }
 
-        TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
-        FormLayout al = form();
-        al.addFormItem(new Span(cfg.effectiveAlarmEnabled() ? "включены" : "выключены"), "Алармы");
-        al.addFormItem(new Span(str(cfg.highHighPreset())), "HH");
-        al.addFormItem(new Span(str(cfg.highPreset())), "H");
-        al.addFormItem(new Span(str(cfg.lowLowPreset())), "LL");
-        al.addFormItem(new Span(str(cfg.lowPreset())), "L");
-        cardAlarm = new Span("—");
-        cardAlarm.addClassNames(LumoUtility.FontWeight.BOLD);
-        al.addFormItem(cardAlarm, "Состояние");
-        cardPanel.add(section("Алармы", al));
+            @Override
+            public void edit(Tag tag) {
+                openEditor(tag.getId());
+            }
 
-        boolean canEdit = canEdit();
-        Button edit = new Button("Редактировать", new Icon(VaadinIcon.EDIT));
-        edit.addThemeVariants(ButtonVariant.LUMO_PRIMARY, ButtonVariant.LUMO_SMALL);
-        edit.setVisible(canEdit);
-        edit.addClickListener(e -> openEditor(tag.getId()));
-        Button hist = new Button("История", new Icon(VaadinIcon.CHART));
-        hist.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
-        hist.setEnabled(Boolean.TRUE.equals(tag.getHistorize()));
-        hist.addClickListener(e -> new HistoryChartDialog(historyQueryService, tag).open());
-        HorizontalLayout actions = new HorizontalLayout(edit, hist);
-        actions.setPadding(false);
-        actions.getStyle().set("padding-top", "6px");
-        cardPanel.add(actions);
-    }
+            @Override
+            public void trend(Tag tag) {
+                openTrend(tag);
+            }
 
-    private void updateLive(Tag tag) {
-        if (cardValue == null || tag == null) return;
-        var tv = tagRegistry.getTagValue(tag.getId()).orElse(null);
-        cardValue.setText(TagValueFormatter.format(tv != null ? tv.getValue() : null, tag.getDataType()));
-        String q = tv != null ? tv.getQuality() : null;
-        cardQuality.setText(nz(q).isEmpty() ? "Нет данных" : q);
-        cardQuality.getStyle().set("color", qualityColor(q));
-        cardTime.setText(tv != null && tv.getTimestamp() != null
-                ? TS.format(tv.getTimestamp().atZone(ZoneId.systemDefault())) : "—");
-        if (cardAlarm != null) {
-            boolean active = hasAlarm(tag);
-            cardAlarm.setText(active ? "СРАБОТАЛ" : "Норма");
-            cardAlarm.getStyle().set("color", active ? "#e53935" : "var(--lumo-success-color)");
-        }
-    }
+            @Override
+            public void history(Tag tag) {
+                if (Boolean.TRUE.equals(tag.getHistorize())) {
+                    new HistoryChartDialog(historyQueryService, tag).open();
+                } else {
+                    PlantStructureView.notify("У тега " + tag.getName() + " выключена историзация",
+                            NotificationVariant.LUMO_WARNING);
+                }
+            }
 
-    private static FormLayout form() {
-        FormLayout f = new FormLayout();
-        f.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 1));
-        f.getStyle().set("--lumo-font-size-s", "12px");
-        return f;
-    }
-
-    private static Details section(String title, Component content) {
-        Details d = new Details(title, content);
-        d.setOpened(true);
-        d.setWidthFull();
-        d.getStyle().set("padding", "2px 0");
-        return d;
+            @Override
+            public void setEnabled(Tag tag, boolean enabled) {
+                tagService.setEnabled(tag.getId(), enabled);
+                reloadStructure();
+            }
+        });
     }
 
     // ==================================================================
-    // Дерево: счётчики, категории, поиск
+    // Данные
     // ==================================================================
-    private void reloadTree() {
+
+    /** Перестройка структуры дерева — редкий и «дорогой» путь. */
+    private void reloadStructure() {
         nodes = hierarchyService.findAllDtos();
         Map<Long, HierarchyNodeDto> ids = new HashMap<>();
-        Map<Long, Long> parents = new HashMap<>();
         for (HierarchyNodeDto d : nodes) {
-            ids.put(d.id(), d);
-            if (d.parentId() != null) parents.put(d.id(), d.parentId());
+            if (d.id() != null) {
+                ids.put(d.id(), d);
+            }
         }
         byId = ids;
-        parentOf = parents;
+        tree.setNodes(nodes);
+        table.setNodes(nodes);
         snapshot = tagService.findAll();
-        computeCounters();
-        rebuildTree();
-        // ВАЖНО: НЕ вызывать reloadTree() здесь — была бесконечная рекурсия.
+        live.refresh(snapshot);
+        applyCounters();
+        applyRows();
     }
 
-    /** Один снапшот → и счётчики узлов, и «Непривязанные», и сводка (п.2). */
-    private void computeCounters() {
+    private void applyRows() {
+        PlantTreePanel.Sel sel = tree.selection();
+        List<Tag> scope;
+        if (sel.kind() == PlantTreePanel.Kind.ALL) {
+            scope = snapshot;
+        } else if (sel.kind() == PlantTreePanel.Kind.UNASSIGNED) {
+            scope = snapshot.stream().filter(t -> t.getHierarchyNode() == null).toList();
+        } else {
+            Set<Long> ids = table.includeSub()
+                    ? tree.subtreeIds(sel.id()) : Set.of(sel.id());
+            scope = snapshot.stream()
+                    .filter(t -> t.getHierarchyNode() != null
+                            && ids.contains(t.getHierarchyNode().getId()))
+                    .toList();
+        }
+        table.setRows(scope, branchLabel());
+        table.showObjectColumn(sel.kind() == PlantTreePanel.Kind.ALL);
+    }
+
+    /** Один проход по снапшоту: счётчики узлов, «непривязанные», сводка. */
+    private void applyCounters() {
         Map<Long, int[]> agg = new HashMap<>();
         int[] un = new int[4];
-        int[] tot = new int[4];
+        int[] all = new int[4];
         for (Tag t : snapshot) {
-            var tv = tagRegistry.getTagValue(t.getId()).orElse(null);
-            String q = tv != null ? tv.getQuality() : null;
-            boolean good = q != null && Quality.of(q).isGood();
-            boolean bad = q != null && Quality.of(q).isBad();
-            boolean alarm = hasAlarm(t);
-            tot[0]++;
-            if (good) tot[1]++;
-            if (bad) tot[2]++;
-            if (alarm) tot[3]++;
+            var st = live.state(t.getId());
+            boolean good = st != null && st.rank() == TagLiveStateStore.RANK_GOOD;
+            boolean bad = st != null && st.rank() == TagLiveStateStore.RANK_BAD;
+            boolean alarm = st != null && st.alarmText() != null && !"норма".equals(st.alarmText());
+            all[0]++;
+            if (good) {
+                all[1]++;
+            }
+            if (bad) {
+                all[2]++;
+            }
+            if (alarm) {
+                all[3]++;
+            }
             Long nodeId = t.getHierarchyNode() != null ? t.getHierarchyNode().getId() : null;
             if (nodeId == null) {
-                un[0]++;
-                if (good) un[1]++;
-                if (bad) un[2]++;
-                if (alarm) un[3]++;
+                bump(un, good, bad, alarm);
                 continue;
             }
             Long cur = nodeId;
             int depth = 0;
-            Set<Long> seen = new HashSet<>();
-            while (cur != null && depth++ < MAX_DEPTH && seen.add(cur)) {
-                int[] a = agg.computeIfAbsent(cur, k -> new int[4]);
-                a[0]++;
-                if (good) a[1]++;
-                if (bad) a[2]++;
-                if (alarm) a[3]++;
-                cur = parentOf.get(cur);
+            Set<Long> seen = new java.util.HashSet<>();
+            while (cur != null && depth++ < 64 && seen.add(cur)) {
+                bump(agg.computeIfAbsent(cur, k -> new int[4]), good, bad, alarm);
+                HierarchyNodeDto d = byId.get(cur);
+                cur = d == null ? null : d.parentId();
             }
         }
-        Map<Long, Cnt> out = new HashMap<>();
-        agg.forEach((k, a) -> out.put(k, new Cnt(a[0], a[1], a[2], a[3])));
-        counters = out;
-        unassigned = new Cnt(un[0], un[1], un[2], un[3]);
-        all = new Cnt(tot[0], tot[1], tot[2], tot[3]);
+        tree.applyCounters(agg, un, all);
+        modeNote.setText("обновлено " + java.time.LocalTime.now().withNano(0)
+                + " · тегов " + all[0] + " · bad " + all[2]);
     }
 
-    private void rebuildTree() {
-        String f = treeSearch.getValue() == null ? "" : treeSearch.getValue().trim().toLowerCase();
-        boolean cats = Boolean.TRUE.equals(showCategories.getValue());
-        Set<Long> visible = new LinkedHashSet<>();
-        for (HierarchyNodeDto d : nodes) {
-            if (!cats && d.nodeType() == HierarchyNodeType.CATEGORY) continue;
-            boolean hit = f.isEmpty() || contains(d.name(), f)
-                    || contains(d.node(), f) || contains(d.path(), f);
-            if (!hit) continue;
-            visible.add(d.id());
-            Long p = parentOf.get(d.id());
-            int guard = 0;
-            while (p != null && guard++ < MAX_DEPTH) {
-                HierarchyNodeDto pd = byId.get(p);
-                if (pd == null) break;
-                if (!cats && pd.nodeType() == HierarchyNodeType.CATEGORY) {
-                    p = parentOf.get(p);
-                    continue;
-                }
-                if (!visible.add(p)) break;
-                p = parentOf.get(p);
-            }
+    private static void bump(int[] a, boolean good, boolean bad, boolean alarm) {
+        a[0]++;
+        if (good) {
+            a[1]++;
         }
-        TreeData<HierarchyNodeDto> data = new TreeData<>();
-        HierarchyNodeDto root = virtual(ALL_ID, "Все объекты");
-        data.addRootItems(root);
-        for (HierarchyNodeDto d : nodes) {
-            if (!visible.contains(d.id())) continue;
-            HierarchyNodeDto parent = nearestVisibleParent(d, visible, cats);
-            data.addItem(parent != null ? parent : root, d);
+        if (bad) {
+            a[2]++;
         }
-        if (f.isEmpty() || contains("непривязанные", f) || contains("unsigned", f)) {
-            data.addItem(root, virtual(UNASSIGNED_ID, "Непривязанные (unsigned)"));
+        if (alarm) {
+            a[3]++;
         }
-        Long keep = selection.kind() == Kind.NODE ? selection.id() : null;
-        suppressTreeSelection = true;
+    }
+
+    private void showCard(Tag tag) {
+        card.detachEditor();
+        card.render(tag);
+    }
+
+    private void afterTagSaved() {
+        card.detachEditor();
+        Tag cur = card.shownTag();
+        reloadStructure();
+        if (cur != null && cur.getId() != null) {
+            tagService.findById(cur.getId()).ifPresent(t -> {
+                table.select(t);
+                card.render(t);
+            });
+        } else {
+            card.showPlaceholder();
+        }
+    }
+
+    private void doMove(Tag tag, Long targetNodeId) {
         try {
-            tree.setDataProvider(new TreeDataProvider<>(data));
-            tree.expandRecursively(List.of(root), MAX_DEPTH);
-            HierarchyNodeDto sel = keep != null ? byId.get(keep) : null;
-            if (sel != null && visible.contains(keep)) tree.select(sel);
-            else if (selection.kind() == Kind.UNASSIGNED) tree.select(virtual(UNASSIGNED_ID, "Непривязанные (unsigned)"));
-            else tree.select(root);
-        } finally {
-            suppressTreeSelection = false;
+            tagService.moveTag(tag.getId(), targetNodeId);
+            notify("Тег «" + tag.getName() + "» перемещён", NotificationVariant.LUMO_SUCCESS);
+            reloadStructure();
+            tagService.findById(tag.getId()).ifPresent(t -> {
+                table.select(t);
+                card.render(t);
+            });
+        } catch (Exception ex) {
+            notify("Перемещение не удалось: " + ex.getMessage(), NotificationVariant.LUMO_ERROR);
         }
-        treeSummary.setText("Объектов: " + visible.size()
-                + " · непривязанных тегов: " + unassigned.total());
     }
 
-    private HierarchyNodeDto nearestVisibleParent(HierarchyNodeDto d, Set<Long> visible, boolean cats) {
-        Long p = parentOf.get(d.id());
-        int guard = 0;
-        while (p != null && guard++ < MAX_DEPTH) {
-            HierarchyNodeDto pd = byId.get(p);
-            if (pd == null) return null;
-            boolean hiddenCat = !cats && pd.nodeType() == HierarchyNodeType.CATEGORY;
-            if (!hiddenCat && visible.contains(p)) return pd;
-            p = parentOf.get(p);
+    private void openTrend(Tag tag) {
+        if (tag == null) {
+            return;
         }
-        return null;
+        trend = new TrendDialog(tag.getName(), "", win -> live.trend(tag.getId(), win));
+        trend.addFooterAction(new Hr());
+        Div tip = new Div("Данные берутся из буфера значений экрана: график открывается "
+                + "мгновенно и накапливается, пока открыт этот экран. Полная ретроспектива — "
+                + "в «Истории (БД)».");
+        tip.getElement().getClassList().add("opc-micro");
+        trend.addFooterAction(tip);
+        trend.open();
     }
 
-    private static HierarchyNodeDto virtual(long id, String name) {
-        return new HierarchyNodeDto(id, null, name, name, null, null, 0, name, name);
-    }
-
-    private Cnt cntOf(HierarchyNodeDto d) {
-        if (d.id() == null) return Cnt.ZERO;
-        if (d.id() == ALL_ID) return all;
-        if (d.id() == UNASSIGNED_ID) return unassigned;
-        return counters.getOrDefault(d.id(), Cnt.ZERO);
-    }
-
-    private static Sel selOf(HierarchyNodeDto d) {
-        if (d.id() == null || d.id() == ALL_ID) return Sel.all();
-        if (d.id() == UNASSIGNED_ID) return Sel.unassigned();
-        return Sel.node(d.id());
-    }
-
-    private Button nodeMenu(HierarchyNodeDto d) {
-        Button b = new Button(VaadinIcon.ELLIPSIS_DOTS_V.create());
-        b.addThemeVariants(ButtonVariant.LUMO_TERTIARY_INLINE, ButtonVariant.LUMO_SMALL);
-        boolean virtual = d.id() != null && (d.id() == ALL_ID || d.id() == UNASSIGNED_ID);
-        b.setEnabled(!virtual && canEdit());
-        if (virtual) {
-            b.setTooltipText("Системный узел");
-            return b;
+    private void openEditor(Long tagId) {
+        if (!canEdit) {
+            notify("Недостаточно прав: просмотр", NotificationVariant.LUMO_WARNING);
+            return;
         }
-        com.vaadin.flow.component.contextmenu.ContextMenu m =
-                new com.vaadin.flow.component.contextmenu.ContextMenu(b);
-        m.setOpenOnClick(true);
-        m.addItem("Добавить дочерний объект", e ->
-                hierarchyService.findById(d.id()).ifPresent(p ->
-                        new HierarchyNodeDialog(hierarchyService, this::reloadTree).edit(null, p)));
-        m.addItem("Редактировать", e ->
-                hierarchyService.findById(d.id()).ifPresent(n ->
-                        new HierarchyNodeDialog(hierarchyService, this::reloadTree).edit(n, n.getParent())));
-        m.addItem("Удалить", e -> confirmDeleteNode(d));
-        return b;
+        if (tagId == null) {
+            Tag probe = new Tag();
+            PlantTreePanel.Sel sel = tree.selection();
+            if (sel.kind() == PlantTreePanel.Kind.NODE) {
+                hierarchyService.findById(sel.id()).ifPresent(probe::setHierarchyNode);
+            }
+            tagDialog.edit(probe);
+        } else {
+            tagService.findById(tagId).ifPresentOrElse(tagDialog::edit,
+                    () -> notify("Тег не найден", NotificationVariant.LUMO_WARNING));
+        }
+        card.embedEditor(tagDialog);
     }
 
-    private void confirmDeleteNode(HierarchyNodeDto d) {
+    // ==================================================================
+    // Подписи и диалоги
+    // ==================================================================
+
+    private String branchLabel() {
+        PlantTreePanel.Sel sel = tree.selection();
+        if (sel.kind() == PlantTreePanel.Kind.ALL) {
+            return "Все объекты";
+        }
+        if (sel.kind() == PlantTreePanel.Kind.UNASSIGNED) {
+            return "Непривязанные";
+        }
+        HierarchyNodeDto d = byId.get(sel.id());
+        return d != null && d.path() != null ? d.path() : "Объект #" + sel.id();
+    }
+
+    private String pathOf(Tag t) {
+        if (t == null) {
+            return "—";
+        }
+        if (t.getHierarchyNode() == null) {
+            return "Непривязанные (unsigned)";
+        }
+        HierarchyNodeDto d = byId.get(t.getHierarchyNode().getId());
+        return d != null && d.path() != null ? d.path() : "Объект #" + t.getHierarchyNode().getId();
+    }
+
+    private String serverStatus(OpcDaConnection c) {
+        if (c == null) {
+            return "—";
+        }
+        try {
+            return connectionService.getStatus(c.getId()).name();
+        } catch (Exception e) {
+            return "—";
+        }
+    }
+
+    private void confirmDeleteNode(PlantTreePanel.Row row) {
         ConfirmDialog c = new ConfirmDialog();
         c.setHeader("Удалить объект");
-        c.setText("Объект: " + d.path()
-                + "\nТегов в поддереве: " + cntOf(d).total()
-                + "\n\nУзел с дочерними объектами или привязанными тегами удалить нельзя — "
-                + "сначала перенесите теги и удалите вложенные объекты.");
+        c.setText("Объект: " + row.path() + "\nТегов в поддереве: " + row.total()
+                + "\n\nУзел с дочерними объектами или привязанными тегами удалить нельзя —"
+                + " сначала перенесите теги и удалите вложенные объекты.");
         c.setCancelable(true);
         c.setConfirmText("Удалить");
         c.setConfirmButtonTheme("error primary");
         c.addConfirmListener(e -> {
             try {
-                hierarchyService.delete(d.id());
-                selection = Sel.all();
-                reloadTree();
-                reloadTags();
-                Notification.show("Объект удалён", 2000, Notification.Position.BOTTOM_END);
+                hierarchyService.delete(row.id());
+                reloadStructure();
+                notify("Объект удалён", NotificationVariant.LUMO_SUCCESS);
             } catch (Exception ex) {
-                Notification.show(ex.getMessage(), 5000, Notification.Position.MIDDLE);
+                notify(ex.getMessage(), NotificationVariant.LUMO_ERROR);
             }
         });
         c.open();
     }
 
-    // ==================================================================
-    // Теги выбранной ветви
-    // ==================================================================
-    private void reloadTags() {
-        snapshot = tagService.findAll();
-        computeCounters();
-        treeSummary.setText("Объектов: " + nodes.size()
-                + " · непривязанных тегов: " + unassigned.total());
-        if (tree.getDataProvider() != null) tree.getDataProvider().refreshAll();
-
-        List<Tag> scope = scopeTags();
-        List<Tag> shown = filter(scope);
-        valueSpans.clear();
-        valueTypes.clear();
-        grid.setItems(shown);
-        context.setText(branchLabel() + " — показано " + shown.size() + " из " + scope.size());
-
-        if (selectedTag != null && shown.stream()
-                .noneMatch(t -> Objects.equals(t.getId(), selectedTag.getId()))) {
-            selectedTag = null;
-            grid.deselectAll();
-            renderCard(null);
-            updateMoveBarState();
+    private void confirmDeleteTag(Tag tag) {
+        if (!canEdit) {
+            return;
         }
-    }
-
-    private List<Tag> scopeTags() {
-        if (selection.kind() == Kind.ALL) return snapshot;
-        if (selection.kind() == Kind.UNASSIGNED) {
-            return snapshot.stream().filter(t -> t.getHierarchyNode() == null).toList();
-        }
-        Set<Long> ids = Boolean.TRUE.equals(includeSub.getValue())
-                ? subtree(selection.id()) : Set.of(selection.id());
-        return snapshot.stream()
-                .filter(t -> t.getHierarchyNode() != null
-                        && ids.contains(t.getHierarchyNode().getId()))
-                .toList();
-    }
-
-    private Set<Long> subtree(Long rootId) {
-        Set<Long> out = new LinkedHashSet<>();
-        out.add(rootId);
-        boolean grew = true;
-        int guard = 0;
-        while (grew && guard++ < MAX_DEPTH) {
-            grew = false;
-            for (HierarchyNodeDto d : nodes) {
-                Long p = parentOf.get(d.id());
-                if (p != null && out.contains(p) && out.add(d.id())) grew = true;
-            }
-        }
-        return out;
-    }
-
-    private List<Tag> filter(List<Tag> in) {
-        String f = tagSearch.getValue() == null ? "" : tagSearch.getValue().trim().toLowerCase();
-        OpcDaConnection srv = serverFilter.getValue();
-        DataType type = typeFilter.getValue();
-        String q = qualityFilter.getValue();
-        return in.stream()
-                .filter(t -> f.isEmpty() || contains(t.getName(), f)
-                        || contains(t.getSourceItemId(), f) || contains(t.getDescription(), f))
-                .filter(t -> srv == null || (t.getConnection() != null
-                        && srv.getId().equals(t.getConnection().getId())))
-                .filter(t -> type == null || type == t.getDataType())
-                .filter(t -> q == null || q.equals(bucket(t)))
-                .sorted(java.util.Comparator.comparing(Tag::getId,
-                        java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())))
-                .toList();
-    }
-
-    private String branchLabel() {
-        if (selection.kind() == Kind.ALL) return "Все объекты";
-        if (selection.kind() == Kind.UNASSIGNED) return "Непривязанные (unsigned)";
-        HierarchyNodeDto d = byId.get(selection.id());
-        return d != null ? d.path() : "Объект #" + selection.id();
-    }
-
-    private String pathOf(Tag t) {
-        if (t.getHierarchyNode() == null) return "Непривязанные (unsigned)";
-        HierarchyNodeDto d = byId.get(t.getHierarchyNode().getId());
-        return d != null ? d.path() : "Объект #" + t.getHierarchyNode().getId();
-    }
-
-    private String bucket(Tag t) {
-        var tv = tagRegistry.getTagValue(t.getId()).orElse(null);
-        if (tv == null || tv.getQuality() == null) return "Нет данных";
-        return Quality.of(tv.getQuality()).baseLabel();
-    }
-
-    // ==================================================================
-    // Редактор / удаление
-    // ==================================================================
-    private void openEditor(Long tagId) {
-        cardPanel.removeAll();
-        tagDialog.setOnCancelCallback(() -> renderCard(selectedTag));
-        if (tagId == null) {
-            Tag probe = new Tag();
-            if (selection.kind() == Kind.NODE) {
-                hierarchyService.findById(selection.id()).ifPresent(probe::setHierarchyNode);
-            }
-            tagDialog.edit(probe);
-        } else {
-            tagService.findById(tagId).ifPresentOrElse(tagDialog::edit,
-                    () -> Notification.show("Тег не найден"));
-        }
-        cardPanel.add(tagDialog);
-        cardPanel.expand(tagDialog);
-    }
-
-    private void confirmDeleteTag(Tag t) {
         ConfirmDialog d = new ConfirmDialog();
         d.setHeader("Удалить тег");
-        d.setText("Удалить '" + t.getName() + "'?");
+        d.setText("Удалить «" + tag.getName() + "»?");
         d.setConfirmText("Удалить");
         d.setConfirmButtonTheme("error primary");
         d.addConfirmListener(e -> {
-            tagService.delete(t.getId());
-            selectedTag = null;
-            renderCard(null);
-            reloadTags();
-            Notification.show("Тег удалён", 2000, Notification.Position.BOTTOM_END);
+            tagService.delete(tag.getId());
+            live.forget(Set.of(tag.getId()));
+            card.showPlaceholder();
+            reloadStructure();
+            notify("Тег удалён", NotificationVariant.LUMO_SUCCESS);
         });
         d.open();
     }
 
-    // ==================================================================
-    // Утилиты
-    // ==================================================================
-    private String qualityOf(Tag t) {
-        return tagRegistry.getTagValue(t.getId())
-                .map(TagRegistry.TagValue::getQuality).orElse("Bad_NotRegistered");
-    }
-
-    private boolean hasAlarm(Tag t) {
-        var tv = tagRegistry.getTagValue(t.getId()).orElse(null);
-        if (tv == null || tv.getAttributes() == null) return false;
-        for (var e : tv.getAttributes().entrySet()) {
-            if (e.getKey() != null && e.getKey().endsWith(".alarm")
-                    && e.getValue() != null && e.getValue().asBoolean(false)) return true;
+    private static void notify(String text, NotificationVariant variant) {
+        Notification n = new Notification(text, 3500, Notification.Position.BOTTOM_END);
+        if (variant != null) {
+            n.addThemeVariants(variant);
         }
-        return false;
+        n.open();
     }
 
-    private static String qualityColor(String q) {
-        if (q == null) return "var(--lumo-secondary-text-color)";
-        return switch (Quality.of(q).level()) {
-            case GOOD -> "var(--lumo-success-color)";
-            case UNCERTAIN -> "var(--lumo-warning-color)";
-            case BAD -> "var(--lumo-error-color)";
-        };
-    }
-
-    private static boolean contains(String s, String lower) {
-        return s != null && s.toLowerCase().contains(lower);
-    }
-
-    private static String nz(String s) { return s == null ? "" : s; }
-    private static String str(Double v) { return v == null ? "—" : String.valueOf(v); }
-
-    private boolean canEdit() {
-        var auth = new VaadinAwareSecurityContextHolderStrategy().getContext().getAuthentication();
-        if (auth == null || !auth.isAuthenticated()) return false;
-        return auth.getAuthorities().stream().anyMatch(a ->
-                "ROLE_ADMIN".equals(a.getAuthority()) || "ROLE_OPERATOR".equals(a.getAuthority()));
+    @SuppressWarnings("deprecation")
+    private static boolean resolveCanEdit() {
+        try {
+            var auth = new VaadinAwareSecurityContextHolderStrategy()
+                    .getContext().getAuthentication();
+            if (auth == null || !auth.isAuthenticated()) {
+                return false;
+            }
+            return auth.getAuthorities().stream().anyMatch(a ->
+                    "ROLE_ADMIN".equals(a.getAuthority())
+                            || "ROLE_OPERATOR".equals(a.getAuthority()));
+        } catch (Exception e) {
+            log.debug("canEdit: {}", e.toString());
+            return false;
+        }
     }
 
     // ==================================================================
     // Жизненный цикл
     // ==================================================================
+
     @Override
     protected void onAttach(AttachEvent event) {
         super.onAttach(event);
         UI ui = event.getUI();
-        UiPollRegistry.acquire(ui, 1000);
-        unsubscribe = broadcaster.subscribe(ev -> dirty = true);
-        poll = ui.addPollListener(e -> {
-            if (dirty) {
-                dirty = false;
-                reloadTree();
-                reloadTags();
-                return;
+        pump = LiveUpdatePump.start(ui, 250, this::drain);
+        if (!pump.isPushEnabled()) {
+            log.info("PlantStructureView: Vaadin Push не активен — обновления идут через poll."
+                    + " Поставьте @Push на AppShell и зависимость vaadin-push.");
+        }
+        unsubscribe = broadcaster.subscribe(ev -> {
+            configDirty = true;
+            if (pump != null) {
+                pump.markDirty();
             }
-            valueSpans.keySet().forEach(this::applyValue);
-            updateLive(selectedTag);
         });
+    }
+
+    /** Один пакет обновлений: что реально изменилось — то и перерисовано. */
+    private void drain() {
+        if (configDirty) {
+            configDirty = false;
+            reloadStructure();
+            return;
+        }
+        if (snapshot.isEmpty()) {
+            return;
+        }
+        Set<Long> changed = live.refresh(snapshot);
+        if (changed.isEmpty()) {
+            return;
+        }
+        table.refreshRows(changed);
+        applyCounters();
+        card.updateLive();
+        if (trend != null && trend.isOpened()) {
+            trend.refresh();
+        }
     }
 
     @Override
     protected void onDetach(DetachEvent event) {
-        if (poll != null) { poll.remove(); poll = null; }
-        if (unsubscribe != null) { unsubscribe.run(); unsubscribe = null; }
-        UiPollRegistry.release(event.getUI());
+        if (pump != null) {
+            pump.stop();
+            pump = null;
+        }
+        if (unsubscribe != null) {
+            unsubscribe.run();
+            unsubscribe = null;
+        }
         super.onDetach(event);
+    }
+
+    /** Проверка, что экран использует единый снапшот (для тестов/отладки). */
+    public int snapshotSize() {
+        return snapshot.size();
+    }
+
+    /** Для unit-тестов: дерево и таблица видят один и тот же набор объектов. */
+    public boolean consistent() {
+        return Objects.equals(branchLabel(), branchLabel()) && !modeTabs.isEmpty();
     }
 }

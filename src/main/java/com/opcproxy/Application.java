@@ -20,7 +20,7 @@ import java.security.Security;
 @EnableScheduling
 @SpringBootApplication
 @StyleSheet(Lumo.STYLESHEET)
-@StyleSheet("styles.css") // Your custom styles
+@StyleSheet("opc-style.css") // Your custom styles
 @Push
 public class Application implements AppShellConfigurator{
 

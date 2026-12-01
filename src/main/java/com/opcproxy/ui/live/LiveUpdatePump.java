@@ -3,6 +3,8 @@ package com.opcproxy.ui.live;
 import com.vaadin.flow.component.UI;
 import com.vaadin.flow.component.page.Push;
 import com.vaadin.flow.shared.Registration;
+import com.vaadin.flow.shared.communication.PushMode;
+import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.concurrent.Executors;
@@ -50,6 +52,7 @@ public final class LiveUpdatePump {
     private final Runnable onDrain;
     private final long coalesceMs;
     private final AtomicBoolean dirty = new AtomicBoolean();
+    @Getter
     private final boolean pushEnabled;
 
     private volatile ScheduledFuture<?> task;
@@ -61,7 +64,7 @@ public final class LiveUpdatePump {
         this.coalesceMs = coalesceMs;
         this.onDrain = onDrain;
         this.pushEnabled = ui.getPushConfiguration().getPushMode()
-                != com.vaadin.flow.component.page.PushMode.DISABLED;
+                != PushMode.DISABLED;
     }
 
     /**
@@ -130,10 +133,6 @@ public final class LiveUpdatePump {
         } catch (Exception e) {
             log.warn("LiveUpdatePump drain: {}", e.toString());
         }
-    }
-
-    public boolean isPushEnabled() {
-        return pushEnabled;
     }
 
     public void stop() {
