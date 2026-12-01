@@ -8,14 +8,7 @@ import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.tags.chain.item.LevelAlarmChainItem;
 import com.opcproxy.ui.TagValueFormatter;
 
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.util.Collection;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -35,14 +28,24 @@ import java.util.concurrent.ConcurrentHashMap;
  * для них дешевле, чем {@code refreshAll()}: Grid перерисовывает строку, а не
  * весь экран, скролл и фокус не сбрасываются.
  *
- * <p>СПАРКЛАЙН строится из собственного кольцевого буфера значений, который
- * наполняется этим же классом — история для мини-графика не требует похода в
- * БД и не тормозит таблицу.
+ * <p>ВРЕМЯ. {@code TagValue.getTimestamp()} объявлен как {@code TemporalAccessor},
+ * и что именно в нём лежит — зависит от источника значения (DA-подписка ->
+ * {@code Instant}, расчёт/имитация -> {@code LocalDateTime}). Поэтому время нигде
+ * не типизируется конкретно: читаем {@code Object}, строку и число для диффа
+ * отдаёт {@link Timestamps}. Любая попытка сделать
+ * {@code LocalDateTime ts = tv.getTimestamp()} или
+ * {@code LocalDateTime.from(...)} роняет весь экран: первый пересчёт состояний
+ * выполняется синхронно в конструкторе вью.
  *
- * <p>Класс не потокобезопасен по смыслу (только UI-поток), но внутреннее
- * состояние держит {@link ConcurrentHashMap}: значение может прийти из DA-потока.
+ * <p>УСТОЙЧИВОСТЬ. Ошибка на одном теге не должна убивать UI: расчёт состояния
+ * обёрнут в защиту, «битый» тег показывается прочерком, причина пишется в лог
+ * один раз на тег.
  */
 public final class TagLiveStateStore {
+
+    /** Без зависимости от Lombok/SLF4J: System.Logger — это JDK. */
+    private static final System.Logger LOG =
+            System.getLogger(TagLiveStateStore.class.getName());
 
     /** Готовое к рендеру состояние одной строки. */
     public record State(
@@ -56,6 +59,7 @@ public final class TagLiveStateStore {
             String marks,
             String alarmText,
             String alarmColor,
+            /** Уже отформатированное «чч:мм:сс» (или «дд.ММ чч:мм:сс») — см. Timestamps. */
             String ts,
             String spark) {
 
@@ -86,16 +90,17 @@ public final class TagLiveStateStore {
     private static final int SPARK_W = 58;
     private static final int SPARK_H = 16;
 
-    private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("HH:mm:ss");
-
     private final transient TagRegistry registry;
     private final Map<Long, State> states = new ConcurrentHashMap<>();
     private final Map<Long, Ring> rings = new ConcurrentHashMap<>();
     /** Мемоизация разбора attributes JSON: ключ — сама строка атрибутов. */
     private final Map<Long, CachedCfg> cfgCache = new ConcurrentHashMap<>();
     private final Map<Long, Long> sparkAt = new HashMap<>();
+    /** Теги, по которым уже предупреждали в лог — чтобы не забить его при 155 тегах. */
+    private final Set<Long> warned = new HashSet<>();
 
     private long tick;
+    private long failures;
 
     public TagLiveStateStore(TagRegistry registry) {
         this.registry = registry;
@@ -113,7 +118,7 @@ public final class TagLiveStateStore {
 
     public boolean hasAlarm(Tag tag) {
         State s = tag == null ? null : states.get(tag.getId());
-        return s != null && s.alarmText() != null;
+        return s != null && s.alarmText() != null && !"норма".equals(s.alarmText());
     }
 
     /**
@@ -132,7 +137,12 @@ public final class TagLiveStateStore {
                 continue;
             }
             State prev = states.get(t.getId());
-            State next = compute(t, prev, now);
+            State next;
+            try {
+                next = compute(t, prev, now);
+            } catch (RuntimeException e) {
+                next = failed(t, prev, e);
+            }
             boolean valueDiff = prev == null || prev.stamp() != next.stamp();
             boolean sparkDiff = prev == null || !Objects.equals(prev.spark(), next.spark());
             if (valueDiff || sparkDiff) {
@@ -153,6 +163,7 @@ public final class TagLiveStateStore {
             rings.remove(id);
             cfgCache.remove(id);
             sparkAt.remove(id);
+            warned.remove(id);
         }
     }
 
@@ -167,7 +178,11 @@ public final class TagLiveStateStore {
 
         String value = TagValueFormatter.format(tv != null ? tv.getValue() : null, t.getDataType());
         String quality = raw == null ? "Нет данных" : Quality.of(raw).baseLabel();
-        LocalDateTime ts = tv != null ? LocalDateTime.from(tv.getTimestamp()) : null;
+
+        // Время — как Object: см. javadoc класса. Ни приведений, ни format().
+        Object rawTs = tv != null ? tv.getTimestamp() : null;
+        String tsText = Timestamps.text(rawTs);
+        long tsOrdinal = Timestamps.ordinal(rawTs);
 
         TagAttributesConfig cfg = cfgOf(t);
         boolean alarmOn = cfg != null && cfg.effectiveAlarmEnabled();
@@ -198,27 +213,41 @@ public final class TagLiveStateStore {
             if (marks.length() > 0) {
                 marks.append(' ');
             }
-            marks.append(alarmText == null || "норма".equals(alarmText) ? "ARM" : "ALARM");
+            marks.append("норма".equals(alarmText) ? "ARM" : "ALARM");
         }
 
         pushSample(t.getId(), tv != null ? tv.getValue() : null, now);
-        String spark = null;
+        String spark = prev == null ? null : prev.spark();
         Long at = sparkAt.get(t.getId());
-        boolean due = at == null || now - at >= SPARK_PERIOD_MS;
-        if (due) {
-            spark = buildSpark(t.getId(), rank);
-            if (spark != null) {
+        if (at == null || now - at >= SPARK_PERIOD_MS) {
+            String built = buildSpark(t.getId(), rank);
+            if (built != null) {
+                spark = built;
                 sparkAt.put(t.getId(), now);
             }
-        } else if (prev != null) {
-            spark = prev.spark();
         }
 
-        long stamp = Objects.hash(value, quality, rank, marks, alarmText, alarmColor,
-                ts == null ? 0L : ts.getSecond());
+        long stamp = (Objects.hash(value, quality, rank, marks, alarmText, alarmColor) * 31L)
+                + tsOrdinal;
         return new State(stamp, value, quality, raw == null ? "нет данных" : raw,
                 fg(rank), bg(rank), rank, marks.toString(),
-                alarmText, alarmColor, ts == null ? "—" : TS.format(ts), spark);
+                alarmText, alarmColor, tsText, spark);
+    }
+
+    /**
+     * Состояние-заглушка, когда расчёт по тегу бросил исключение. Экран обязан
+     * остаться живым: прочерк в ячейке вместо InternalServerError на весь роут.
+     */
+    private State failed(Tag t, State prev, RuntimeException e) {
+        failures++;
+        if (warned.add(t.getId())) {
+            LOG.log(System.Logger.Level.WARNING,
+                    "TagLiveStateStore: состояние тега {0} (id={1}) не рассчитано: {2}",
+                    t.getName(), t.getId(), e.toString());
+        }
+        return new State(prev == null ? System.nanoTime() : prev.stamp(), "—", "ошибка",
+                e.getClass().getSimpleName(), MUTED_COLOR, "var(--lumo-contrast-10pct)",
+                RANK_NONE, "", null, MUTED_COLOR, "—", prev == null ? null : prev.spark());
     }
 
     private State empty(Tag t) {
@@ -304,11 +333,15 @@ public final class TagLiveStateStore {
         return v != null && v.asBoolean(false);
     }
 
+    // ------------------------------------------------------------------
+    // Тренд
+    // ------------------------------------------------------------------
+
     /**
      * Живой тренд тега из кольцевого буфера: без похода в БД, без ожидания
      * исторического запроса — потому и открывается мгновенно.
      *
-     * @param maxAgeMs сколько последних секунд отдать (<= 0 — весь буфер)
+     * @param maxAgeMs сколько последних миллисекунд отдать (<= 0 — весь буфер)
      */
     public Trend trend(Long tagId, long maxAgeMs) {
         if (tagId == null) {
@@ -320,15 +353,13 @@ public final class TagLiveStateStore {
         }
         double[] v = r.values();
         long[] t = r.times();
-        long cutoff = maxAgeMs <= 0 ? Long.MIN_VALUE
-                : System.currentTimeMillis() - maxAgeMs;
+        long cutoff = maxAgeMs <= 0 ? Long.MIN_VALUE : System.currentTimeMillis() - maxAgeMs;
         int from = 0;
         for (int i = 0; i < t.length; i++) {
+            from = i;
             if (t[i] >= cutoff) {
-                from = i;
                 break;
             }
-            from = i;
         }
         int len = t.length - from;
         if (len < 2) {
@@ -353,7 +384,7 @@ public final class TagLiveStateStore {
     /** Разбор attributes кэшируется по строке-источнику: JSON читаем один раз на изменение. */
     private TagAttributesConfig cfgOf(Tag t) {
         String raw = t.getAttributes();
-        long id = t.getId();
+        Long id = t.getId();
         CachedCfg c = cfgCache.get(id);
         if (c != null && Objects.equals(c.raw, raw)) {
             return c.cfg;
@@ -411,7 +442,7 @@ public final class TagLiveStateStore {
 
     private String buildSpark(Long tagId, int rank) {
         Ring r = rings.get(tagId);
-        if (r == null || r.size < 3) {
+        if (r == null || r.count() < 3) {
             return null;
         }
         double min = Double.MAX_VALUE;
@@ -425,7 +456,8 @@ public final class TagLiveStateStore {
                 max = x;
             }
         }
-        return Sparkline.of(v, min, max, SPARK_HEX[rank], SPARK_W, SPARK_H);
+        return Sparkline.of(v, min, max, SPARK_HEX[Math.max(0, Math.min(3, rank))],
+                SPARK_W, SPARK_H);
     }
 
     private static final class Ring {
@@ -443,7 +475,7 @@ public final class TagLiveStateStore {
         }
 
         void add(double v, long now) {
-            // Один и тот же выброс при двух подряд тактах не удваиваем.
+            // То же значение в двух подряд тактах — не дублируем точку.
             if (size > 0 && buf[(pos - 1 + cap) % cap] == v && now - lastAt < 200) {
                 return;
             }
@@ -485,12 +517,22 @@ public final class TagLiveStateStore {
         }
     }
 
-    /** Отладка/инспекция: сколько состояний держим. */
+    // ------------------------------------------------------------------
+    // Диагностика
+    // ------------------------------------------------------------------
+
+    /** Сколько состояний держим. */
     public int size() {
         return states.size();
     }
+
     /** Такты без изменений полезны в логах: 0 diff = 0 DOM-операций. */
     public long tick() {
         return tick;
+    }
+
+    /** Число сбоев расчёта (должно быть 0; нет — см. WARNING в логе). */
+    public long failures() {
+        return failures;
     }
 }
