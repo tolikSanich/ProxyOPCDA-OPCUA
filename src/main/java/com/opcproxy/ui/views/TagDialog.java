@@ -664,6 +664,7 @@ public class TagDialog extends VerticalLayout {
         boolean orderRelevant = enabled && scaleFactorField.getValue() != null && hasAlarmInput();
         alarmOnScaledValueCheckbox.setEnabled(orderRelevant);
         if (!orderRelevant) alarmOnScaledValueCheckbox.setValue(true);
+        refreshAlarmOrderValidation();
     }
     private void updateDefaultComponent() {
         if (defaultValueContainer == null) return;
@@ -1082,6 +1083,12 @@ public class TagDialog extends VerticalLayout {
             }
         }
         binder.writeBean(currentTag);
+        String orderErr = validateAlarmOrder();
+        if (orderErr != null) {
+            refreshAlarmOrderValidation();
+            Notification.show(orderErr, 4000, Notification.Position.MIDDLE);
+            return;
+        }
         currentTag.setSimulated(sim);
         if (sim) {
             currentTag.setSourceType(SourceType.DA);
@@ -1185,5 +1192,52 @@ public class TagDialog extends VerticalLayout {
         detachFromParent();
         if (onSaveCallback != null) onSaveCallback.run();
         Notification.show("Tag saved", 2000, Notification.Position.BOTTOM_END);
+    }
+    /** п.3.4: живая валидация порядка уставок HH > H > LL > L. */
+    private void installAlarmOrderGuards() {
+        for (NumberField f : List.of(highHighPresetField, highPresetField,
+                lowLowPresetField, lowPresetField)) {
+            f.addValueChangeListener(e -> refreshAlarmOrderValidation());
+        }
+        for (Checkbox c : List.of(highHighActiveCheckbox, highActiveCheckbox,
+                lowLowActiveCheckbox, lowActiveCheckbox)) {
+            c.addValueChangeListener(e -> refreshAlarmOrderValidation());
+        }
+    }
+
+    /** Порядок рангов: HH=3, H=2, LL=1, L=0; для любых двух включённых
+     *  уровней старший обязан быть строго больше младшего. */
+    private String validateAlarmOrder() {
+        record Lv(int rank, Double v, NumberField f) {}
+        List<Lv> on = new java.util.ArrayList<>();
+        if (Boolean.TRUE.equals(highHighActiveCheckbox.getValue()) && highHighPresetField.getValue() != null)
+            on.add(new Lv(3, highHighPresetField.getValue(), highHighPresetField));
+        if (Boolean.TRUE.equals(highActiveCheckbox.getValue()) && highPresetField.getValue() != null)
+            on.add(new Lv(2, highPresetField.getValue(), highPresetField));
+        if (Boolean.TRUE.equals(lowLowActiveCheckbox.getValue()) && lowLowPresetField.getValue() != null)
+            on.add(new Lv(1, lowLowPresetField.getValue(), lowLowPresetField));
+        if (Boolean.TRUE.equals(lowActiveCheckbox.getValue()) && lowPresetField.getValue() != null)
+            on.add(new Lv(0, lowPresetField.getValue(), lowPresetField));
+        for (int i = 0; i < on.size(); i++) {
+            for (int j = i + 1; j < on.size(); j++) {
+                Lv a = on.get(i), b = on.get(j);
+                Lv hi = a.rank() > b.rank() ? a : b;
+                Lv lo = a.rank() > b.rank() ? b : a;
+                if (hi.v() <= lo.v()) {
+                    return "Уставки обязаны идти строго по порядку HH > H > LL > L: "
+                            + hi.f().getLabel() + " должен быть больше " + lo.f().getLabel();
+                }
+            }
+        }
+        return null;
+    }
+
+    private void refreshAlarmOrderValidation() {
+        String err = validateAlarmOrder();
+        for (NumberField f : List.of(highHighPresetField, highPresetField,
+                lowLowPresetField, lowPresetField)) {
+            f.setInvalid(err != null);
+            f.setErrorMessage(err);
+        }
     }
 }

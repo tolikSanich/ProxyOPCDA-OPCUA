@@ -45,7 +45,7 @@ public final class TagCardPanel extends Div {
 
         void setEnabled(Tag tag, boolean enabled);
     }
-
+    private final Span frozenBadge = new Span();
     private final Span title = new Span();
     private final Span subtitle = new Span();
     private final Span value = new Span("—");
@@ -96,35 +96,30 @@ public final class TagCardPanel extends Div {
         getElement().getClassList().add("opc-card");
         setWidthFull();
         getStyle().set("display", "flex").set("flex-direction", "column").set("min-height", "0");
-
         title.getElement().getClassList().add("opc-card__t");
         subtitle.getElement().getClassList().add("opc-card__p");
         value.getElement().getClassList().add("opc-card__v");
         quality.getElement().getClassList().add("opc-pill");
         updated.getElement().getClassList().add("opc-card__ts");
         alarm.getElement().getClassList().add("opc-card__alarm");
+        frozenBadge.getElement().getClassList().add("opc-card__frozen");
+        frozenBadge.setText("❄ Заморожен");
+        frozenBadge.setVisible(false);
         hint.getElement().getClassList().add("opc-card__hint");
         hint.getStyle().set("white-space", "pre-line");
-
-        Div head = new Div(title, subtitle);
+        // п.3.1: сначала место привязки (subtitle), затем имя тега (title)
+        Div head = new Div(subtitle, title);
         head.getStyle().set("padding", "7px 8px 2px").set("flex", "none");
-
         liveRow.getElement().getClassList().add("opc-card__live");
         liveRow.getStyle()
                 .set("display", "flex").set("align-items", "baseline").set("gap", "8px")
                 .set("flex-wrap", "wrap").set("padding", "2px 8px 5px").set("flex", "none");
-        liveRow.add(value, quality, alarm, updated);
-
-        body.getStyle()
-                .set("overflow-y", "auto").set("min-height", "0")
+        liveRow.add(frozenBadge, value, quality, alarm, updated);
+        body.getStyle().set("overflow-y", "auto").set("min-height", "0")
                 .set("flex", "1 1 auto").set("padding", "0 8px 6px");
-
-        actionsRow.getStyle()
-                .set("display", "flex").set("gap", "4px").set("flex-wrap", "wrap")
+        actionsRow.getStyle().set("display", "flex").set("gap", "4px").set("flex-wrap", "wrap")
                 .set("padding", "5px 6px")
-                .set("border-top", "1px solid var(--lumo-contrast-10pct)")
-                .set("flex", "none");
-
+                .set("border-top", "1px solid var(--lumo-contrast-10pct)").set("flex", "none");
         add(head, liveRow, body, actionsRow);
         showPlaceholder();
     }
@@ -177,6 +172,8 @@ public final class TagCardPanel extends Div {
     public void showPlaceholder() {
         shown = null;
         shownStamp = -1L;
+        getElement().getClassList().remove("opc-card--frozen");
+        frozenBadge.setVisible(false);
         title.setText("Карточка тега");
         subtitle.setText("тег не выбран");
         value.setText("—");
@@ -191,14 +188,24 @@ public final class TagCardPanel extends Div {
 
     /** Полная перерисовка — только при смене выбранного тега. */
     public void render(Tag tag) {
+        if (editorHolder.getParent().isPresent()) {
+            detachEditor();
+        }
         if (tag == null) {
             showPlaceholder();
             return;
         }
         shown = tag;
         body.removeAll();
-        title.setText(tag.getName() == null ? "—" : tag.getName());
-        subtitle.setText(nz(pathResolver.apply(tag)));
+        String path = nz(pathResolver.apply(tag));
+        String name = tag.getName() == null ? "—" : tag.getName();
+        // п.3.1: путь привязки сверху, имя — второй строкой
+        subtitle.setText(path + " / " + name);
+        title.setText(name);
+        // п.3.3: замороженный тег подсвечивается в карточке
+        boolean frozen = !Boolean.TRUE.equals(tag.getEnabled());
+        getElement().getClassList().set("opc-card--frozen", frozen);
+        frozenBadge.setVisible(frozen);
 
         var st = live.state(tag.getId());
         value.setText(st == null ? "—" : st.value());
@@ -206,7 +213,6 @@ public final class TagCardPanel extends Div {
         updated.setText(st == null ? "—" : st.ts());
         paintQuality(st);
         paintAlarm(st);
-
         body.add(sectionIdentity(tag));
         body.add(sectionServer(tag));
         body.add(sectionUaMqtt(tag));
@@ -237,6 +243,7 @@ public final class TagCardPanel extends Div {
     }
 
     /** Встроить редактор тега в карточку (без пересборки секций — возврат бесплатный). */
+    /** Встроить редактор тега в карточку. Возврат — detachEditor(). */
     public void embedEditor(com.vaadin.flow.component.Component editor) {
         if (editor == null) {
             return;
@@ -250,16 +257,23 @@ public final class TagCardPanel extends Div {
         liveRow.setVisible(false);
         actionsRow.setVisible(false);
         if (editorHolder.getParent().isEmpty()) {
-            getElement().insertChild(indexOf(liveRow) + 1, (Collection<Element>) editorHolder);
+            // ФИКС: insertChild принимает Element..., а не Collection<Element>.
+            // Прежний каст (Collection<Element>) editorHolder бросал
+            // ClassCastException ДО вставки — редактор не открывался.
+            getElement().insertChild(indexOf(liveRow) + 1, editorHolder.getElement());
         }
     }
-
+    /** Убрать редактор и вернуть тело карточки. */
     public void detachEditor() {
         editorHolder.removeAll();
+        if (editorHolder.getParent().isPresent()) {
+            editorHolder.getElement().removeFromParent();
+        }
         body.setVisible(true);
         liveRow.setVisible(true);
         actionsRow.setVisible(true);
     }
+
 
     private final Div editorHolder = new Div();
 
@@ -282,38 +296,40 @@ public final class TagCardPanel extends Div {
     private void renderActions(Tag tag) {
         actionsRow.removeAll();
         boolean canEdit = actions.canEdit();
-        Button edit = UiKit.textBtn("Правка", VaadinIcon.EDIT,
+        Button edit = UiKit.textBtn("Редактировать", VaadinIcon.EDIT,
                 canEdit ? ButtonVariant.LUMO_PRIMARY : null);
         edit.setEnabled(canEdit);
         edit.addClickListener(e -> actions.edit(tag));
-
         Button trend = UiKit.textBtn("Тренд", VaadinIcon.CHART_TIMELINE);
         trend.addClickListener(e -> actions.trend(tag));
-
         boolean historized = Boolean.TRUE.equals(tag.getHistorize());
         Button hist = UiKit.textBtn("История", VaadinIcon.CHART);
         hist.setEnabled(historized);
         hist.setTooltipText(historized ? "Ретроспектива из tag_history / UA HistoryRead"
                 : "У тега выключена историзация");
         hist.addClickListener(e -> actions.history(tag));
-
         boolean on = Boolean.TRUE.equals(tag.getEnabled());
-        Button toggle = UiKit.textBtn(on ? "Выключить" : "Включить",
-                on ? VaadinIcon.CLOSE : VaadinIcon.CHECK,
+        Button toggle = UiKit.textBtn(on ? "Заморозить" : "Разморозить",
+                on ? VaadinIcon.FROWN_O: VaadinIcon.CHECK_CIRCLE,
                 on ? ButtonVariant.LUMO_ERROR : ButtonVariant.LUMO_SUCCESS);
         toggle.setEnabled(canEdit);
         toggle.addClickListener(e -> actions.setEnabled(tag, !on));
-
         actionsRow.add(edit, trend, hist, toggle);
     }
 
     private Details sectionIdentity(Tag tag) {
         KvGrid kv = new KvGrid();
         kv.monoRow("ID тега", String.valueOf(tag.getId()));
-        kv.monoRow("NodeId (UA)", "Tags/" + tag.getId());
+        kv.monoRow("NodeId (UA)", "ns=2;Tags/" + tag.getId());
+        // п.3.2: полный browse-путь UA: Objects/Tags/<ветви>/<имя>.
+        // Так путь показывают UA-клиенты (UaExpert) и Ignition ([provider]Path/Tag).
+        String branch = nz(pathResolver.apply(tag)).replace(" / ", "/");
+        String uaPath = "Objects/Tags/" + ("—".equals(branch) ? "" : branch + "/")
+                + (tag.getName() == null ? "" : tag.getName());
+        kv.monoRow("UA BrowsePath", uaPath);
         kv.row("Тип", tag.getDataType() == null ? "—" : tag.getDataType().name());
         kv.row("Источник", tag.getSourceType() == null ? "—" : tag.getSourceType().name());
-        kv.row("Состояние", Boolean.TRUE.equals(tag.getEnabled()) ? "включён" : "выключен");
+        kv.row("Состояние", Boolean.TRUE.equals(tag.getEnabled()) ? "включён" : "❄ заморожен");
         kv.row("Описание", nz(tag.getDescription()));
         kv.row("Расположение", nz(pathResolver.apply(tag)));
         kv.monoRow("Период опроса", tag.getRefreshPeriodMs() + " мс");

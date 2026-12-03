@@ -60,6 +60,7 @@
             <artifactId>vaadin-dev</artifactId>
             <optional>true</optional>
         </dependency>
+
         <dependency>
             <groupId>com.vaadin</groupId>
             <artifactId>vaadin-spring-boot-starter</artifactId>
@@ -245,6 +246,7 @@
     </dependencies>
 
     <build>
+
         <defaultGoal>spring-boot:run</defaultGoal>
         <plugins>
             <plugin>

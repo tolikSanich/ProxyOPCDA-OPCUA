@@ -1,18 +1,16 @@
 package com.opcproxy;
 
-import com.vaadin.flow.theme.aura.Aura;
-import com.vaadin.flow.theme.lumo.Lumo;
-import org.bouncycastle.jce.provider.BouncyCastleProvider;
-import org.springframework.boot.CommandLineRunner;
-import org.springframework.boot.SpringApplication;
-import org.springframework.boot.autoconfigure.SpringBootApplication;
-
 import com.vaadin.flow.component.dependency.StyleSheet;
 import com.vaadin.flow.component.page.AppShellConfigurator;
 import com.vaadin.flow.component.page.Push;
+import com.vaadin.flow.shared.communication.PushMode;
+import com.vaadin.flow.shared.ui.Transport;
+import com.vaadin.flow.theme.lumo.Lumo;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.scheduling.annotation.EnableAsync;
 import org.springframework.scheduling.annotation.EnableScheduling;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 
 import java.security.Security;
 
@@ -20,7 +18,7 @@ import java.security.Security;
 @EnableScheduling
 @SpringBootApplication
 @StyleSheet(Lumo.STYLESHEET)
-@StyleSheet("opc-style.css") // Your custom styles
+@StyleSheet("context://styles.css")
 @Push
 public class Application implements AppShellConfigurator{
 

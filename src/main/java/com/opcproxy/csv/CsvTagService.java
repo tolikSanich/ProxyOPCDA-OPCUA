@@ -1,5 +1,6 @@
 package com.opcproxy.csv;
 
+import com.opcproxy.persistence.entity.HierarchyNode;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
@@ -199,20 +200,40 @@ public class CsvTagService {
     }
 
     public ImportReport validate(InputStream csv) throws IOException {
-        return doImport(csv, null, false);
+        return doImport(csv, null, false, null);
     }
 
+
+    /** Экспорт тегов выбранных узлов (поддерева) в CSV. */
+    public byte[] exportOfNode(Set<Long> tagIds) throws IOException {
+        List<Tag> tags = tagRepository.findAll().stream()
+                .filter(t -> t.getId() != null && tagIds.contains(t.getId()))
+                .toList();
+        return printTags(tags, csvFormatService.current(), "Tag Export [node]");
+    }
+
+    /** Импорт с привязкой всех созданных тегов к узлу иерархии. */
+    @Transactional
+    public ImportReport importCsv(InputStream csv, boolean replace, HierarchyNode bindNode)
+            throws IOException {
+        return doImport(csv, replace, true, bindNode);
+    }
+    /**
+     * Импорт без привязки к узлу иерархии — совместимость с REST
+     * (/api/v1/import/csv) и экраном Import/Export.
+     * Делегирует в overload с bindNode=null; транзакция открывается
+     * на внешнем вызове этого метода (proxy), внутренняя делегация её не теряет.
+     */
     @Transactional
     public ImportReport importCsv(InputStream csv, boolean replace) throws IOException {
-        return doImport(csv, replace, true);
+        return importCsv(csv, replace, null);
     }
-
-    private ImportReport doImport(InputStream csv, Boolean replace, boolean apply) throws IOException {
+    private ImportReport doImport(InputStream csv, Boolean replace, boolean apply,
+                                  HierarchyNode bindNode) throws IOException {
         List<ImportRow> errors = new ArrayList<>();
         List<Tag> parsed = new ArrayList<>();
         Map<String, OpcDaConnection> connByName = new HashMap<>();
         connectionRepository.findAll().forEach(c -> connByName.put(c.getName(), c));
-
         int line = 1;
         String text = csvFormatService.decodeAuto(csv.readAllBytes());
         for (CSVRecord rec : format(csvFormatService.current(), false).parse(new StringReader(text))) {
@@ -220,19 +241,20 @@ public class CsvTagService {
             String tag = rec.get("tagName");
             try {
                 Tag t = parseRow(rec, connByName);
+                if (bindNode != null) {
+                    t.setHierarchyNode(bindNode);
+                }
                 parsed.add(t);
             } catch (Exception e) {
                 errors.add(new ImportRow(line, tag, e.getMessage()));
             }
         }
-
         Set<String> seen = new HashSet<>();
         for (Tag t : parsed) {
             if (!seen.add(t.getName())) {
                 errors.add(new ImportRow(0, t.getName(), "Дубликат имени внутри файла"));
             }
         }
-
         int created = 0, updated = 0;
         if (apply && !errors.isEmpty()) {
             return new ImportReport(parsed.size(), 0, 0, errors);
@@ -256,11 +278,11 @@ public class CsvTagService {
                 }
                 tagService.saveAll(chunk);
             }
-            log.info("CSV import: created={}, updated={}, replace={}", created, updated, replace);
+            log.info("CSV import: created={}, updated={}, replace={}, bindNode={}",
+                    created, updated, replace, bindNode != null ? bindNode.getId() : null);
         }
         return new ImportReport(parsed.size(), created, updated, errors);
     }
-
     private Tag parseRow(CSVRecord rec, Map<String, OpcDaConnection> connByName) {
         Tag t = new Tag();
         t.setName(require(rec, "tagName"));

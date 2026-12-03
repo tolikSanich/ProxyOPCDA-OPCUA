@@ -14,12 +14,16 @@ import com.vaadin.flow.component.combobox.ComboBox;
 import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.grid.GridVariant;
 import com.vaadin.flow.component.grid.contextmenu.GridContextMenu;
+import com.vaadin.flow.component.grid.contextmenu.GridMenuItem;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.component.html.Hr;
 import com.vaadin.flow.component.html.Span;
+import com.vaadin.flow.component.icon.Icon;
 import com.vaadin.flow.component.icon.VaadinIcon;
+import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.data.provider.ListDataProvider;
+import com.vaadin.flow.data.renderer.LitRenderer;
 import com.vaadin.flow.data.value.ValueChangeMode;
 
 import java.util.ArrayList;
@@ -125,6 +129,12 @@ public final class TagTablePanel extends Div {
     // ------------------------------------------------------------------
 
     private void buildFilters() {
+        // п.4.3: строка контекста («ZPKT · показано 81 из 81») ВЫШЕ панели инструментов
+        contextText.getElement().getClassList().add("opc-ctx");
+        contextText.getStyle().set("display", "block").set("width", "100%")
+                .set("padding", "3px 6px 0").set("flex", "none");
+        add(contextText);
+
         search.setPlaceholder("Тег / ItemID / описание…");
         search.setPrefixComponent(VaadinIcon.SEARCH.create());
         search.setClearButtonVisible(true);
@@ -158,9 +168,7 @@ public final class TagTablePanel extends Div {
         includeSub.setTooltipText("Показывать теги всех вложенных объектов");
         includeSub.getStyle().set("font-size", "11px").set("flex", "none");
 
-        contextText.getElement().getClassList().add("opc-ctx");
-        contextText.getStyle().set("min-width", "0").set("flex", "1 1 180px");
-
+        // п.4.2: синий плюс создания тега — первым в панели быстрого доступа
         Button add = UiKit.iconBtn(VaadinIcon.PLUS, "Создать тег", ButtonVariant.LUMO_PRIMARY);
         add.addClickListener(e -> actions.create());
         Button edit = UiKit.iconBtn(VaadinIcon.EDIT, "Редактировать выбранный тег");
@@ -170,8 +178,7 @@ public final class TagTablePanel extends Div {
                 actions.edit(t);
             }
         });
-        Button trend = UiKit.iconBtn(VaadinIcon.INFO, "Живой тренд выбранного тега");
-        trend.setTooltipText("Тренд из памяти процесса — без запроса к БД");
+        Button trend = UiKit.iconBtn(VaadinIcon.CHART_TIMELINE, "Тренд (live) выбранного тега");
         trend.addClickListener(e -> {
             Tag t = selected();
             if (t != null) {
@@ -179,21 +186,16 @@ public final class TagTablePanel extends Div {
             }
         });
 
-        Div row = new Div(contextText, add, edit, trend, search, qualityFilter,
+        Div row = new Div(add, edit, trend, search, qualityFilter,
                 serverFilter, typeFilter, problemsOnly, includeSub);
         row.getElement().getClassList().add("opc-filters");
-        row.getStyle()
-                .set("display", "flex")
-                .set("align-items", "center")
-                .set("gap", "5px")
-                .set("flex-wrap", "nowrap")
-                .set("overflow-x", "auto")
+        row.getStyle().set("display", "flex").set("align-items", "center").set("gap", "5px")
+                .set("flex-wrap", "nowrap").set("overflow-x", "auto")
                 .set("padding", "4px 6px")
                 .set("border-bottom", "1px solid var(--lumo-contrast-10pct)")
                 .set("flex", "none");
         add(row);
     }
-
     private void buildGrid() {
         grid.setSizeFull();
         grid.getStyle().set("min-height", "0").set("flex", "1 1 auto");
@@ -202,21 +204,53 @@ public final class TagTablePanel extends Div {
         grid.setSelectionMode(Grid.SelectionMode.SINGLE);
         grid.setColumnReorderingAllowed(true);
 
+        // п.2.7: каждая колонка тянется и сортируется кликом по заголовку
         grid.addColumn(Tag::getName).setHeader("Тег").setFlexGrow(2)
-                .setSortable(true).setResizable(true);
+                .setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparing(Tag::getName,
+                        Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
         grid.addColumn(TagRenderers.value(live)).setHeader("Значение · тренд")
-                .setWidth("206px").setFlexGrow(0);
+                .setWidth("206px").setFlexGrow(0).setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparingDouble(t -> {
+                    var st = live.state(t.getId());
+                    if (st == null) {
+                        return Double.NEGATIVE_INFINITY;
+                    }
+                    try {
+                        return Double.parseDouble(st.value().replace(',', '.'));
+                    } catch (Exception e) {
+                        return Double.NEGATIVE_INFINITY;
+                    }
+                }));
         grid.addColumn(TagRenderers.quality(live)).setHeader("Качество")
-                .setWidth("104px").setFlexGrow(0);
-        grid.addColumn(TagRenderers.marks(live)).setHeader("Метки")
-                .setWidth("92px").setFlexGrow(0);
+                .setWidth("104px").setFlexGrow(0).setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparingInt(t -> {
+                    var st = live.state(t.getId());
+                    return st == null ? TagLiveStateStore.RANK_NONE : st.rank();
+                }));
+        // п.2.3: цветные чипы SIM/DEF/ALARM/ARM + ❄ FROZEN
+        grid.addColumn(marksRenderer()).setHeader("Метки")
+                .setWidth("150px").setFlexGrow(0).setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparing(t -> {
+                    var st = live.state(t.getId());
+                    return (Boolean.TRUE.equals(t.getEnabled()) ? "" : "0")
+                            + (st == null ? "" : st.marks());
+                }));
         grid.addColumn(t -> TagRenderers.ts(live, t)).setHeader("Обновл.")
-                .setWidth("68px").setFlexGrow(0);
+                .setWidth("68px").setFlexGrow(0).setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparing(t -> {
+                    var st = live.state(t.getId());
+                    return st == null ? "" : st.ts();
+                }));
         grid.addColumn(pathResolver::apply).setHeader("Объект").setFlexGrow(1)
-                .setResizable(true).setVisible(false);
+                .setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparing(pathResolver::apply,
+                        Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)))
+                .setVisible(false);
 
         grid.setDataProvider(provider);
-        grid.setPartNameGenerator(t -> UiKit.rowPart(live, t));
+        // п.2.2: замороженная строка — синяя, приоритетнее alarm/error
+        grid.setPartNameGenerator(this::rowPart);
         grid.asSingleSelect().addValueChangeListener(e -> {
             if (selectionGuard) {
                 return;
@@ -231,33 +265,113 @@ public final class TagTablePanel extends Div {
             }
         });
 
+        // п.2.5: меню с иконками, порядок: просмотр/правка/создать/копия/удаление,
+        // затем тренд/история, затем разморозить/заморозить
         GridContextMenu<Tag> menu = grid.addContextMenu();
-        menu.addItem("Открыть карточку", e -> e.getItem().ifPresent(t -> {
+        menu.addItem(menuItem(VaadinIcon.EYE, "Просмотр"), e -> e.getItem().ifPresent(t -> {
             grid.select(t);
             onSelect.accept(t);
         }));
-        menu.addItem("Тренд (живой)", e -> e.getItem().ifPresent(actions::trend));
-        menu.addItem("История (БД)", e -> e.getItem().ifPresent(actions::history));
+        menu.addItem(menuItem(VaadinIcon.EDIT, "Редактировать"),
+                e -> e.getItem().ifPresent(actions::edit));
+        menu.addItem(menuItem(VaadinIcon.PLUS, "Создать"), e -> actions.create());
+        menu.addItem(menuItem(VaadinIcon.COPY, "Копировать"),
+                e -> e.getItem().ifPresent(actions::copy));
+        menu.addItem(menuItem(VaadinIcon.TRASH, "Удалить"),
+                e -> e.getItem().ifPresent(actions::delete));
         menu.addComponent(new Hr());
-        menu.addItem("Редактировать", e -> e.getItem().ifPresent(actions::edit));
-        menu.addItem("Копировать", e -> e.getItem().ifPresent(actions::copy));
-        menu.addItem("Удалить", e -> e.getItem().ifPresent(actions::delete));
+        menu.addItem(menuItem(VaadinIcon.CHART_TIMELINE, "Тренд (live)"),
+                e -> e.getItem().ifPresent(actions::trend));
+        menu.addItem(menuItem(VaadinIcon.CHART, "История (БД)"),
+                e -> e.getItem().ifPresent(actions::history));
         menu.addComponent(new Hr());
-        menu.addItem("Включить", e -> e.getItem().ifPresent(t -> actions.setEnabled(t, true)));
-        menu.addItem("Выключить", e -> e.getItem().ifPresent(t -> actions.setEnabled(t, false)));
-
+        GridMenuItem<Tag> unfreeze = menu.addItem(menuItem(VaadinIcon.CHECK_CIRCLE, "Разморозить"),
+                e -> e.getItem().ifPresent(t -> actions.setEnabled(t, true)));
+        GridMenuItem<Tag> freeze = menu.addItem(menuItem(VaadinIcon.FROWN_O, "Заморозить"),
+                e -> e.getItem().ifPresent(t -> actions.setEnabled(t, false)));
+//        menu.addItem(new Span()).setVisible(false);
+        // доступность пунктов заморозки зависит от текущего состояния строки
+        menu.addOpenedChangeListener(ev -> {
+            Tag t = grid.asSingleSelect().getValue();
+            boolean on = t != null && Boolean.TRUE.equals(t.getEnabled());
+            unfreeze.setEnabled(t != null && !on);
+            freeze.setEnabled(t != null && on);
+        });
         add(grid);
     }
+    /** п.2.3: цветные чипы меток. Lit-шаблон: видимость чипа управляется style-строкой. */
+    private LitRenderer<Tag> marksRenderer() {
+        return LitRenderer.<Tag>of("""
+        <span style="display:inline-flex;gap:3px;align-items:center">
+          <span style="${item.frozen}">❄</span>
+          <span style="${item.sim}">SIM</span>
+          <span style="${item.def}">DEF</span>
+          <span style="${item.alarm}">${item.alarmText}</span>
+        </span>""")
+                .withProperty("frozen", t -> Boolean.TRUE.equals(t.getEnabled())
+                        ? "display:none" : chip("#0d47a1", "#e3f2fd", "#90caf9"))
+                .withProperty("sim", t -> Boolean.TRUE.equals(t.getSimulated())
+                        ? chip("#6a1b9a", "#f3e5f5", "#ce93d8") : "display:none")
+                .withProperty("def", t -> Boolean.TRUE.equals(t.getUseDefaultValue())
+                        ? chip("#e65100", "#fff3e0", "#ffcc80") : "display:none")
+                .withProperty("alarm", t -> {
+                    var st = live.state(t.getId());
+                    if (st == null || st.alarmText() == null) {
+                        return "display:none";
+                    }
+                    return "норма".equals(st.alarmText())
+                            ? chip("#2e7d32", "#e8f5e9", "#a5d6a7")
+                            : chip("#b71c1c", "#ffebee", "#ef9a9a");
+                })
+                .withProperty("alarmText", t -> {
+                    var st = live.state(t.getId());
+                    if (st == null || st.alarmText() == null) {
+                        return "";
+                    }
+                    return "норма".equals(st.alarmText()) ? "ARM" : "ALARM " + st.alarmText();
+                });
+    }
 
+    private static String chip(String fg, String bg, String border) {
+        return "display:inline-block;padding:0 5px;border-radius:8px;"
+                + "font:700 9px/15px var(--lumo-font-family);white-space:nowrap;"
+                + "color:" + fg + ";background:" + bg + ";border:1px solid " + border;
+    }
+
+    /** п.2.2: замороженный тег подсвечивается синим независимо от качества/аларма. */
+    private String rowPart(Tag t) {
+        if (!Boolean.TRUE.equals(t.getEnabled())) {
+            return "row-frozen";
+        }
+        return UiKit.rowPart(live, t);
+    }
+
+    /** Пункт контекстного меню: иконка + подпись, единый стиль. */
+    private static HorizontalLayout menuItem(VaadinIcon icon, String label) {
+        Icon i = icon.create();
+        i.setSize("14px");
+        Span s = new Span(label);
+        HorizontalLayout h = new HorizontalLayout(i, s);
+        h.getElement().getClassList().add("opc-menu-item");
+        h.setPadding(false);
+        h.setSpacing(false);
+        h.setAlignItems(com.vaadin.flow.component.orderedlayout.FlexComponent.Alignment.CENTER);
+        return h;
+    }
     private void buildMoveRow() {
         moveTarget.setPlaceholder("Расположение");
         moveTarget.setClearButtonVisible(true);
         moveTarget.setItemLabelGenerator(MoveTarget::label);
         moveTarget.setEnabled(false);
         moveTarget.getStyle().set("flex", "1 1 auto").set("min-width", "0").set("width", "auto");
-        moveTarget.addValueChangeListener(e -> applyMove
-                .setEnabled(diffsFromSelection(e.getValue()) && actions.canEdit()));
-
+        // suppressMove: программная установка (syncMoveRow/setNodes) не должна
+        // включать «Применить» — только реальный выбор пользователя.
+        moveTarget.addValueChangeListener(e -> {
+            if (suppressMove) {
+                return;
+            }
+            applyMove.setEnabled(diffsFromSelection(e.getValue()) && actions.canEdit());
+        });
         applyMove.getElement().getStyle().set("font-size", "11px").set("height", "24px");
         applyMove.setEnabled(false);
         applyMove.addClickListener(e -> {
@@ -270,7 +384,6 @@ public final class TagTablePanel extends Div {
         });
         bulkMove.getElement().getStyle().set("font-size", "11px").set("height", "24px");
         bulkMove.addClickListener(e -> actions.bulkMove());
-
         Span hint = UiKit.micro("перемещение");
         moveRow.getElement().getClassList().add("opc-move-row");
         moveRow.getStyle()
@@ -285,7 +398,6 @@ public final class TagTablePanel extends Div {
         moveRow.setVisible(false);
         add(moveRow);
     }
-
     // ------------------------------------------------------------------
     // Данные
     // ------------------------------------------------------------------
@@ -407,21 +519,20 @@ public final class TagTablePanel extends Div {
         syncMoveRow(t);
     }
 
-    /** Скрыть/показать колонку «Объект» (нужна при выборе корня «Все объекты»). */
+    /** Скрыть/показать колонку «Объект». */
     public void showObjectColumn(boolean visible) {
+        // ФИКС: getHeaderPartName() всегда null (часть CSS, не текст заголовка).
+        // Сравниваем с текстом заголовка, заданным setHeader("Объект").
         grid.getColumns().stream()
-                //TODO:проверить фильтр равенство
-                .filter(c -> "Объект".equals(c.getHeaderPartName()))
+                .filter(c -> "Объект".equals(c.getHeaderText()))
                 .forEach(c -> c.setVisible(visible));
     }
-
     private void apply() {
         String f = search.getValue() == null ? "" : search.getValue().trim().toLowerCase();
         OpcDaConnection srv = serverFilter.getValue();
         DataType type = typeFilter.getValue();
         String q = qualityFilter.getValue();
         boolean problems = Boolean.TRUE.equals(problemsOnly.getValue());
-
         List<Tag> out = new ArrayList<>(scoped.size());
         for (Tag t : scoped) {
             if (!f.isEmpty() && !(contains(t.getName(), f) || contains(t.getSourceItemId(), f)
@@ -449,20 +560,20 @@ public final class TagTablePanel extends Div {
         }
         out.sort(Comparator.comparing(Tag::getId,
                 Comparator.nullsLast(Comparator.naturalOrder())));
-
         byId.clear();
         for (Tag t : out) {
             if (t.getId() != null) {
                 byId.put(t.getId(), t);
             }
         }
-        List<Tag> items = new ArrayList<>(provider.getItems());
-        items.clear();
-        items.addAll(out);
+        // ФИКС: мутируем backing-коллекцию провайдера, а не копию
+        provider.getItems().clear();
+        provider.getItems().addAll(out);
         provider.refreshAll();
         contextText.setText(contextLabel + " · показано " + out.size() + " из " + scoped.size());
         contextText.getElement().setAttribute("title", contextLabel);
     }
+
 
     private void syncMoveRow(Tag t) {
         if (t == null) {
@@ -486,8 +597,18 @@ public final class TagTablePanel extends Div {
             }
         }
         if (cur == null) {
+            // Узел удалён вне этого экрана: синтетический пункт ОБЯЗАН попасть
+            // в items — ComboBox.setValue с элементом вне data provider недопустим.
             cur = new MoveTarget(curId, curId == null ? "Непривязанные (unsigned)"
                     : "Объект #" + curId);
+            List<MoveTarget> ext = new ArrayList<>(targets);
+            ext.add(cur);
+            suppressMove = true;
+            try {
+                moveTarget.setItems(ext);
+            } finally {
+                suppressMove = false;
+            }
         }
         MoveTarget toSet = cur;
         suppressMove = true;
@@ -499,7 +620,17 @@ public final class TagTablePanel extends Div {
         moveTarget.setEnabled(actions.canEdit());
         applyMove.setEnabled(false);
     }
-
+    /**
+     * Пересобрать видимый набор, только если активен фильтр по состоянию
+     * (качество / «только проблемные»). Вызывается из pump-тика после diff-а:
+     * без фильтра строки обновляются точечно (refreshRows), с фильтром —
+     * обязаны войти/выйти из выборки.
+     */
+    public void revalidateIfStateFiltered() {
+        if (qualityFilter.getValue() != null || Boolean.TRUE.equals(problemsOnly.getValue())) {
+            apply();
+        }
+    }
     private boolean diffsFromSelection(MoveTarget chosen) {
         Tag t = selected();
         if (t == null) {

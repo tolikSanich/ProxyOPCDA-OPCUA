@@ -27,6 +27,11 @@ code.txt
 code.txt
 /sql/
 opdat.txt
-/data/
+data/
 /cfr-0.152.jar
 opc-da-ua-gateway-1.0.0-SNAPSHOT-exec.jar
+/.mvn/
+!/data/checkpoint.properties
+!/data/moquette_store.h2
+!/data/0.page
+!/data/.moquette_uuid

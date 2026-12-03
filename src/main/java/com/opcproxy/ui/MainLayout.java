@@ -1,5 +1,6 @@
 package com.opcproxy.ui;
 
+import com.opcproxy.ui.components.UserMenu;
 import com.opcproxy.ui.security.UiRoles;
 import com.opcproxy.ui.services.UserService;
 import com.opcproxy.ui.views.*;
@@ -54,6 +55,7 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         header.setWidthFull();
         header.addClassNames(LumoUtility.Padding.Vertical.NONE, LumoUtility.Padding.Horizontal.MEDIUM);
         addToNavbar(header);
+        addToNavbar(new UserMenu());
     }
 
     private void createDrawer() {
@@ -66,7 +68,6 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         nav.addItem(new SideNavItem("Иерархия", HierarchyView.class, VaadinIcon.SITEMAP.create()));
         nav.addItem(new SideNavItem("Тренды", TrendsView.class, VaadinIcon.CHART.create()));
         nav.addItem(new SideNavItem("Журнал алармов", AlarmJournalView.class, VaadinIcon.BELL.create()));
-        nav.addItem(new SideNavItem("Profile", ProfileView.class));
 
         // ADMIN + OPERATOR: экраны с мутациями (импорт CSV, управление брокером)
         if (UiRoles.canEdit()) {

@@ -13,14 +13,15 @@ import com.opcproxy.opcda.discovery.OpcDaDiscoveryService;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.SourceType;
-import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.persistence.repository.IntervalProfileRepository;
+import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
 import com.opcproxy.security.PasswordCipher;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.components.TagRenderers;
 import com.opcproxy.ui.components.TrendDialog;
 import com.opcproxy.ui.components.UiKit;
+import com.opcproxy.ui.components.ViewHeader;
 import com.opcproxy.ui.live.LiveUpdatePump;
 import com.opcproxy.ui.live.TagLiveStateStore;
 import com.opcproxy.ui.services.*;
@@ -36,18 +37,22 @@ import com.vaadin.flow.component.confirmdialog.ConfirmDialog;
 import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.grid.GridVariant;
 import com.vaadin.flow.component.grid.contextmenu.GridContextMenu;
+import com.vaadin.flow.component.grid.contextmenu.GridMenuItem;
 import com.vaadin.flow.component.html.Anchor;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.component.html.Hr;
 import com.vaadin.flow.component.html.Span;
+import com.vaadin.flow.component.icon.Icon;
 import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.component.notification.Notification;
 import com.vaadin.flow.component.notification.NotificationVariant;
+import com.vaadin.flow.component.orderedlayout.FlexComponent;
+import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
+import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.splitlayout.SplitLayout;
-import com.vaadin.flow.component.tabs.Tab;
-import com.vaadin.flow.component.tabs.Tabs;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.data.provider.ListDataProvider;
+import com.vaadin.flow.data.renderer.LitRenderer;
 import com.vaadin.flow.data.value.ValueChangeMode;
 import com.vaadin.flow.router.PageTitle;
 import com.vaadin.flow.router.Route;
@@ -55,14 +60,7 @@ import com.vaadin.flow.spring.security.VaadinAwareSecurityContextHolderStrategy;
 import jakarta.annotation.security.PermitAll;
 import lombok.extern.slf4j.Slf4j;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import java.util.*;
 
 /**
  * «Servers &amp; Tags»: мастер (подключения DA) — детайли (теги) — карточка.
@@ -91,7 +89,7 @@ import java.util.Set;
 @PageTitle("Servers & Tags")
 @Route(value = "masterdetail", layout = MainLayout.class)
 @PermitAll
-public class MasterDetailView extends Div {
+public class MasterDetailView extends VerticalLayout {
 
     private static final long PLANT_UNASSIGNED_ID = -1L;
 
@@ -125,6 +123,8 @@ public class MasterDetailView extends Div {
     private final Checkbox onlyGoodTags = new Checkbox("Только Good");
     private final ComboBox<com.opcproxy.ui.dto.HierarchyNodeDto> plantFilter = new ComboBox<>();
     private final Button clearFindBtn = new Button("Сбросить поиск");
+    /** п.3.6: в комбобоксе структуры показывать только объекты с привязанными тегами. */
+    private final Checkbox onlyWithTags = new Checkbox("Только с тегами");
 
     private final Span masterCaption = new Span();
     private final Span detailCaption = new Span();
@@ -228,23 +228,10 @@ public class MasterDetailView extends Div {
     // ==================================================================
 
     private Div buildBar() {
-        Span title = new Span("Servers & Tags");
-        title.getElement().getClassList().add("opc-bar__t");
-
-        Tab serversTab = new Tab("По серверам");
-        Tab plantTab = new Tab("По структуре завода");
-        Tabs tabs = new Tabs(serversTab, plantTab);
-        tabs.setSelectedTab(serversTab);
-        tabs.getElement().getClassList().add("opc-seg");
-        tabs.addSelectedChangeListener(e -> {
-            if (e.getSelectedTab() == plantTab) {
-                getUI().ifPresent(ui -> ui.navigate(PlantStructureView.class));
-            }
-        });
-
         masterCaption.getElement().getClassList().add("opc-bar__note");
-        Div bar = new Div(title, tabs, masterCaption);
-        bar.getElement().getClassList().add("opc-bar");
+        // Единая шапка: заголовок «Серверы и теги» + переключатель режима + счётчики
+        ViewHeader header = new ViewHeader(ViewHeader.Mode.SERVERS, masterCaption);
+        Div bar = new Div(header);
         bar.getStyle().set("flex", "none");
         return bar;
     }
@@ -256,8 +243,7 @@ public class MasterDetailView extends Div {
         serverFilter.setValueChangeMode(ValueChangeMode.LAZY);
         serverFilter.setValueChangeTimeout(180);
         serverFilter.addValueChangeListener(e -> refreshMaster());
-        serverFilter.getStyle().set("width", "220px").set("flex", "1 1 auto")
-                .set("min-width", "120px");
+        serverFilter.getStyle().set("width", "220px").set("flex", "1 1 auto").set("min-width", "120px");
 
         serverStatusFilter.setItems(ConnectionState.values());
         serverStatusFilter.setItemLabelGenerator(ConnectionState::name);
@@ -272,8 +258,7 @@ public class MasterDetailView extends Div {
         tagFilter.setValueChangeMode(ValueChangeMode.LAZY);
         tagFilter.setValueChangeTimeout(180);
         tagFilter.addValueChangeListener(e -> refreshDetail());
-        tagFilter.getStyle().set("width", "220px").set("flex", "1 1 auto")
-                .set("min-width", "120px");
+        tagFilter.getStyle().set("width", "220px").set("flex", "1 1 auto").set("min-width", "120px");
 
         onlyActiveServers.getStyle().set("font-size", "11px").set("flex", "none");
         onlyActiveServers.addValueChangeListener(e -> refreshMaster());
@@ -293,6 +278,12 @@ public class MasterDetailView extends Div {
             recomputePlantSubtree();
             refreshDetail();
         });
+
+        // п.3.6: фильтр «только с тегами» пересобирает список объектов
+        onlyWithTags.getStyle().set("font-size", "11px").set("flex", "none");
+        onlyWithTags.setTooltipText("В комбобоксе структуры — только объекты, "
+                + "в поддереве которых есть привязанные теги");
+        onlyWithTags.addValueChangeListener(e -> reloadPlantFilterItems());
         reloadPlantFilterItems();
 
         clearFindBtn.addThemeVariants(ButtonVariant.LUMO_TERTIARY_INLINE, ButtonVariant.LUMO_SMALL);
@@ -300,14 +291,13 @@ public class MasterDetailView extends Div {
         clearFindBtn.addClickListener(e -> applyFindFilter(null));
 
         Div row = new Div(serverFilter, serverStatusFilter, tagFilter, plantFilter,
-                onlyActiveServers, onlyGoodTags, clearFindBtn);
+                onlyActiveServers, onlyGoodTags, onlyWithTags, clearFindBtn);
         row.getElement().getClassList().add("opc-filters");
         row.getStyle().set("display", "flex").set("align-items", "center").set("gap", "5px")
                 .set("flex-wrap", "nowrap").set("overflow-x", "auto").set("padding", "4px 6px")
                 .set("border-bottom", "1px solid var(--lumo-contrast-10pct)").set("flex", "none");
         return row;
     }
-
     private SplitLayout buildSplit() {
         buildMasterGrid();
         buildDetailGrid();
@@ -512,27 +502,28 @@ public class MasterDetailView extends Div {
             refreshMaster();
         }));
     }
-
     private void buildDetailGrid() {
         detailGrid.setSizeFull();
         detailGrid.addThemeVariants(GridVariant.LUMO_COMPACT, GridVariant.LUMO_ROW_STRIPES);
         detailGrid.getElement().getClassList().add("opc-grid");
         detailGrid.setSelectionMode(Grid.SelectionMode.SINGLE);
         detailGrid.setColumnReorderingAllowed(true);
+
         detailGrid.addColumn(Tag::getName).setHeader("Тег").setFlexGrow(2)
                 .setSortable(true).setResizable(true);
         detailGrid.addColumn(this::connectionNameOf).setHeader("Сервер").setFlexGrow(1)
-                .setResizable(true);
+                .setSortable(true).setResizable(true);
         detailGrid.addColumn(t -> t.getSourceItemId() == null ? "—" : t.getSourceItemId())
-                .setHeader("ItemID").setFlexGrow(2).setResizable(true);
-        detailGrid.addColumn(TagRenderers.value(live))
-                .setHeader("Значение · тренд").setWidth("206px").setFlexGrow(0);
-        detailGrid.addColumn(TagRenderers.quality(live))
-                .setHeader("Качество").setWidth("104px").setFlexGrow(0);
-        detailGrid.addColumn(TagRenderers.marks(live))
-                .setHeader("Метки").setWidth("92px").setFlexGrow(0);
-        detailGrid.addColumn(t -> TagRenderers.ts(live, t))
-                .setHeader("Обновл.").setWidth("68px").setFlexGrow(0);
+                .setHeader("ItemID").setFlexGrow(2).setSortable(true).setResizable(true);
+        detailGrid.addColumn(TagRenderers.value(live)).setHeader("Значение · тренд")
+                .setWidth("206px").setFlexGrow(0).setResizable(true);
+        detailGrid.addColumn(TagRenderers.quality(live)).setHeader("Качество")
+                .setWidth("104px").setFlexGrow(0).setResizable(true);
+        detailGrid.addColumn(TagRenderers.marks(live)).setHeader("Метки")
+                .setWidth("120px").setFlexGrow(0).setResizable(true);
+        detailGrid.addColumn(t -> TagRenderers.ts(live, t)).setHeader("Обновл.")
+                .setWidth("68px").setFlexGrow(0).setResizable(true);
+
         detailGrid.setDataProvider(detailProvider);
         detailGrid.setPartNameGenerator(this::detailRowPart);
         detailGrid.asSingleSelect().addValueChangeListener(e -> {
@@ -546,22 +537,43 @@ public class MasterDetailView extends Div {
         });
 
         GridContextMenu<Tag> menu = detailGrid.addContextMenu();
-        menu.addItem("Открыть карточку", e -> e.getItem().ifPresent(t -> {
+        menu.addItem(menuItem(VaadinIcon.EYE, "Просмотр"), e -> e.getItem().ifPresent(t -> {
             detailGrid.select(t);
             card.render(t);
         }));
-        menu.addItem("Тренд (живой)", e -> e.getItem().ifPresent(this::openTrend));
-        menu.addItem("История (БД)", e -> e.getItem().ifPresent(this::openHistory));
+        menu.addItem(menuItem(VaadinIcon.EDIT, "Редактировать"),
+                e -> e.getItem().ifPresent(t -> editTag(t.getId())));
+        menu.addItem(menuItem(VaadinIcon.PLUS, "Создать"),
+                e -> openTagDialogForCreate(selectedServer));
+        menu.addItem(menuItem(VaadinIcon.COPY, "Копировать"),
+                e -> e.getItem().ifPresent(this::copyTagAction));
+        menu.addItem(menuItem(VaadinIcon.TRASH, "Удалить"),
+                e -> e.getItem().ifPresent(this::confirmDeleteTag));
         menu.addComponent(new Hr());
-        menu.addItem("Правка", e -> e.getItem().ifPresent(t -> editTag(t.getId())));
-        menu.addItem("Добавить тег…", e -> openTagDialogForCreate(selectedServer));
-        menu.addItem("Копировать тег…", e -> e.getItem().ifPresent(this::copyTagAction));
-        menu.addItem("Удалить", e -> e.getItem().ifPresent(this::confirmDeleteTag));
+        menu.addItem(menuItem(VaadinIcon.CHART_TIMELINE, "Тренд (live)"),
+                e -> e.getItem().ifPresent(this::openTrend));
+        menu.addItem(menuItem(VaadinIcon.CHART, "История (БД)"),
+                e -> e.getItem().ifPresent(this::openHistory));
         menu.addComponent(new Hr());
-        menu.addItem("Включить", e -> e.getItem().ifPresent(t -> toggleTag(t, true)));
-        menu.addItem("Выключить", e -> e.getItem().ifPresent(t -> toggleTag(t, false)));
+        GridMenuItem<Tag> unfreeze = menu.addItem(menuItem(VaadinIcon.CHECK_CIRCLE, "Разморозить"),
+                e -> e.getItem().ifPresent(t -> toggleTag(t, true)));
+        // SNOWFLAKE отсутствует в VaadinIcon 25 — используем PAUSE
+        GridMenuItem<Tag> freeze = menu.addItem(menuItem(VaadinIcon.PAUSE, "Заморозить"),
+                e -> e.getItem().ifPresent(t -> toggleTag(t, false)));
+        menu.addOpenedChangeListener(ev -> {
+            Tag t = detailGrid.asSingleSelect().getValue();
+            boolean on = t != null && Boolean.TRUE.equals(t.getEnabled());
+            unfreeze.setEnabled(t != null && !on);
+            freeze.setEnabled(t != null && on);
+        });
     }
 
+    /** п.2.7: единая настройка «тянется + сортируется» для колонки detail-таблицы. */
+    private static <T> Grid.Column<T> grid2Column(Grid.Column<T> c) {
+        c.setResizable(true);
+        c.setSortable(true);
+        return c;
+    }
     /** Пилюля статуса подключения: текст + цвет считаются из кэша, без рефлексии. */
     private com.vaadin.flow.data.renderer.LitRenderer<OpcDaConnection> renderStatus() {
         return com.vaadin.flow.data.renderer.LitRenderer
@@ -588,7 +600,7 @@ public class MasterDetailView extends Div {
                     }
                     return a[2] > 0 ? "var(--lumo-error-text-color)"
                             : a[1] == a[0] ? "var(--lumo-success-text-color)"
-                                    : "var(--lumo-warning-text-color)";
+                            : "var(--lumo-warning-text-color)";
                 });
     }
 
@@ -664,9 +676,62 @@ public class MasterDetailView extends Div {
     }
 
     private String detailRowPart(Tag t) {
+        // п.2.2: замороженный тег — синяя строка, приоритетнее alarm/error
+        if (!Boolean.TRUE.equals(t.getEnabled())) {
+            return "row-frozen";
+        }
         return UiKit.rowPart(live, t);
     }
 
+    /** п.2.3: цветные чипы SIM/DEF/ALARM/ARM и ❄ для замороженных. */
+    private LitRenderer<Tag> marksRenderer() {
+        return LitRenderer.<Tag>of("""
+        <span style="display:inline-flex;gap:3px;align-items:center">
+          <span style="${item.frozen}">❄</span>
+          <span style="${item.sim}">SIM</span>
+          <span style="${item.def}">DEF</span>
+          <span style="${item.alarm}">${item.alarmText}</span>
+        </span>""")
+                .withProperty("frozen", t -> Boolean.TRUE.equals(t.getEnabled())
+                        ? "display:none" : chip("#0d47a1", "#e3f2fd", "#90caf9"))
+                .withProperty("sim", t -> Boolean.TRUE.equals(t.getSimulated())
+                        ? chip("#6a1b9a", "#f3e5f5", "#ce93d8") : "display:none")
+                .withProperty("def", t -> Boolean.TRUE.equals(t.getUseDefaultValue())
+                        ? chip("#e65100", "#fff3e0", "#ffcc80") : "display:none")
+                .withProperty("alarm", t -> {
+                    var st = live.state(t.getId());
+                    if (st == null || st.alarmText() == null) {
+                        return "display:none";
+                    }
+                    return "норма".equals(st.alarmText())
+                            ? chip("#2e7d32", "#e8f5e9", "#a5d6a7")
+                            : chip("#b71c1c", "#ffebee", "#ef9a9a");
+                })
+                .withProperty("alarmText", t -> {
+                    var st = live.state(t.getId());
+                    if (st == null || st.alarmText() == null) {
+                        return "";
+                    }
+                    return "норма".equals(st.alarmText()) ? "ARM" : "ALARM " + st.alarmText();
+                });
+    }
+
+    private static String chip(String fg, String bg, String border) {
+        return "display:inline-block;padding:0 5px;border-radius:8px;"
+                + "font:700 9px/15px var(--lumo-font-family);white-space:nowrap;"
+                + "color:" + fg + ";background:" + bg + ";border:1px solid " + border;
+    }
+
+    private static HorizontalLayout menuItem(VaadinIcon icon, String label) {
+        Icon i = icon.create();
+        i.setSize("14px");
+        HorizontalLayout h = new HorizontalLayout(i, new Span(label));
+        h.getElement().getClassList().add("opc-menu-item");
+        h.setPadding(false);
+        h.setSpacing(false);
+        h.setAlignItems(FlexComponent.Alignment.CENTER);
+        return h;
+    }
     // ==================================================================
     // Данные
     // ==================================================================
@@ -676,7 +741,6 @@ public class MasterDetailView extends Div {
         tagSnapshot = tagService.findAll();
         live.refresh(tagSnapshot);
         recomputeConnCounters();
-
         boolean onlyActive = Boolean.TRUE.equals(onlyActiveServers.getValue());
         String f = serverFilter.getValue() == null ? "" : serverFilter.getValue().trim().toLowerCase();
         ConnectionState st = serverStatusFilter.getValue();
@@ -696,9 +760,11 @@ public class MasterDetailView extends Div {
         }
         filtered.sort(Comparator.comparing(OpcDaConnection::getId,
                 Comparator.nullsLast(Comparator.naturalOrder())));
-        List<OpcDaConnection> items = new ArrayList<>(masterProvider.getItems());
-        items.clear();
-        items.addAll(filtered);
+        // ФИКС: мутируем backing-коллекцию ПРОВАЙДЕРА, а не её копию.
+        // new ArrayList<>(getItems()) создавал копию — clear/addAll не попадали
+        // в провайдер: счётчики верные, грид пустой (симптом скриншота).
+        masterProvider.getItems().clear();
+        masterProvider.getItems().addAll(filtered);
         masterProvider.refreshAll();
         masterCaption.setText("подключений " + filtered.size() + " из " + serverSnapshot.size()
                 + " · тегов " + tagSnapshot.size());
@@ -708,7 +774,6 @@ public class MasterDetailView extends Div {
         }
         refreshDetail();
     }
-
     private void recomputeConnCounters() {
         Map<Long, int[]> next = new HashMap<>();
         for (Tag t : tagSnapshot) {
@@ -730,9 +795,9 @@ public class MasterDetailView extends Div {
 
     private void refreshDetail() {
         List<Tag> rows = visibleTags();
-        List<Tag> items =  new ArrayList<>(detailProvider.getItems());
-        items.clear();
-        items.addAll(rows);
+        // ФИКС: тот же дефект копии — наполняем провайдер напрямую.
+        detailProvider.getItems().clear();
+        detailProvider.getItems().addAll(rows);
         detailProvider.refreshAll();
         detailCaption.setText("теги " + rows.size() + " из " + tagSnapshot.size());
         if (rows.isEmpty()) {
@@ -795,11 +860,39 @@ public class MasterDetailView extends Div {
 
     private void reloadPlantFilterItems() {
         plantNodes = hierarchyService.findAllDtos();
+        // п.3.6: множество узлов, в поддереве которых есть хотя бы один тег
+        Set<Long> withTags = new java.util.HashSet<>();
+        Map<Long, Long> parentOf = new HashMap<>();
+        for (var d : plantNodes) {
+            if (d.parentId() != null) {
+                parentOf.put(d.id(), d.parentId());
+            }
+        }
+        boolean unassignedHasTags = false;
+        for (Tag t : tagSnapshot) {
+            Long nid = t.getHierarchyNode() != null ? t.getHierarchyNode().getId() : null;
+            if (nid == null) {
+                unassignedHasTags = true;
+                continue;
+            }
+            Long cur = nid;
+            int guard = 0;
+            while (cur != null && guard++ < 64 && withTags.add(cur)) {
+                cur = parentOf.get(cur);
+            }
+        }
+        boolean onlyTagged = Boolean.TRUE.equals(onlyWithTags.getValue());
         List<com.opcproxy.ui.dto.HierarchyNodeDto> items = new ArrayList<>();
-        items.add(new com.opcproxy.ui.dto.HierarchyNodeDto(PLANT_UNASSIGNED_ID, null,
-                "Непривязанные (unsigned)", "unsigned", "Теги без привязки к объекту",
-                null, 999, "Непривязанные (unsigned)", "unsigned"));
-        items.addAll(plantNodes);
+        if (!onlyTagged || unassignedHasTags) {
+            items.add(new com.opcproxy.ui.dto.HierarchyNodeDto(PLANT_UNASSIGNED_ID, null,
+                    "Непривязанные (unsigned)", "unsigned", "Теги без привязки к объекту",
+                    null, 999, "Непривязанные (unsigned)", "unsigned"));
+        }
+        for (var d : plantNodes) {
+            if (!onlyTagged || withTags.contains(d.id())) {
+                items.add(d);
+            }
+        }
         Long keep = plantFilter.getValue() != null ? plantFilter.getValue().id() : null;
         plantFilterSilent = true;
         try {
@@ -813,7 +906,6 @@ public class MasterDetailView extends Div {
         }
         recomputePlantSubtree();
     }
-
     /** Поддерево в памяти по parent-карте, с защитой от цикла. */
     private void recomputePlantSubtree() {
         com.opcproxy.ui.dto.HierarchyNodeDto sel = plantFilter.getValue();
@@ -938,7 +1030,7 @@ public class MasterDetailView extends Div {
     }
 
     private void setAllVisibleTags(boolean enabled) {
-        List<Long> ids = detailProvider.getItems().stream().map(Tag::getId).toList();
+        List<Long> ids = new ArrayList<>(detailProvider.getItems().stream().map(Tag::getId).toList());
         if (ids.isEmpty()) {
             return;
         }
@@ -1248,7 +1340,13 @@ public class MasterDetailView extends Div {
     @Override
     protected void onDetach(DetachEvent event) {
         if (pump != null) {
-            pump.stop();
+            try {
+                // Fix 3: исключение/блокировка в detach-фазе тихо обрывает
+                // навигацию (остаёмся на старом экране) — не даём ей уйти в роутер
+                pump.stop();
+            } catch (Exception e) {
+                log.warn("LiveUpdatePump.stop() failed в leave-фазе: {}", e.toString());
+            }
             pump = null;
         }
         if (tagConfigUnsubscribe != null) {

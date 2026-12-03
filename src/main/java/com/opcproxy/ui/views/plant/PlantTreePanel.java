@@ -10,7 +10,10 @@ import com.vaadin.flow.component.grid.contextmenu.GridContextMenu;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.component.html.Hr;
 import com.vaadin.flow.component.html.Span;
+import com.vaadin.flow.component.icon.Icon;
 import com.vaadin.flow.component.icon.VaadinIcon;
+import com.vaadin.flow.component.orderedlayout.FlexComponent;
+import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.component.treegrid.TreeGrid;
 import com.vaadin.flow.data.provider.hierarchy.TreeData;
@@ -83,12 +86,17 @@ public final class PlantTreePanel extends Div {
     /** Действия над узлом: экрану нужны HierarchyService и его диалоги. */
     public interface NodeActions {
         void addChild(Row row);
-
         void rename(Row row);
-
         void delete(Row row);
-
         void openEditor();
+        /** п.4.5: создание узла по образцу выбранного. */
+        void copy(Row row);
+        /** п.4.4: экспорт тегов поддерева в CSV. */
+        void exportCsv(Row row);
+        /** п.4.4: импорт CSV с привязкой к выбранному узлу. */
+        void importCsv(Row row);
+        /** п.4.4: автоимпорт с DA-сервера с привязкой к узлу. */
+        void autoImport(Row row);
     }
 
     /**
@@ -211,36 +219,27 @@ public final class PlantTreePanel extends Div {
         getElement().getClassList().add("opc-tree-panel");
         setWidthFull();
         getStyle().set("display", "flex").set("flex-direction", "column").set("min-height", "0");
-
         search.setPlaceholder("Поиск по структуре…");
         search.setPrefixComponent(VaadinIcon.SEARCH.create());
         search.setClearButtonVisible(true);
         search.setValueChangeMode(ValueChangeMode.LAZY);
         search.setValueChangeTimeout(180);
         search.addValueChangeListener(e -> rebuild());
-
         showCategories.setValue(true);
         showCategories.setTooltipText("Категории — логические группы сигналов");
         showCategories.addValueChangeListener(e -> rebuild());
-
         Button editor = UiKit.iconBtn(VaadinIcon.SITEMAP, "Редактор структуры предприятия");
         editor.addClickListener(e -> {
             if (actions != null) {
                 actions.openEditor();
             }
         });
-
         Div tools = new Div(search, showCategories, editor);
         tools.getElement().getClassList().add("opc-tree-tools");
-        tools.getStyle()
-                .set("display", "flex")
-                .set("align-items", "center")
-                .set("gap", "6px")
-                .set("padding", "5px 6px")
-                .set("flex", "none")
+        tools.getStyle().set("display", "flex").set("align-items", "center").set("gap", "6px")
+                .set("padding", "5px 6px").set("flex", "none")
                 .set("border-bottom", "1px solid var(--lumo-contrast-10pct)");
         search.getStyle().set("flex", "1 1 auto").set("min-width", "0");
-
         summary.getElement().getClassList().add("opc-micro");
         summary.getStyle().set("padding", "3px 8px 2px").set("flex", "none");
 
@@ -249,10 +248,25 @@ public final class PlantTreePanel extends Div {
         tree.setSizeFull();
         tree.getStyle().set("min-height", "0").set("flex", "1 1 auto");
         tree.setSelectionMode(TreeGrid.SelectionMode.SINGLE);
+        // п.4.6: подсказка при наведении — описание узла из иерархии
         tree.addHierarchyColumn(Row::name)
-                .setHeader("Объект").setFlexGrow(2).setResizable(true);
-        tree.addColumn(stateRenderer()).setHeader("Состояние")
-                .setWidth("158px").setFlexGrow(0);
+                .setHeader("Объект").setFlexGrow(2).setResizable(true)
+                .setTooltipGenerator(r -> r.dto() != null && r.dto().description() != null
+                        && !r.dto().description().isBlank()
+                        ? r.dto().description() : r.tip());
+        // п.4.1: четыре числовых параметра, полоска убрана
+        tree.addColumn(r -> r.total()).setHeader("Всего").setWidth("58px").setFlexGrow(0)
+                .setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparingInt(Row::total));
+        tree.addColumn(r -> r.good()).setHeader("Good").setWidth("58px").setFlexGrow(0)
+                .setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparingInt(Row::good));
+        tree.addColumn(r -> r.bad()).setHeader("Bad").setWidth("52px").setFlexGrow(0)
+                .setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparingInt(Row::bad));
+        tree.addColumn(r -> r.alarms()).setHeader("Алармы").setWidth("66px").setFlexGrow(0)
+                .setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparingInt(Row::alarms));
         tree.asSingleSelect().addValueChangeListener(e -> {
             if (suppressSelection) {
                 return;
@@ -266,11 +280,9 @@ public final class PlantTreePanel extends Div {
         });
         tree.setDataProvider(new TreeDataProvider<>(data));
         buildContextMenu();
-
         add(tools, summary, tree);
         rebuild();
     }
-
     // ------------------------------------------------------------------
     // API экрана
     // ------------------------------------------------------------------
@@ -503,30 +515,71 @@ public final class PlantTreePanel extends Div {
 
     private void buildContextMenu() {
         GridContextMenu<Row> menu = tree.addContextMenu();
-        menu.addItem("Новый дочерний объект", e -> e.getItem()
+        menu.addItem(nodeItem(VaadinIcon.PLUS, "Создать дочерний"), e -> e.getItem()
                 .ifPresent(r -> {
                     if (actions != null && !isVirtual(r)) {
                         actions.addChild(r);
                     }
                 }));
-        menu.addItem("Переименовать", e -> e.getItem()
+        menu.addItem(nodeItem(VaadinIcon.EDIT, "Редактировать"), e -> e.getItem()
                 .ifPresent(r -> {
                     if (actions != null && !isVirtual(r)) {
                         actions.rename(r);
                     }
                 }));
-        menu.addItem("Удалить объект", e -> e.getItem()
+        menu.addItem(nodeItem(VaadinIcon.COPY, "Копировать по образцу"), e -> e.getItem()
+                .ifPresent(r -> {
+                    if (actions != null && !isVirtual(r)) {
+                        actions.copy(r);
+                    }
+                }));
+        menu.addItem(nodeItem(VaadinIcon.TRASH, "Удалить"), e -> e.getItem()
                 .ifPresent(r -> {
                     if (actions != null && !isVirtual(r)) {
                         actions.delete(r);
                     }
                 }));
         menu.addComponent(new Hr());
-        menu.addItem("Показать все теги", e -> {
+        menu.addItem(nodeItem(VaadinIcon.DOWNLOAD, "Экспорт тегов в CSV"), e -> e.getItem()
+                .ifPresent(r -> {
+                    if (actions != null && !isVirtual(r)) {
+                        actions.exportCsv(r);
+                    }
+                }));
+        menu.addItem(nodeItem(VaadinIcon.UPLOAD, "Импорт тегов из CSV"), e -> e.getItem()
+                .ifPresent(r -> {
+                    if (actions != null && !isVirtual(r)) {
+                        actions.importCsv(r);
+                    }
+                }));
+        menu.addItem(nodeItem(VaadinIcon.MAGIC, "Автоимпорт с DA-сервера"), e -> e.getItem()
+                .ifPresent(r -> {
+                    if (actions != null && !isVirtual(r)) {
+                        actions.autoImport(r);
+                    }
+                }));
+        menu.addComponent(new Hr());
+        menu.addItem(nodeItem(VaadinIcon.SITEMAP, "Редактор структуры"), e -> {
+            if (actions != null) {
+                actions.openEditor();
+            }
+        });
+        menu.addItem(nodeItem(VaadinIcon.LAYOUT, "Показать все теги"), e -> {
             selection = Sel.all();
             select(Sel.all());
             onPick.accept(selection);
         });
+    }
+
+    private static HorizontalLayout nodeItem(VaadinIcon icon, String label) {
+        Icon i = icon.create();
+        i.setSize("14px");
+        HorizontalLayout h = new HorizontalLayout(i, new Span(label));
+        h.getElement().getClassList().add("opc-menu-item");
+        h.setPadding(false);
+        h.setSpacing(false);
+        h.setAlignItems(FlexComponent.Alignment.CENTER);
+        return h;
     }
 
     private static boolean isVirtual(Row r) {

@@ -84,6 +84,7 @@ public class ConnectionPoller implements Runnable {
 
             try {
                 if (!client.isConnected()) {
+                    log.debug("'{}': останов менеджером во время health-check (disable/rebind/реконнект)", name);
                     if (stopped) break;
                     failed = true;
                     break;

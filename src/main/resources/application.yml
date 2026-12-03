@@ -151,6 +151,7 @@ app:
     session-security: false
     notfound-recheck-ms: 300000      # B5: период речеки Bad_NotFound
     reconnect-check-interval-ms: 5000
+    socket-timeout-ms: 15000
       # S-5: item'ов на одну DCOM-группу подписки. Сотни item'ов в одной группе
       # подвешивают bind() (данные эксплуатации Utgard). Дефолт 100.
     # Системное свойство (-D), не yml-ключ: OpcDaClient — не Spring-бин

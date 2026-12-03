@@ -96,7 +96,8 @@ public final class JIComServer extends Stub
 
     private String remunknownIPID = null;
 
-    private final Object mutex = new Object ();
+    private final java.util.concurrent.locks.ReentrantLock mutex =
+            new java.util.concurrent.locks.ReentrantLock();
 
     private boolean timeoutModifiedfrom0 = false;
 
@@ -852,15 +853,10 @@ public final class JIComServer extends Stub
     IJIComObject getInterface ( final String iid, final String ipidOfTheTargetUnknown ) throws JIException
     {
         IJIComObject retval = null;
-        //this is still essentially serial, since all threads will have to wait for mutex before
-        //entering addToSession.
-        synchronized ( this.mutex )
+        mutex.lock();
+        try
         {
-            //now also set the Object ID for IRemUnknown call this will be the IPID of the returned JIRemActivation
             setObject ( this.remunknownIPID );
-            //setObject(ipid);
-
-            //JIRemUnknown reqUnknown = new JIRemUnknown(unknownIPID,iid,5);
             final JIRemUnknown reqUnknown = new JIRemUnknown ( ipidOfTheTargetUnknown, iid );
             try
             {
@@ -876,20 +872,14 @@ public final class JIComServer extends Stub
             }
             catch ( final JIRuntimeException e1 )
             {
-                //remoteActivation = null;
                 throw new JIException ( e1 );
             }
-
             retval = JIFrameworkHelper.instantiateComObject ( this.session, reqUnknown.getInterfacePointer () );
-            //increasing the reference count.
             retval.addRef ();
-            //for querying dispatch we can't send another call
             if ( !iid.equalsIgnoreCase ( "00020400-0000-0000-c000-000000000046" ) )
             {
                 boolean success = true;
                 ( (JIComObjectImpl)retval ).setIsDual ( true );
-                //now to check whether it supports IDispatch
-                //IDispatch 00020400-0000-0000-c000-000000000046
                 final JIRemUnknown dispatch = new JIRemUnknown ( retval.getIpid (), "00020400-0000-0000-c000-000000000046" );
                 try
                 {
@@ -905,21 +895,20 @@ public final class JIComServer extends Stub
                 }
                 catch ( final JIRuntimeException e1 )
                 {
-                    //will eat this exception here.
                     ( (JIComObjectImpl)retval ).setIsDual ( false );
                     success = false;
                 }
-
                 if ( success )
                 {
-                    //which means that IDispatch is supported
                     this.session.releaseRef ( dispatch.getInterfacePointer ().getIPID (), ( (JIStdObjRef)dispatch.getInterfacePointer ().getObjectReference ( JIInterfacePointer.OBJREF_STANDARD ) ).getPublicRefs () );
                 }
             }
         }
-
+        finally
+        {
+            mutex.unlock();
+        }
         return retval;
-
     }
 
     /**
@@ -935,23 +924,16 @@ public final class JIComServer extends Stub
             throw new IllegalStateException ( JISystem.getLocalizedMessage ( JIErrorCodes.JI_COMSTUB_WRONGCALLCREATEINSTANCE ) );
         }
         IJIComObject comObject = null;
-
-        //This method is still essentially serial, since all threads will have to stop at mutex and then
-        //go to addToSession after it (since there is no condition).
-        synchronized ( this.mutex )
+        mutex.lock();
+        try
         {
             if ( this.serverInstantiated )
             {
                 throw new JIException ( JIErrorCodes.JI_OBJECT_ALREADY_INSTANTIATED, (Throwable)null );
             }
-            //			JIStdObjRef objRef = (JIStdObjRef)(remoteActivation.getMInterfacePointer().getObjectReference(JIInterfacePointer.OBJREF_STANDARD));
-            //			comObject = getObject(objRef.getIpid(),IJIUnknown.IID);
             comObject = JIFrameworkHelper.instantiateComObject ( this.session, this.remoteActivation.getMInterfacePointer () );
             if ( this.remoteActivation.isDual )
             {
-                //IJIComObject comObject2 = getObject(remoteActivation.dispIpid,"00020400-0000-0000-c000-000000000046");
-                //this will get garbage collected and then removed.
-                //session.addToSession(comObject2,remoteActivation.dispOid);
                 this.session.releaseRef ( this.remoteActivation.dispIpid, this.remoteActivation.dispRefs );
                 this.remoteActivation.dispIpid = null;
                 ( (JIComObjectImpl)comObject ).setIsDual ( true );
@@ -960,11 +942,13 @@ public final class JIComServer extends Stub
             {
                 ( (JIComObjectImpl)comObject ).setIsDual ( false );
             }
-            //increasing the reference count.
             comObject.addRef ();
             this.serverInstantiated = true;
         }
-
+        finally
+        {
+            mutex.unlock();
+        }
         return comObject;
     }
 
@@ -983,25 +967,22 @@ public final class JIComServer extends Stub
         {
             throw new IllegalStateException ( JISystem.getLocalizedMessage ( JIErrorCodes.JI_COMSTUB_WRONGCALLGETINSTANCE ) );
         }
-
         IJIComObject comObject = null;
-        //This method is still essentially serial, since all threads will have to stop at mutex and then
-        //go to addToSession after it (since there is no condition).
-        synchronized ( this.mutex )
+        mutex.lock();
+        try
         {
             if ( this.serverInstantiated )
             {
                 throw new JIException ( JIErrorCodes.JI_OBJECT_ALREADY_INSTANTIATED, (Throwable)null );
             }
-
-            //			JIStdObjRef objRef = (JIStdObjRef)(interfacePtrCtor.getObjectReference(JIInterfacePointer.OBJREF_STANDARD));
-            //			comObject = getObject(objRef.getIpid(),interfacePtrCtor.getIID());
             comObject = JIFrameworkHelper.instantiateComObject ( this.session, this.interfacePtrCtor );
-            //increasing the reference count.
             comObject.addRef ();
             this.serverInstantiated = true;
         }
-
+        finally
+        {
+            mutex.unlock();
+        }
         return comObject;
     }
 
@@ -1050,42 +1031,35 @@ public final class JIComServer extends Stub
      */
     Object[] call ( final JICallBuilder obj, final String targetIID, final int socketTimeout ) throws JIException
     {
-        synchronized ( this.mutex )
+        mutex.lock();
+        try
         {
-
             if ( this.session.isSessionInDestroy () && !obj.fromDestroySession )
             {
                 throw new JIException ( JIErrorCodes.JI_SESSION_DESTROYED );
             }
-
             if ( socketTimeout != 0 )
             {
                 setSocketTimeOut ( socketTimeout );
             }
             else
-            //for cases where it was something earlier, but is now being set to 0.
             {
                 if ( this.timeoutModifiedfrom0 )
                 {
                     setSocketTimeOut ( socketTimeout );
                 }
             }
-
             try
             {
-
                 attach ();
                 if ( !getEndpoint ().getSyntax ().getUuid ().toString ().equalsIgnoreCase ( targetIID ) )
                 {
-                    //first send an AlterContext to the IID of the interface
                     getEndpoint ().getSyntax ().setUuid ( new rpc.core.UUID ( targetIID ) );
                     getEndpoint ().getSyntax ().setVersion ( 0, 0 );
                     ( (JIComEndpoint)getEndpoint () ).rebindEndPoint ();
                 }
-
                 setObject ( obj.getParentIpid () );
                 call ( Endpoint.IDEMPOTENT, obj );
-
             }
             catch ( final FaultException e )
             {
@@ -1099,10 +1073,12 @@ public final class JIComServer extends Stub
             {
                 throw new JIException ( e1 );
             }
-
             return obj.getResults ();
         }
-
+        finally
+        {
+            mutex.unlock();
+        }
     }
 
     /**
@@ -1117,14 +1093,13 @@ public final class JIComServer extends Stub
 
     void addRef_ReleaseRef ( final JICallBuilder obj ) throws JIException
     {
-        synchronized ( this.mutex )
+        mutex.lock();
+        try
         {
-
             if ( this.remunknownIPID == null )
             {
                 return;
             }
-            //now also set the Object ID for IRemUnknown call this will be the IPID of the returned JIRemActivation or IOxidResolver
             obj.setParentIpid ( this.remunknownIPID );
             obj.attachSession ( this.session );
             try
@@ -1135,7 +1110,10 @@ public final class JIComServer extends Stub
             {
                 throw new JIException ( e1 );
             }
-
+        }
+        finally
+        {
+            mutex.unlock();
         }
     }
 

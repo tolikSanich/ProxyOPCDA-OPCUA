@@ -2,6 +2,7 @@ package com.opcproxy.ui.views;
 
 import com.opcproxy.opcda.*;
 import com.opcproxy.opcda.async.OpcDaExecutorService;
+import com.opcproxy.persistence.entity.HierarchyNode;
 import com.opcproxy.persistence.entity.OpcDaConnection;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
@@ -41,7 +42,7 @@ public class AutoImportDialog extends Dialog {
 
     private static final int BATCH = 100;        // батчи сохранения (Q-18)
     private static final int TYPE_BATCH = 500;   // чанки пакетного чтения типов (S-7)
-
+    private final HierarchyNode bindNode;
     private final OpcDaConnectionManager connectionManager;
     private final OpcDaExecutorService executor;
     private final TagService tagService;
@@ -75,17 +76,26 @@ public class AutoImportDialog extends Dialog {
                             TagService tagService,
                             OpcDaConnection connection,
                             Runnable onDone) {
+        this(connectionManager, executor, tagService, connection, onDone, null);
+    }
+
+    public AutoImportDialog(OpcDaConnectionManager connectionManager,
+                            OpcDaExecutorService executor,
+                            TagService tagService,
+                            OpcDaConnection connection,
+                            Runnable onDone,
+                            HierarchyNode bindNode) {
         this.connectionManager = connectionManager;
         this.executor = executor;
         this.tagService = tagService;
         this.connection = connection;
         this.onDone = onDone;
-
-        setHeaderTitle("Выбор тегов: " + connection.getName());
+        this.bindNode = bindNode;
+        setHeaderTitle("Выбор тегов: " + connection.getName()
+                + (bindNode != null ? " → " + bindNode.getName() : ""));
         setWidth("1100px");
         setHeight("800px");
         setCloseOnOutsideClick(false);
-
         buildContent();
         startBrowse();
     }
@@ -384,6 +394,9 @@ public class AutoImportDialog extends Dialog {
                 t.setConnection(connection);
                 t.setSourceItemId(node.itemId());
                 t.setSourceType(SourceType.DA);
+                if (bindNode != null) {
+                    t.setHierarchyNode(bindNode);
+                }
                 Object sample = samples.get(node.itemId());
                 ItemMetadata meta = metadata.getOrDefault(node.itemId(), ItemMetadata.EMPTY);
                 DataType canonical = meta.canonicalVariantType() != null

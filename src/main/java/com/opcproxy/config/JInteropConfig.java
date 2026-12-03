@@ -2,34 +2,30 @@ package com.opcproxy.config;
 
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * Глобальная конфигурация старого JInterop/Utgard OPC DA-стека.
+ * Глобальная конфигурация j-Interop/Utgard.
  *
- * JInterop 2.1.8 получает часть параметров RPC/NTLM через
- * системные свойства JVM. Настройки должны быть применены
- * до первого создания OPC DA Server/JISession.
+ * <p>rpc.socketTimeout — системное свойство: Utgard Server.connect() читает его
+ * через Integer.getInteger и применяет к сессии (session.setGlobalSocketTimeout).
+ * Без него чтение на мёртвом сервере блокируется навсегда; с ним — отказ через
+ * N мс, который штатно обрабатывается карантином и reconnect.
  */
 @Slf4j
 @Configuration
 public class JInteropConfig {
-    /** Таймаут сокета j-Interop, мс. */
-    private static final String SOCKET_TIMEOUT_MS = "15000";
+
+    @Value("${app.opcda.socket-timeout-ms:15000}")
+    private int socketTimeoutMs;
 
     @PostConstruct
     public void configure() {
-        System.setProperty("rpc.socketTimeout", SOCKET_TIMEOUT_MS);
-
-        // ТЗ 5.0 §4 «Java-профили»: java.net.preferIPv4Stack=true.
-        // На Windows дефолт JDK практически не мешает; на Linux стек предпочитает
-        // IPv6-резолв, а DCOM/RPC-эндпоинты цели — IPv4: без флага первый же
-        // вызов к endpoint mapper может упасть «An internal error occurred.
-        // [0x8001FFFF]» (лог Linux-прогона 08.10 00:18:40).
+        System.setProperty("rpc.socketTimeout", String.valueOf(socketTimeoutMs));
         System.setProperty("java.net.preferIPv4Stack", "true");
-
         log.info("j-Interop configured: rpc.socketTimeout={} ms, preferIPv4Stack=true. "
                         + "NTLM signing/sealing is applied by patched JIComServer (session security).",
-                SOCKET_TIMEOUT_MS);
+                socketTimeoutMs);
     }
 }

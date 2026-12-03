@@ -1,24 +1,363 @@
-/* Add your styles here */
+/* ============================================================================
+   OPC DA → UA Proxy · тема шлюза
+   Индустриальная палитра: графит + сигнальный янтарь + аварийный красный +
+   кислотный зелёный + ледяной синий (заморозка). Токены — только --lumo-*.
+   ========================================================================== */
 
-/* ============================================================
-   Тема шлюза (ТЗ 5.0 §4: Lumo). Токены — ТОЛЬКО --lumo-*.
-   Aura-таблица стилей удалена из Application (смешение тем).
-   ============================================================ */
+html {
+    /* --- палитра проекта --- */
+    --opc-ink:        #101820;
+    --opc-ink-2:      #3d4c5a;
+    --opc-ink-3:      #6b7c8c;
+    --opc-bg:         #e9eef4;
+    --opc-surface:    #ffffff;
+    --opc-surface-2:  #f4f7fa;
+    --opc-line:       #d3dce6;
 
-/* Инженерный стиль: моноширинный грид (ТЗ 5.0 §5.9) */
-vaadin-grid {
-    font-family: var(--lumo-font-family-mono, monospace);
-    font-size: var(--lumo-font-size-s);
+    --opc-primary:    #0b6e99;   /* промышленный синий */
+    --opc-primary-2:  #0aa2c0;   /* циан-акцент */
+    --opc-good:       #16a34a;   /* кислотный зелёный */
+    --opc-warn:       #d97706;   /* сигнальный янтарь */
+    --opc-bad:        #dc2626;   /* чистый красный */
+    --opc-alarm:      #e11d48;   /* аварийная малина */
+    --opc-frozen:     #2563eb;   /* ледяной синий */
+    --opc-frozen-bg:  #e3f0ff;
+    --opc-sim:        #7c3aed;
+    --opc-def:        #ea580c;
+
+    /* --- маппинг в Lumo: компоненты наследуют палитру --- */
+    --lumo-base-color:            var(--opc-surface);
+    --lumo-body-text-color:       var(--opc-ink);
+    --lumo-secondary-text-color:  var(--opc-ink-2);
+    --lumo-tertiary-text-color:   var(--opc-ink-3);
+    --lumo-header-text-color:     var(--opc-ink);
+
+    --lumo-primary-color:         var(--opc-primary);
+    --lumo-primary-color-50pct:   color-mix(in srgb, var(--opc-primary) 50%, transparent);
+    --lumo-primary-color-10pct:   color-mix(in srgb, var(--opc-primary) 10%, transparent);
+    --lumo-primary-text-color:    var(--opc-primary);
+    --lumo-primary-contrast-color:#ffffff;
+
+    --lumo-error-color:           var(--opc-bad);
+    --lumo-error-color-50pct:     color-mix(in srgb, var(--opc-bad) 50%, transparent);
+    --lumo-error-color-10pct:     color-mix(in srgb, var(--opc-bad) 10%, transparent);
+    --lumo-error-text-color:      #a51212;
+
+    --lumo-success-color:         var(--opc-good);
+    --lumo-success-color-50pct:   color-mix(in srgb, var(--opc-good) 50%, transparent);
+    --lumo-success-color-10pct:   color-mix(in srgb, var(--opc-good) 10%, transparent);
+    --lumo-success-text-color:    #0f7a37;
+
+    --lumo-warning-color:         var(--opc-warn);
+    --lumo-warning-color-50pct:   color-mix(in srgb, var(--opc-warn) 50%, transparent);
+    --lumo-warning-color-10pct:   color-mix(in srgb, var(--opc-warn) 12%, transparent);
+    --lumo-warning-text-color:    #9a5b06;
+
+    --lumo-contrast-5pct:  color-mix(in srgb, var(--opc-ink) 5%, transparent);
+    --lumo-contrast-10pct: color-mix(in srgb, var(--opc-ink) 10%, transparent);
+    --lumo-contrast-20pct: color-mix(in srgb, var(--opc-ink) 20%, transparent);
+    --lumo-contrast-30pct: color-mix(in srgb, var(--opc-ink) 30%, transparent);
+
+    --lumo-border-radius-s: 4px;
+    --lumo-border-radius-m: 7px;
+    --lumo-border-radius-l: 11px;
+
+    --lumo-font-family-mono: ui-monospace, "Cascadia Mono", "JetBrains Mono",
+    Consolas, "SF Mono", monospace;
 }
 
-/* Качество (бейджи Dashboard/гридов) */
-.status-good      { color: var(--lumo-success-color); font-weight: bold; }
-.status-bad       { color: var(--lumo-error-color);   font-weight: bold; }
-.status-uncertain { color: var(--lumo-warning-color); font-weight: bold; }
+/* Инженерный стиль: моноширинный грид (ТЗ §5.9) */
+vaadin-grid {
+    font-family: var(--lumo-font-family-mono);
+    font-size: var(--lumo-font-size-s);
+    font-variant-numeric: tabular-nums;
+}
 
-/* Подсветка строк по part-генераторам (MasterDetailView.detailRowClass).
-   Part живёт на СТРОКЕ; варианты «row-*-cell» Grid не генерирует — удалены. */
-vaadin-grid::part(row-error)   { background-color: var(--lumo-error-color-10pct); }
-vaadin-grid::part(row-warning) { background-color: var(--lumo-warning-color-10pct); }
-vaadin-grid::part(row-success) { background-color: var(--lumo-success-color-10pct); }
+/* Legacy-бейджи Dashboard/гридов */
+.status-good      { color: var(--opc-good); font-weight: 700; }
+.status-bad       { color: var(--opc-bad);  font-weight: 700; }
+.status-uncertain { color: var(--opc-warn); font-weight: 700; }
 
+/* ============================================================================
+   Компактный экран тегов
+   ========================================================================== */
+.opc-view {
+    --opc-gap: 4px;
+    --opc-line-w: 1px solid var(--opc-line);
+    --lumo-size-xs: 18px;
+    --lumo-size-s:  22px;
+    --lumo-size-m:  28px;
+    --lumo-size-l:  32px;
+    --lumo-font-size-xs: 11px;
+    --lumo-font-size-s:  12px;
+    --lumo-font-size-m:  13px;
+    --lumo-space-xs: 3px;
+    --lumo-space-s:  6px;
+    --lumo-space-m: 10px;
+    background:
+            radial-gradient(1200px 420px at 12% -8%,
+            color-mix(in srgb, var(--opc-primary-2) 9%, transparent), transparent 60%),
+            radial-gradient(900px 380px at 92% 0%,
+            color-mix(in srgb, var(--opc-warn) 7%, transparent), transparent 62%),
+            var(--opc-bg);
+    font-size: var(--lumo-font-size-s);
+    color: var(--opc-ink);
+}
+
+/* --- шапка --- */
+.opc-bar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 5px 9px; flex: none;
+    border-bottom: var(--opc-line-w);
+    background: linear-gradient(180deg,
+    var(--opc-surface) 0%,
+    color-mix(in srgb, var(--opc-primary) 5%, var(--opc-surface-2)) 100%);
+    box-shadow: 0 1px 0 rgba(16, 24, 32, .04);
+}
+.opc-bar__t {
+    font-size: 14px; font-weight: 700; letter-spacing: -.015em;
+    white-space: nowrap; color: var(--opc-ink);
+}
+.opc-bar__note, .opc-micro {
+    font-size: 10px; letter-spacing: .05em; text-transform: uppercase;
+    color: var(--opc-ink-3); white-space: nowrap;
+}
+.opc-bar__counters {
+    font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
+    color: var(--opc-primary);
+}
+.opc-ctx {
+    font-size: 11px; font-weight: 700; color: var(--opc-ink-2);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* --- сегмент-переключатель режимов --- */
+.opc-seg { --lumo-button-size: 22px; padding: 0; }
+.opc-seg::part(tablist) {
+    gap: 2px; padding: 2px; border-radius: 999px;
+    background: color-mix(in srgb, var(--opc-ink) 8%, transparent);
+}
+.opc-seg::part(tab) {
+    padding: 0 11px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; color: var(--opc-ink-2);
+    transition: background .16s ease, color .16s ease;
+}
+.opc-seg [part~="tab"]:hover { color: var(--opc-primary); }
+.opc-seg [part~="tab"][selected] {
+    background: linear-gradient(180deg, var(--opc-surface), var(--opc-surface-2));
+    color: var(--opc-primary);
+    box-shadow: 0 1px 2px rgba(16, 24, 32, .16);
+}
+
+/* --- панели-карточки --- */
+.opc-pane {
+    display: flex; flex-direction: column;
+    min-width: 0; min-height: 0; height: 100%;
+    background: var(--opc-surface);
+    border: var(--opc-line-w); border-radius: 9px; overflow: hidden;
+    box-shadow: 0 1px 2px rgba(16, 24, 32, .06), 0 6px 18px -14px rgba(16, 24, 32, .5);
+}
+.opc-pane--tree  { border-top: 2px solid var(--opc-primary); }
+.opc-pane--table { border-top: 2px solid var(--opc-primary-2); }
+.opc-pane--card  { border-top: 2px solid var(--opc-warn); }
+
+/* --- ряды фильтров: без видимого скроллбара, но прокручиваемые --- */
+.opc-filters, .opc-toolbar, .opc-tree-tools { scrollbar-width: none; }
+.opc-filters::-webkit-scrollbar,
+.opc-toolbar::-webkit-scrollbar,
+.opc-tree-tools::-webkit-scrollbar { height: 0; }
+.opc-filters > *, .opc-toolbar > * { flex: none; }
+
+/* ============================================================================
+   Таблицы
+   ========================================================================== */
+vaadin-grid.opc-grid {
+    --vaadin-grid-cell-padding: 0 8px;
+    --lumo-grid-border-color: var(--opc-line);
+    font-size: var(--lumo-font-size-s);
+    border: 0;
+}
+vaadin-grid.opc-grid::part(header-cell) {
+    padding: 0 8px; height: 26px;
+    font-family: var(--lumo-font-family);
+    font-size: 10px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase;
+    color: var(--opc-ink-3);
+    background: linear-gradient(180deg, var(--opc-surface-2),
+    color-mix(in srgb, var(--opc-primary) 4%, var(--opc-surface-2)));
+    border-bottom: var(--opc-line-w);
+}
+vaadin-grid.opc-grid::part(body-cell) {
+    height: 25px;
+    border-bottom: 1px solid color-mix(in srgb, var(--opc-ink) 5%, transparent);
+}
+vaadin-grid.opc-grid vaadin-grid-cell-content { padding: 0 8px; }
+vaadin-grid.opc-grid::part(row):hover {
+    background: color-mix(in srgb, var(--opc-primary) 7%, transparent);
+}
+vaadin-grid.opc-grid::part(selected-row) {
+    background: color-mix(in srgb, var(--opc-primary) 13%, transparent);
+    box-shadow: inset 3px 0 0 var(--opc-primary);
+}
+
+/* --- состояния строк (part живёт на СТРОКЕ) --- */
+vaadin-grid::part(row-error) {
+    background: color-mix(in srgb, var(--opc-bad) 9%, transparent);
+    box-shadow: inset 3px 0 0 var(--opc-bad);
+}
+vaadin-grid::part(row-warning) {
+    background: color-mix(in srgb, var(--opc-warn) 12%, transparent);
+    box-shadow: inset 3px 0 0 var(--opc-warn);
+}
+vaadin-grid::part(row-off) { opacity: .55; }
+vaadin-grid::part(row-alarm) {
+    background: color-mix(in srgb, var(--opc-alarm) 16%, transparent);
+    box-shadow: inset 3px 0 0 var(--opc-alarm);
+    animation: opc-alarm 2.4s ease-in-out infinite;
+}
+/* Замороженный тег: ледяная строка с «изморозью», приоритетнее alarm/error */
+vaadin-grid::part(row-frozen) {
+    background:
+            repeating-linear-gradient(135deg,
+            color-mix(in srgb, var(--opc-frozen) 7%, transparent) 0 6px,
+            transparent 6px 12px),
+            var(--opc-frozen-bg);
+    box-shadow: inset 3px 0 0 var(--opc-frozen);
+    color: color-mix(in srgb, var(--opc-frozen) 65%, var(--opc-ink));
+}
+vaadin-grid::part(row-frozen):hover {
+    background:
+            repeating-linear-gradient(135deg,
+            color-mix(in srgb, var(--opc-frozen) 11%, transparent) 0 6px,
+            transparent 6px 12px),
+            color-mix(in srgb, var(--opc-frozen) 16%, var(--opc-surface));
+}
+@keyframes opc-alarm {
+    0%, 100% { background: color-mix(in srgb, var(--opc-alarm) 17%, transparent); }
+    50%      { background: color-mix(in srgb, var(--opc-alarm) 8%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+    vaadin-grid::part(row-alarm) { animation: none; }
+    .opc-seg::part(tab) { transition: none; }
+}
+
+/* --- дерево --- */
+.opc-tree-panel vaadin-grid::part(body-cell) { height: 23px; }
+.opc-tree-panel vaadin-grid::part(toggle-button) { color: var(--opc-primary); }
+.opc-tree-num { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 11px; }
+
+/* ============================================================================
+   Карточка тега
+   ========================================================================== */
+.opc-card__t {
+    display: block; font-size: 13px; font-weight: 800; letter-spacing: -.01em;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.opc-card__p {
+    display: block; font-size: 10px; color: var(--opc-ink-3);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.opc-card__v {
+    font-family: var(--lumo-font-family-mono);
+    font-size: 20px; font-weight: 700; line-height: 1.1; letter-spacing: -.02em;
+    font-variant-numeric: tabular-nums; color: var(--opc-ink);
+}
+.opc-card__ts, .opc-card__alarm {
+    font-size: 10px; font-weight: 700; color: var(--opc-ink-3);
+    font-variant-numeric: tabular-nums;
+}
+.opc-card__alarm { color: var(--opc-alarm); }
+.opc-card__hint {
+    display: block; padding: 10px 2px;
+    font-size: 12px; line-height: 1.5; color: var(--opc-ink-2);
+}
+.opc-pill {
+    display: inline-block; padding: 0 7px; border-radius: 999px;
+    font-family: var(--lumo-font-family);
+    font-size: 10px; font-weight: 800; line-height: 17px; white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+.opc-card--frozen {
+    border-color: var(--opc-frozen);
+    background: linear-gradient(180deg,
+    var(--opc-frozen-bg), var(--opc-surface) 42%);
+}
+.opc-card__frozen {
+    display: inline-block; padding: 0 8px; border-radius: 999px;
+    font-size: 10px; font-weight: 800; line-height: 17px;
+    color: #0b3ea8; background: var(--opc-frozen-bg);
+    border: 1px solid color-mix(in srgb, var(--opc-frozen) 45%, transparent);
+}
+
+.opc-sec { border-bottom: 1px solid color-mix(in srgb, var(--opc-ink) 6%, transparent); }
+.opc-sec::part(content) { padding: 2px 0 6px; border-top: 0; }
+.opc-sec__t {
+    font-size: 10px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase;
+    color: var(--opc-ink-3);
+}
+.opc-kv__k {
+    font-size: 10px; color: var(--opc-ink-3);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.opc-kv__v { font-size: 11px; font-weight: 600; color: var(--opc-ink); overflow-wrap: anywhere; }
+.opc-kv__v--mono {
+    font-family: var(--lumo-font-family-mono);
+    font-size: 10.5px; font-variant-numeric: tabular-nums; color: var(--opc-primary);
+}
+
+/* --- строка перемещения --- */
+.opc-move-row {
+    font-size: 11px;
+    background: linear-gradient(180deg,
+    color-mix(in srgb, var(--opc-primary) 5%, var(--opc-surface-2)),
+    var(--opc-surface-2));
+    border-top: var(--opc-line-w);
+}
+.opc-move-row vaadin-combo-box { --lumo-font-size-s: 11px; }
+
+/* --- контекстное меню с иконками --- */
+.opc-menu-item { display: inline-flex; align-items: center; gap: 8px; }
+.opc-menu-item vaadin-icon { width: 14px; height: 14px; color: var(--opc-primary); }
+
+/* ============================================================================
+   Скроллбары в палитре проекта (везде, где есть прокрутка)
+   ========================================================================== */
+.opc-view, .opc-pane, .opc-card, vaadin-grid, vaadin-scroller,
+vaadin-dialog-overlay [part="content"], vaadin-text-area {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--opc-primary) 55%, transparent)
+    color-mix(in srgb, var(--opc-ink) 6%, transparent);
+}
+.opc-view *::-webkit-scrollbar,
+vaadin-grid::-webkit-scrollbar,
+vaadin-scroller::-webkit-scrollbar,
+vaadin-dialog-overlay [part="content"]::-webkit-scrollbar {
+    width: 10px; height: 10px;
+}
+.opc-view *::-webkit-scrollbar-track,
+vaadin-grid::-webkit-scrollbar-track,
+vaadin-scroller::-webkit-scrollbar-track,
+vaadin-dialog-overlay [part="content"]::-webkit-scrollbar-track {
+    background: color-mix(in srgb, var(--opc-ink) 6%, transparent);
+    border-radius: 999px;
+}
+.opc-view *::-webkit-scrollbar-thumb,
+vaadin-grid::-webkit-scrollbar-thumb,
+vaadin-scroller::-webkit-scrollbar-thumb,
+vaadin-dialog-overlay [part="content"]::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+    background-image: linear-gradient(180deg, var(--opc-primary-2), var(--opc-primary));
+}
+.opc-view *::-webkit-scrollbar-thumb:hover,
+vaadin-grid::-webkit-scrollbar-thumb:hover,
+vaadin-scroller::-webkit-scrollbar-thumb:hover {
+    background-image: linear-gradient(180deg, var(--opc-warn), var(--opc-def));
+}
+.opc-view *::-webkit-scrollbar-corner { background: transparent; }
+
+vaadin-split-layout::part(splitter) { flex-basis: 5px; }
+vaadin-split-layout::part(handle) {
+    background: color-mix(in srgb, var(--opc-primary) 45%, transparent);
+    border-radius: 999px;
+}

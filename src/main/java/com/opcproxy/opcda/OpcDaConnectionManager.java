@@ -28,6 +28,7 @@ import java.lang.reflect.Method;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Slf4j
 @Component
@@ -36,7 +37,6 @@ public class OpcDaConnectionManager {
     private static final long RETRY_BASE_MS = 5_000;
     private static final long RETRY_MAX_MS = 60_000;
     private static final long BROWSE_CACHE_TTL_MS = 60_000;
-
     @Value("${app.opcda.browse-path-separators:.,/,\\}")
     private List<String> browsePathSeparators;
     @Value("${app.opcda.browse-cache-ttl-ms:60000}")
@@ -58,7 +58,7 @@ public class OpcDaConnectionManager {
     private final TagRegistry tagRegistry;
     private final ConnectionCredentialsResolver credentialsResolver;
     private final ApplicationEventPublisher eventPublisher;
-
+    /** Фикс 2: реконнекты «в полёте» — защита от шторма повторных диспатчей каждым тиком. */
     private final Set<Long> reconnectInFlight = ConcurrentHashMap.newKeySet();
     private final Map<Long, OpcDaClient> clients = new ConcurrentHashMap<>();
     private final Map<Long, ConnectionPoller> pollers = new ConcurrentHashMap<>();
@@ -136,13 +136,14 @@ public class OpcDaConnectionManager {
     @Scheduled(fixedDelayString = "${app.opcda.notfound-recheck-ms:300000}")
     public void recheckNotFoundTags() {
         clients.forEach((id, client) -> {
-            if (client.isConnected() && client.hasNotFoundItems()) {
+            if (client.isConnected()
+                    && (client.hasNotFoundItems() || client.hasQuarantinedItems())) {
+                client.clearQuarantine();
                 stopPoller(id);
                 startPoller(id, client);
             }
         });
     }
-
     public boolean tryConnect(OpcDaConnection connection) {
         if (isVaadinUiThread()) {
             throw new IllegalStateException(
@@ -150,32 +151,26 @@ public class OpcDaConnectionManager {
                             + "ConnectionConfigChangedEvent -> ConnectionLifecycleService.");
         }
         Long id = connection.getId();
-
-        // Pre-lock check (быстрая отсечка)
         if (forceDisconnected.contains(id)) {
             log.debug("tryConnect cancelled for {}: forceDisconnected active (pre-lock)", id);
             return false;
         }
-
-        synchronized (lockFor(id)) {
-            // ★ ФИКС-1: re-check inside lock — закрывает гонку "force после проверки"
+        ReentrantLock l = lockFor(id);
+        l.lock();
+        try {
             if (forceDisconnected.contains(id)) {
                 log.debug("tryConnect cancelled for {}: forceDisconnected became active (post-lock)", id);
                 return false;
             }
-
             if (!clients.containsKey(id) && clients.size() >= maxConnections()) {
                 scheduleRetry(id);
                 return false;
             }
-
             OpcDaClient client = null;
             try {
                 client = new OpcDaClient(connection, tagRegistry, credentialsResolver, eventPublisher);
                 client.setBrowsePathSeparators(browsePathSeparators);
                 client.connect();
-
-                // ★ ФИКС-2: force-disconnect мог сработать ПОКА шёл connect() (15 сек)
                 if (forceDisconnected.contains(id)) {
                     log.info("tryConnect for '{}' completed but force-disconnect happened during connect — aborting",
                             connection.getName());
@@ -183,24 +178,20 @@ public class OpcDaConnectionManager {
                     markTagsLost(id, "Bad_DisconnectedByUser");
                     return false;
                 }
-
                 clients.put(id, client);
                 clearBackoff(id);
                 startPoller(id, client);
                 markBindingVerified(id);
                 return true;
-
             } catch (Exception e) {
-                // ★ ФИКС-3: НЕ планируем ретрай и НЕ затираем качество, если forced
-                if (isPermanentError(e) && forceDisconnected.contains(id) == false) {
+                if (isPermanentError(e) && !forceDisconnected.contains(id)) {
                     log.error("'{}' permanently failed ({}). Marked as failed, retries stopped until manual intervention. "
                                     + "Fix DB connection or set enabled=false to stop retries altogether.",
                             connection.getName(), e.getMessage());
-                    forceDisconnected.add(id);   // ← блокируем ретраи до вмешательства
+                    forceDisconnected.add(id);
                     markTagsLost(id, "Bad_Configuration");
                     return false;
                 }
-
                 scheduleRetry(id);
                 if (connectionRepository.findById(id)
                         .map(c -> !tagRepository.findActiveDaByConnection(id, SourceType.DA).isEmpty())
@@ -210,8 +201,11 @@ public class OpcDaConnectionManager {
                 publishFailedOnce(id, connection.getName());
                 return false;
             }
+        } finally {
+            l.unlock();
         }
     }
+
     private static boolean isPermanentError(Throwable e) {
         String msg = String.valueOf(e.getMessage());
         return msg.contains("0x80070005")
@@ -222,28 +216,23 @@ public class OpcDaConnectionManager {
     }
     public void toggleForceDisconnect(Long connectionId) {
         boolean forcedNow = !forceDisconnected.contains(connectionId);
-
-        // ★ ФИКС-7: флаг ставим/снимаем СРАЗУ, не дожидаясь lock.
-        // tryConnect/attemptReconnect увидят его в post-lock check.
         if (forcedNow) {
             forceDisconnected.add(connectionId);
         } else {
             forceDisconnected.remove(connectionId);
         }
-
         Thread.ofVirtual().name("force-disconnect-" + connectionId).start(() -> {
-            synchronized (lockFor(connectionId)) {
+            ReentrantLock l = lockFor(connectionId);
+            l.lock();
+            try {
                 if (!forcedNow) {
-                    // un-force: освобождаем путь для реконнекта
                     try { Thread.sleep(500); } catch (InterruptedException ignored) {}
                     dispatchReconnect(connectionId);
                 } else {
-                    // force: чистим всё
                     reconnectInFlight.remove(connectionId);
                     clearBackoff(connectionId);
                     stopPoller(connectionId);
                     markTagsLost(connectionId, "Bad_DisconnectedByUser");
-
                     OpcDaClient client = clients.remove(connectionId);
                     if (client != null) {
                         try { client.fastDisconnect(); }
@@ -252,6 +241,8 @@ public class OpcDaConnectionManager {
                         }
                     }
                 }
+            } finally {
+                l.unlock();
             }
         });
     }
@@ -303,26 +294,30 @@ public class OpcDaConnectionManager {
     }
 
     public void disconnect(Long connectionId) {
-        synchronized (lockFor(connectionId)) {
+        ReentrantLock l = lockFor(connectionId);
+        l.lock();
+        try {
             stopPoller(connectionId);
             OpcDaClient client = clients.remove(connectionId);
             if (client != null) {
-                // Fast — миллисекунды; сетевой cleanup идёт в фоне
                 client.fastDisconnect();
                 clearBackoff(connectionId);
                 invalidateBrowseCache(connectionId);
             }
+        } finally {
+            l.unlock();
         }
     }
 
     public void reconnect(Long connectionId) {
-        synchronized (lockFor(connectionId)) {
+        ReentrantLock l = lockFor(connectionId);
+        l.lock();
+        try {
             OpcDaClient client = clients.get(connectionId);
             if (client == null) return;
             invalidateBrowseCache(connectionId);
             stopPoller(connectionId);
-            client.fastDisconnect();   // ← не блокирует UI/менеджер
-            // connect в фоне, чтобы не держать lockFor на DCOM-таймаут
+            client.fastDisconnect();
             Thread.ofVirtual().name("opcda-reconnect-" + connectionId).start(() -> {
                 try {
                     OpcDaClient fresh = new OpcDaClient(
@@ -330,10 +325,14 @@ public class OpcDaConnectionManager {
                             credentialsResolver, eventPublisher);
                     fresh.setBrowsePathSeparators(browsePathSeparators);
                     fresh.connect();
-                    synchronized (lockFor(connectionId)) {
+                    ReentrantLock inner = lockFor(connectionId);
+                    inner.lock();
+                    try {
                         clients.put(connectionId, fresh);
                         clearBackoff(connectionId);
                         startPoller(connectionId, fresh);
+                    } finally {
+                        inner.unlock();
                     }
                 } catch (Exception e) {
                     scheduleRetry(connectionId);
@@ -341,8 +340,11 @@ public class OpcDaConnectionManager {
                     publishFailedOnce(connectionId, client.getConnectionConfig().getName());
                 }
             });
+        } finally {
+            l.unlock();
         }
     }
+
 
     public void invalidateBrowseCache(Long connectionId) {
         browseCache.remove(connectionId);
@@ -358,11 +360,11 @@ public class OpcDaConnectionManager {
         }
         CompletableFuture<List<BrowseNodeDto>> inFlight = browseInFlight.get(connectionId);
         if (inFlight != null) return inFlight;
-
-        synchronized (lockFor(connectionId)) {
+        ReentrantLock l = lockFor(connectionId);
+        l.lock();
+        try {
             inFlight = browseInFlight.get(connectionId);
             if (inFlight != null) return inFlight;
-
             OpcDaClient client = clients.get(connectionId);
             if (client == null || !client.isConnected()) {
                 throw new IllegalStateException("Сервер не готов. Статус: " + getReportedState(connectionId));
@@ -379,6 +381,8 @@ public class OpcDaConnectionManager {
                 finally { browseInFlight.remove(connectionId, future); }
             });
             return future;
+        } finally {
+            l.unlock();
         }
     }
 
@@ -393,51 +397,71 @@ public class OpcDaConnectionManager {
     public Optional<OpcDaClient> getClient(Long connectionId) { return Optional.ofNullable(clients.get(connectionId)); }
     public Map<Long, OpcDaClient> getAllClients() { return Map.copyOf(clients); }
 
+    /**
+     * Фоновая страховка реконнекта (поллеры сами держат подписки).
+     *
+     * Фикс 2 (прогон 30.09 01:57): РАНЬШЕ попытки шли ПОСЛЕДОВАТЕЛЬНО в scheduling-потоке:
+     * один мёртвый хост = до 20 с (OS TCP connect timeout), 6 хостов = ~2 мин на проход,
+     * и все стояли в очереди (замер: InSAT ждал 26 с). Теперь scheduling-поток только
+     * собирает кандидатов (миллисекунды), каждая попытка — свой ВТ. Health-check из
+     * цикла УБРАТ: его делают поллеры (1 Гц) — минус двойной dispose и дубли
+     * WARN «Health check failed» в одну миллисекунду (01:55:46.633).
+     */
     @Scheduled(fixedDelayString = "${app.opcda.reconnect-check-interval-ms:5000}")
     public void checkAndReconnect() {
+        // 1. Мёртвые клиенты из пула: connected=false уже выставил поллер (markConnectionLost)
         clients.forEach((id, client) -> {
-            if (!client.isConnected() && !forceDisconnected.contains(id)) {
-                dispatchReconnect(id);
-            }
+            if (!client.isConnected()) dispatchReconnect(id);
         });
+
+        // 2. Включённые в БД, но без клиента (старт, CREATED/ENABLED мимо lifecycle)
         connectionRepository.findAll().stream()
                 .filter(OpcDaConnection::getEnabled)
                 .filter(conn -> !clients.containsKey(conn.getId()))
-                .filter(conn -> !forceDisconnected.contains(conn.getId()))
                 .forEach(conn -> dispatchReconnect(conn.getId()));
     }
 
+
+    /**
+     * Фикс 2: одна попытка реконнекта — один ВТ. Попытки разных подключений идут
+     * ПАРАЛЛЕЛЬНО: мёртвый 192.168.56.10 больше не задерживает локальные симуляторы.
+     * attemptReconnect/tryCheck внутри сами синхронизируются на lockFor(id) и
+     * перепроверяют shouldTry (backoff), поэтому гонка с lifecycle-подключением безопасна.
+     */
     private void dispatchReconnect(Long id) {
-        if (forceDisconnected.contains(id)) return;
-        if (!reconnectInFlight.add(id)) return;
+        if (!reconnectInFlight.add(id)) return;          // уже в полёте с прошлого тика
         Thread.ofVirtual().name("auto-reconnect-" + id).start(() -> {
             try {
-                // Двойная проверка: флаг мог установиться, пока поток ждал в очереди
-                if (forceDisconnected.contains(id)) return;
-                if (!shouldTry(id)) return;
-                if (clients.containsKey(id)) attemptReconnect(id);
-                else connectionRepository.findById(id).ifPresent(this::tryConnect);
-            } finally { reconnectInFlight.remove(id); }
+                if (!shouldTry(id)) return;              // backoff мог уйти вперёд
+                if (clients.containsKey(id)) {
+                    attemptReconnect(id);                // мёртвый клиент: полный rebind
+                } else {
+                    connectionRepository.findById(id).ifPresent(this::tryConnect);
+                }
+            } catch (Exception e) {
+                log.debug("Reconnect dispatch failed for {}: {}", id, e.getMessage());
+            } finally {
+                reconnectInFlight.remove(id);
+            }
         });
     }
 
     private void attemptReconnect(Long id) {
         if (!shouldTry(id)) return;
-        synchronized (lockFor(id)) {
-            // ★ ФИКС-4: re-check внутри lock
+        ReentrantLock l = lockFor(id);
+        l.lock();
+        try {
             if (forceDisconnected.contains(id)) {
                 log.debug("attemptReconnect cancelled for {}: forceDisconnected active", id);
                 return;
             }
-
             OpcDaClient client = clients.get(id);
             if (client != null && client.isConnected()) return;
             String name = client != null ? client.getConnectionConfig().getName() : ("id=" + id);
             OpcDaClient fresh = null;
             try {
                 stopPoller(id);
-                if (client != null) client.fastDisconnect();   // вместо блокирующего disconnect()
-
+                if (client != null) client.fastDisconnect();
                 OpcDaConnection conn = connectionRepository.findById(id).orElse(null);
                 if (conn == null || !Boolean.TRUE.equals(conn.getEnabled())) {
                     if (client != null) client.markConnectionLost();
@@ -448,26 +472,18 @@ public class OpcDaConnectionManager {
                 fresh = new OpcDaClient(conn, tagRegistry, credentialsResolver, eventPublisher);
                 fresh.setBrowsePathSeparators(browsePathSeparators);
                 fresh.connect();
-
-                // ★ ФИКС-5: force во время connect
                 if (forceDisconnected.contains(id)) {
                     log.info("attemptReconnect for '{}' completed but force-disconnect happened — aborting", name);
                     try { fresh.fastDisconnect(); } catch (Exception ignore) {}
                     markTagsLost(id, "Bad_DisconnectedByUser");
                     return;
                 }
-
                 clients.put(id, fresh);
                 clearBackoff(id);
                 startPoller(id, fresh);
             } catch (Exception e) {
-                // ★ ФИКС-6: не планируем ретрай при forced
-
                 if (isPermanentError(e) && !forceDisconnected.contains(id)) {
-//                    log.error("'{}' permanently failed ({}). Marked as failed, retries stopped until manual intervention. "
-//                                    + "Fix DB connection or set enabled=false to stop retries altogether.",
-//                            connection.getName(), e.getMessage());
-                    forceDisconnected.add(id);   // ← блокируем ретраи до вмешательства
+                    forceDisconnected.add(id);
                     markTagsLost(id, "Bad_Configuration");
                     return;
                 }
@@ -476,6 +492,8 @@ public class OpcDaConnectionManager {
                 markTagsLost(id, "Bad_NotConnected");
                 publishFailedOnce(id, name);
             }
+        } finally {
+            l.unlock();
         }
     }
     /**
@@ -516,7 +534,7 @@ public class OpcDaConnectionManager {
 
     private void scheduleRetry(Long id) {
         int attempts = attemptCount.merge(id, 1, Integer::sum);
-        long base = connectionRepository.findById(id).map(OpcDaConnection::getReconnectIntervalMs).filter(ms -> ms != null && ms >= 1000).map(Integer::longValue).orElse(RETRY_BASE_MS);
+        long base = connectionRepository.findById(id).map(OpcDaConnection::getReconnectIntervalMs).filter(ms -> ms >= 1000).map(Integer::longValue).orElse(RETRY_BASE_MS);
         long cap = Math.max(RETRY_MAX_MS, base);
         long backoff = Math.min(cap, base << Math.min(attempts - 1, 10));
         nextAttemptAt.put(id, System.currentTimeMillis() + backoff);
@@ -526,6 +544,7 @@ public class OpcDaConnectionManager {
         nextAttemptAt.remove(id);
         attemptCount.remove(id);
     }
-
-    private Object lockFor(Long id) { return locks.computeIfAbsent(id, k -> new Object()); }
+    private ReentrantLock lockFor(Long id) {
+        return (ReentrantLock) locks.computeIfAbsent(id, k -> new ReentrantLock());
+    }
 }
