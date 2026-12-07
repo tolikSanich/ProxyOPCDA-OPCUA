@@ -361,3 +361,20 @@ vaadin-split-layout::part(handle) {
     background: color-mix(in srgb, var(--opc-primary) 45%, transparent);
     border-radius: 999px;
 }
+/* ==========================================================================
+   Журнал алармов: строки выше, бейдж уровня (HH/H/LL/L) виден целиком.
+   inline-block обязателен: у inline-Span padding не входит в line-box,
+   и фон бейджа обрезается overflow ячейки.
+   ========================================================================== */
+vaadin-grid.opc-grid.opc-grid--alarm {
+    --vaadin-grid-cell-padding: 5px 8px;
+}
+vaadin-grid.opc-grid.opc-grid--alarm::part(body-cell) {
+    height: 36px;
+    border-bottom: 1px solid var(--lumo-contrast-10pct);
+}
+vaadin-grid.opc-grid.opc-grid--alarm vaadin-grid-cell-content > span {
+    display: inline-block;
+    vertical-align: middle;
+    line-height: 18px;
+}

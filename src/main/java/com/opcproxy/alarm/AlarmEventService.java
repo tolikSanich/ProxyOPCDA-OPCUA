@@ -27,7 +27,9 @@ public class AlarmEventService {
     public record Event(long id, long tagId, String tagName, Instant ts, String level,
                         boolean active, Double value, Double preset, String quality, String color,
                         boolean ack, String ackBy, Instant ackTs, String note) {
-
+        public Long getId(){
+           return id;
+        }
         /** Что произошло с уставкой (событие перехода, не снимок состояния). */
         public String stateLabel() {
             return active ? "▲ Сработала" : "▽ Сбросилась";

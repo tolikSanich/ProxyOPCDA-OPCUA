@@ -7,6 +7,7 @@ import com.opcproxy.csv.CsvTagService;
 import com.opcproxy.history.HistoryQueryService;
 import com.opcproxy.opcda.ConnectionState;
 import com.opcproxy.opcda.OpcDaConnectionManager;
+import com.opcproxy.opcda.aropc.ArOpcImportService;
 import com.opcproxy.opcda.async.ConnectionTestService;
 import com.opcproxy.opcda.async.OpcDaExecutorService;
 import com.opcproxy.opcda.discovery.OpcDaDiscoveryService;
@@ -109,6 +110,7 @@ public class MasterDetailView extends VerticalLayout {
     private final transient HierarchyService hierarchyService;
     private final transient ConnectionStatusBroadcaster statusBroadcaster;
     private final transient ConnectionTestService connectionTestService;
+    private final transient ArOpcImportService arOpcImportService;
 
     private final Grid<OpcDaConnection> masterGrid = new Grid<>(OpcDaConnection.class, false);
     private final Grid<Tag> detailGrid = new Grid<>(Tag.class, false);
@@ -171,7 +173,8 @@ public class MasterDetailView extends VerticalLayout {
                             OpcDaExecutorService executor,
                             OpcDaDiscoveryService discoveryService,
                             PasswordCipher passwordCipher,
-                            HierarchyService hierarchyService) {
+                            HierarchyService hierarchyService,
+                            ArOpcImportService arOpcImportService) {
         this.tagConfigBroadcaster = tagConfigBroadcaster;
         this.historyQueryService = historyQueryService;
         this.connectionManager = connectionManager;
@@ -188,6 +191,7 @@ public class MasterDetailView extends VerticalLayout {
         this.hierarchyService = hierarchyService;
         this.statusBroadcaster = statusBroadcaster;
         this.connectionTestService = connectionTestService;
+        this.arOpcImportService = arOpcImportService;
         this.live = new TagLiveStateStore(tagRegistry);
         this.card = new TagCardPanel(live);
         this.canEdit = resolveCanEdit();
@@ -472,6 +476,7 @@ public class MasterDetailView extends VerticalLayout {
         menu.addItem("Удалить ВСЕ серверы", e -> confirmDeleteAllServers());
         menu.addComponent(new Hr());
         menu.addItem("Импорт серверов из CSV…", e -> openServerImportDialog());
+        menu.addItem("Импорт конфигурации arOPC…", e -> openArOpcImportDialog());
         menu.addItem("Экспорт серверов в CSV…", e -> exportServersCsv());
         menu.addItem("Экспорт тегоов в CSV…", e -> e.getItem().ifPresentOrElse(
                 this::exportTagsOfServerCsv, this::exportAllTagsCsv));
@@ -1164,7 +1169,18 @@ public class MasterDetailView extends VerticalLayout {
     private void openServerImportDialog() {
         new ConnectionCsvImportDialog(csvConnectionService, this::refreshMaster).open();
     }
-
+    private void openArOpcImportDialog() {
+        new ArOpcImportDialog(arOpcImportService, this::refreshMaster).open();
+    }
+    /** Кнопка импорта конфигурации arOPC — рядом с импортом подключений из CSV. */
+//    private Button arOpcImportButton() {
+//        Button b = new Button("Импорт arOPC", VaadinIcon.UPLOAD.create());
+//        b.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
+//        b.setTooltipText("Импорт XML конфигурации arOPC: теги плоским списком "
+//                + "в «Непривязанные», имя = сервер + ItemID");
+//        b.addClickListener(e -> openArOpcImportDialog());
+//        return b;
+//    }
     private void openTagSearchDialog() {
         new TagSearchDialog(connectionService, connectionManager, executor, tagService,
                 hierarchyService, selectedServer, () -> {

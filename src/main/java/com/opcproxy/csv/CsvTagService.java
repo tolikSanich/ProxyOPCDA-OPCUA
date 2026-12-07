@@ -204,14 +204,68 @@ public class CsvTagService {
     }
 
 
-    /** Экспорт тегов выбранных узлов (поддерева) в CSV. */
-    public byte[] exportOfNode(Set<Long> tagIds) throws IOException {
-        List<Tag> tags = tagRepository.findAll().stream()
-                .filter(t -> t.getId() != null && tagIds.contains(t.getId()))
+    /**
+     * Экспорт тегов поддерева иерархии в CSV.
+     *
+     * <p>ФИКС: параметр — идентификаторы УЗЛОВ иерархии (именно их возвращает
+     * PlantStructureView.subtree(nodeId)), а не идентификаторы тегов. Прежняя
+     * версия сравнивала их с tag.getId() — пересечения не было, и файл
+     * получался пустым (только заголовок) при верном счётчике в уведомлении.
+     *
+     * <p>Виртуальные узлы: -2 «Все объекты» → весь парк; -1 «Непривязанные» →
+     * теги с hierarchy_node_id IS NULL. Отрицательные ID не пересекаются с БД.
+     */
+    @Transactional(readOnly = true)
+    public byte[] exportOfNode(Set<Long> nodeIds) throws IOException {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            log.warn("Экспорт узла: набор узлов пуст — файл без строк");
+            return printTags(List.of(), csvFormatService.current(), "Tag Export [node]");
+        }
+        boolean allNodes = nodeIds.contains(-2L);
+        boolean unassigned = nodeIds.contains(-1L);
+
+        List<Tag> tags = tagService.findAll().stream()
+                .filter(t -> {
+                    Long nid = t.getHierarchyNode() != null
+                            ? t.getHierarchyNode().getId() : null;
+                    if (allNodes) {
+                        return true;
+                    }
+                    if (nid == null) {
+                        return unassigned;
+                    }
+                    return nodeIds.contains(nid);
+                })
+                .sorted(Comparator.comparing(Tag::getName,
+                        Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)))
                 .toList();
+
+        log.info("Экспорт узла: узлов={}, тегов={}", nodeIds.size(), tags.size());
         return printTags(tags, csvFormatService.current(), "Tag Export [node]");
     }
-
+    /**
+     * Экспорт ровно переданных тегов (по ID тегов, не узлов).
+     *
+     * <p>Экран «По структуре завода» сам определяет состав выборки — включая
+     * виртуальные «Все объекты» и «Непривязанные», — и передаёт ID тегов.
+     * Это снимает разночтение «ID узла vs ID тега», из-за которого файл
+     * получался пустым.
+     */
+    @Transactional(readOnly = true)
+    public byte[] exportOfTagIds(Collection<Long> tagIds) throws IOException {
+        if (tagIds == null || tagIds.isEmpty()) {
+            log.warn("Экспорт тегов: набор пуст — файл без строк");
+            return printTags(List.of(), csvFormatService.current(), "Tag Export");
+        }
+        Set<Long> ids = new HashSet<>(tagIds);
+        List<Tag> tags = tagService.findAll().stream()
+                .filter(t -> t.getId() != null && ids.contains(t.getId()))
+                .sorted(Comparator.comparing(Tag::getName,
+                        Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)))
+                .toList();
+        log.info("Экспорт тегов: запрошено={}, найдено={}", ids.size(), tags.size());
+        return printTags(tags, csvFormatService.current(), "Tag Export");
+    }
     /** Импорт с привязкой всех созданных тегов к узлу иерархии. */
     @Transactional
     public ImportReport importCsv(InputStream csv, boolean replace, HierarchyNode bindNode)

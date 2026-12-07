@@ -6,6 +6,8 @@ import com.opcproxy.alarm.AlarmProperties;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.repository.TagRepository;
 import com.opcproxy.ui.MainLayout;
+import com.opcproxy.ui.dto.HierarchyNodeDto;
+import com.opcproxy.ui.services.HierarchyService;
 import com.vaadin.flow.component.AttachEvent;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.DetachEvent;
@@ -17,6 +19,9 @@ import com.vaadin.flow.component.combobox.ComboBox;
 import com.vaadin.flow.component.combobox.MultiSelectComboBox;
 import com.vaadin.flow.component.dialog.Dialog;
 import com.vaadin.flow.component.grid.Grid;
+import com.vaadin.flow.component.grid.GridVariant;
+import com.vaadin.flow.component.grid.contextmenu.GridContextMenu;
+import com.vaadin.flow.component.grid.contextmenu.GridMenuItem;
 import com.vaadin.flow.component.html.Div;
 import com.vaadin.flow.component.html.H2;
 import com.vaadin.flow.component.html.Span;
@@ -32,18 +37,14 @@ import com.vaadin.flow.spring.security.AuthenticationContext;
 import com.vaadin.flow.spring.security.VaadinAwareSecurityContextHolderStrategy;
 import jakarta.annotation.security.PermitAll;
 
+
+
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.Base64;
-import java.util.Comparator;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Set;
+import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -53,6 +54,17 @@ import java.util.concurrent.TimeUnit;
 @Route(value = "alarms", layout = MainLayout.class)
 @PermitAll
 public class AlarmJournalView extends VerticalLayout {
+    private static final long UNASSIGNED_ID = -1L;
+    /** Строки, реально показанные в гриде (с учётом фильтра иерархии). */
+    private List<Event> shown = List.of();
+    /** Фильтр по структуре завода (п.4). */
+    private final ComboBox<HierarchyNodeDto> hierarchyBox = new ComboBox<>("Иерархия");
+
+    private final transient HierarchyService hierarchy;
+
+    private Map<Long, String> nodePathById = Map.of();
+    private Map<Long, List<Long>> childrenOf = Map.of();
+    private Map<String, Long> nodeIdByTagName = Map.of();
 
     private static final DateTimeFormatter TS =
             DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss").withZone(ZoneId.systemDefault());
@@ -91,8 +103,9 @@ public class AlarmJournalView extends VerticalLayout {
         }
     }
 
-    public AlarmJournalView(AlarmEventService service, TagRepository tags,
+    public AlarmJournalView(HierarchyService hierarchy, AlarmEventService service, TagRepository tags,
                             AlarmProperties props, AuthenticationContext auth) {
+        this.hierarchy = hierarchy;
         this.service = service;
         this.tags = tags;
         this.props = props;
@@ -102,11 +115,218 @@ public class AlarmJournalView extends VerticalLayout {
         setPadding(false);
         setSpacing(false);
         getStyle().set("background", "linear-gradient(180deg,#f7f9fc,#eef2f7)");
+        compact(this);
+        reloadHierarchy();
         Component content = body();
+        decorateGrid();
         add(header(), toolbar(), content);
         expand(content);
     }
+    /** Компактная тема экрана (п.1): метрики Lumo уменьшаются в пределах вью. */
+    private static void compact(Component c) {
+        c.getElement().getStyle()
+                .set("--lumo-size-xs", "18px")
+                .set("--lumo-size-s", "22px")
+                .set("--lumo-size-m", "28px")
+                .set("--lumo-font-size-xs", "11px")
+                .set("--lumo-font-size-s", "12px")
+                .set("--lumo-font-size-m", "13px")
+                .set("--lumo-space-xs", "3px")
+                .set("--lumo-space-s", "6px")
+                .set("--lumo-space-m", "10px");
+    }
 
+    /** Карты «узел → путь», «тег → узел» и список для фильтра иерархии. */
+    private void reloadHierarchy() {
+        List<HierarchyNodeDto> dtos = hierarchy.findAllDtos();
+        Map<Long, String> paths = new HashMap<>();
+        Map<Long, List<Long>> kids = new HashMap<>();
+        for (HierarchyNodeDto d : dtos) {
+            paths.put(d.id(), d.path());
+            if (d.parentId() != null) {
+                kids.computeIfAbsent(d.parentId(), k -> new ArrayList<>()).add(d.id());
+            }
+        }
+        nodePathById = paths;
+        childrenOf = kids;
+
+        Map<String, Long> byName = new HashMap<>();
+        for (Tag t : tags.findAll()) {
+            byName.put(t.getName(),
+                    t.getHierarchyNode() != null ? t.getHierarchyNode().getId() : null);
+        }
+        nodeIdByTagName = byName;
+
+        List<HierarchyNodeDto> items = new ArrayList<>();
+        items.add(new HierarchyNodeDto(UNASSIGNED_ID, null, "Непривязанные (unsigned)",
+                "unsigned", "Теги без привязки к объекту", null, 999,
+                "Непривязанные (unsigned)", "unsigned"));
+        items.addAll(dtos);
+        hierarchyBox.setItems(items);
+        hierarchyBox.setItemLabelGenerator(d -> d.id() != null && d.id() == UNASSIGNED_ID
+                ? "Непривязанные (unsigned)" : d.path());
+        hierarchyBox.setPlaceholder("Все объекты");
+        hierarchyBox.setClearButtonVisible(true);
+        hierarchyBox.setWidth("240px");
+        hierarchyBox.setTooltipText("Объект и все вложенные; «Непривязанные» — теги без привязки");
+        hierarchyBox.addValueChangeListener(e -> showRows());
+    }
+    /**
+     * Цели квитирования из контекстного меню: если ПКМ по строке, входящей
+     * в множественное выделение, — квитится всё выделение, иначе одна строка.
+     * Уже квитированные исключаются.
+     */
+    private List<Long> ackTargets(Event clicked) {
+        Set<Event> sel = grid.getSelectedItems();
+        List<Event> base = (sel.size() > 1 && sel.contains(clicked))
+                ? new ArrayList<>(sel)
+                : List.of(clicked);
+        List<Long> ids = new ArrayList<>();
+        for (Event e : base) {
+            if (!e.ack() && e.getId() != null) {
+                ids.add(e.id());
+            }
+        }
+        return ids;
+    }
+
+    private void ackFromMenu(Event clicked) {
+        List<Long> ids = ackTargets(clicked);
+        if (ids.isEmpty()) {
+            Notification.show("Выбранные события уже квитированы");
+            return;
+        }
+        ackDialog(ids);
+    }
+    /** Путь объекта для тега события; без привязки — «Непривязанные». */
+    private String pathOf(String tagName) {
+        Long nid = nodeIdByTagName.get(tagName);
+        if (nid == null) {
+            return "Непривязанные";
+        }
+        return nodePathById.getOrDefault(nid, "Объект #" + nid);
+    }
+
+    /** Поддерево узла по карте детей, с защитой от цикла. */
+    private Set<Long> subtree(Long rootId) {
+        Set<Long> out = new LinkedHashSet<>();
+        out.add(rootId);
+        java.util.Deque<Long> stack = new java.util.ArrayDeque<>();
+        stack.push(rootId);
+        int guard = 0;
+        while (!stack.isEmpty() && guard++ < 10_000) {
+            Long cur = stack.pop();
+            for (Long child : childrenOf.getOrDefault(cur, List.of())) {
+                if (out.add(child)) {
+                    stack.push(child);
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Единая точка показа строк: фильтр иерархии поверх загруженных rows.
+     * Выделение восстанавливается по id — setItems() пересоздаёт data provider
+     * и без этого сбрасывает галочки при каждом обновлении.
+     */
+    private void showRows() {
+        Set<Long> selectedIds = new LinkedHashSet<>();
+        for (Event e : grid.getSelectedItems()) {
+            if (e.getId() != null) {
+                selectedIds.add(e.id());
+            }
+        }
+
+        HierarchyNodeDto sel = hierarchyBox.getValue();
+        List<Event> visible;
+        if (sel == null || sel.id() == null) {
+            visible = rows;
+        } else if (sel.id() == UNASSIGNED_ID) {
+            visible = rows.stream()
+                    .filter(e -> nodeIdByTagName.get(e.tagName()) == null)
+                    .toList();
+        } else {
+            Set<Long> ids = subtree(sel.id());
+            visible = rows.stream()
+                    .filter(e -> {
+                        Long nid = nodeIdByTagName.get(e.tagName());
+                        return nid != null && ids.contains(nid);
+                    })
+                    .toList();
+        }
+        shown = visible;
+        grid.setItems(visible);
+
+        if (!selectedIds.isEmpty()) {
+            for (Event e : visible) {
+                if (e.getId() != null && selectedIds.contains(e.id())) {
+                    grid.select(e);
+                }
+            }
+        }
+    }
+    /**
+     * Оформление грида после построения колонок:
+     * компактная тема, изменяемая ширина всех колонок, колонки «Время квит.»
+     * и «Иерархия», контекстное меню квитирования.
+     */
+    /**
+     * Оформление грида после построения колонок:
+     * компактная тема, изменяемая ширина всех колонок, колонки «Время квит.»
+     * и «Иерархия», контекстное меню квитирования.
+     */
+    /**
+     * Оформление грида после построения колонок: компактная тема с увеличенной
+     * высотой строки под бейдж уровня, изменяемая ширина колонок, колонки
+     * «Время квит.» и «Иерархия», контекстное меню квитирования по выделению.
+     */
+    private void decorateGrid() {
+        grid.addThemeVariants(GridVariant.LUMO_COMPACT, GridVariant.LUMO_ROW_STRIPES);
+        grid.getElement().getClassList().add("opc-grid");
+        // п.7: отдельный класс — строки выше, бейдж уровня не срезается
+        grid.getElement().getClassList().add("opc-grid--alarm");
+        grid.setColumnReorderingAllowed(true);
+
+        // п.2: ширину можно менять у любой колонки
+        for (Grid.Column<Event> c : grid.getColumns()) {
+            c.setResizable(true);
+            c.setAutoWidth(false);
+        }
+
+        // п.5: время квитирования (форматтер этого экрана — TS)
+        grid.addColumn((Event e) -> e.ackTs() != null ? TS.format(e.ackTs()) : "—")
+                .setHeader("Время квит.").setWidth("150px").setFlexGrow(0)
+                .setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparing(Event::ackTs,
+                        Comparator.nullsLast(Comparator.naturalOrder())));
+
+        // п.3: иерархия
+        grid.addColumn((Event e) -> pathOf(e.tagName()))
+                .setHeader("Иерархия").setWidth("240px").setFlexGrow(1)
+                .setResizable(true).setSortable(true)
+                .setComparator(Comparator.comparing((Event e) -> pathOf(e.tagName()),
+                        Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)));
+
+        // п.6/п.8: меню работает по выделению, а не по одной строке
+        boolean canAck = hasAnyRole("ADMIN", "OPERATOR");
+        GridContextMenu<Event> menu = grid.addContextMenu();
+        GridMenuItem<Event> ackItem = menu.addItem("Квитировать",
+                ev -> ev.getItem().ifPresent(this::ackFromMenu));
+        GridMenuItem<Event> ackAll = menu.addItem("Квитировать все видимые", ev -> ackVisible());
+        menu.setDynamicContentHandler(e -> {
+            if (e == null) {
+                return false;
+            }
+            List<Long> ids = ackTargets(e);
+            ackItem.setText(ids.size() > 1
+                    ? "Квитировать (" + ids.size() + ")"
+                    : "Квитировать");
+            ackItem.setEnabled(canAck && !ids.isEmpty());
+            ackAll.setEnabled(canAck);
+            return true;
+        });
+    }
     private Component header() {
         H2 t = new H2("Журнал алармов");
         boolean canAck = hasAnyRole("ADMIN", "OPERATOR");
@@ -168,7 +388,7 @@ public class AlarmJournalView extends VerticalLayout {
         refresh.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
 
         stats.getStyle().set("font-size", "12px").set("color", "#455a64");
-        FlexLayout f = new FlexLayout(periodBox, tagBox, levelBox, unackedCb, onlyFiredCb, liveCb, liveSec, refresh, stats);
+        FlexLayout f = new FlexLayout(periodBox, tagBox,hierarchyBox, levelBox, unackedCb, onlyFiredCb, liveCb, liveSec, refresh, stats);
         onlyFiredCb.addValueChangeListener(e -> reload());
         f.setFlexWrap(FlexLayout.FlexWrap.WRAP);
         f.setAlignItems(FlexComponent.Alignment.BASELINE);
@@ -182,45 +402,45 @@ public class AlarmJournalView extends VerticalLayout {
         grid.setSelectionMode(Grid.SelectionMode.MULTI);
         grid.addColumn(e -> TS.format(e.ts())).setHeader("Время").setWidth("180px").setFlexGrow(0);
         grid.addColumn(Event::tagName).setHeader("Тег").setFlexGrow(1);
-        grid.addComponentColumn(e -> {
-            Span chip = new Span(e.level());
-            chip.getStyle().set("font-size", "11px").set("font-weight", "700")
-                    .set("color", "#fff").set("padding", "2px 8px").set("border-radius", "999px")
-                    .set("background", e.color() == null ? "#607d8b" : e.color());
-            return chip;
-        }).setHeader("Уровень").setWidth("100px").setFlexGrow(0).setAutoWidth(true);
-        grid.addComponentColumn(e -> {
-            Span s = new Span(e.stateLabel());
-            s.getStyle().set("font-weight", "600")
-                    .set("color", e.active() ? "#c62828" : "#2e7d32");
-            return s;
-        }).setHeader("Состояние").setWidth("120px").setFlexGrow(0).setAutoWidth(true);
-        grid.addColumn(e -> num(e.value())).setHeader("Значение").setWidth("120px").setFlexGrow(0);
-        // «Уровень» → «Уставка»: это ИМЯ порога, а не серьёзность события
 //        grid.addComponentColumn(e -> {
 //            Span chip = new Span(e.level());
-//            String c = e.color() == null ? "#607d8b" : e.color();
 //            chip.getStyle().set("font-size", "11px").set("font-weight", "700")
-//                    .set("padding", "2px 8px").set("border-radius", "999px");
-//            if (e.active()) {
-//                chip.getStyle().set("color", "#fff").set("background", c);
-//            } else {
-//                chip.getStyle().set("color", c).set("background", "transparent")
-//                        .set("border", "1px solid " + c).set("opacity", ".7");
-//            }
-//            chip.getElement().setAttribute("title",
-//                    "Порог" + num(e.preset()));
+//                    .set("color", "#fff").set("padding", "2px 8px").set("border-radius", "999px")
+//                    .set("background", e.color() == null ? "#607d8b" : e.color());
 //            return chip;
-//        }).setHeader("Уставка").setWidth("110px").setFlexGrow(0);
-
-        // «Состояние» → «Событие»: направление перехода видно сразу
+//        }).setHeader("Уровень").setWidth("100px").setFlexGrow(0).setAutoWidth(true);
 //        grid.addComponentColumn(e -> {
 //            Span s = new Span(e.stateLabel());
-//            s.getStyle().set("font-weight", "600").set("white-space", "nowrap")
+//            s.getStyle().set("font-weight", "600")
 //                    .set("color", e.active() ? "#c62828" : "#2e7d32");
-//            s.getElement().setAttribute("title", e.eventHint());
 //            return s;
-//        }).setHeader("Событие").setWidth("150px").setFlexGrow(0);
+//        }).setHeader("Состояние").setWidth("120px").setFlexGrow(0).setAutoWidth(true);
+//        grid.addColumn(e -> num(e.value())).setHeader("Значение").setWidth("120px").setFlexGrow(0);
+        // «Уровень» → «Уставка»: это ИМЯ порога, а не серьёзность события
+        grid.addComponentColumn(e -> {
+            Span chip = new Span(e.level());
+            String c = e.color() == null ? "#607d8b" : e.color();
+            chip.getStyle().set("font-size", "11px").set("font-weight", "700")
+                    .set("padding", "2px 8px").set("border-radius", "999px");
+            if (e.active()) {
+                chip.getStyle().set("color", "#fff").set("background", c);
+            } else {
+                chip.getStyle().set("color", c).set("background", "transparent")
+                        .set("border", "1px solid " + c).set("opacity", ".7");
+            }
+            chip.getElement().setAttribute("title",
+                    "Порог" + num(e.preset()));
+            return chip;
+        }).setHeader("Уставка").setWidth("110px").setFlexGrow(0);
+
+//         «Состояние» → «Событие»: направление перехода видно сразу
+        grid.addComponentColumn(e -> {
+            Span s = new Span(e.stateLabel());
+            s.getStyle().set("font-weight", "600").set("white-space", "nowrap")
+                    .set("color", e.active() ? "#c62828" : "#2e7d32");
+            s.getElement().setAttribute("title", e.eventHint());
+            return s;
+        }).setHeader("Событие").setWidth("150px").setFlexGrow(0);
 
         grid.addColumn(e -> nz(e.quality())).setHeader("Качество").setWidth("150px").setFlexGrow(0).setAutoWidth(true);
         grid.addComponentColumn(e -> {
@@ -261,7 +481,7 @@ public class AlarmJournalView extends VerticalLayout {
         if (Boolean.TRUE.equals(onlyFiredCb.getValue())) {
             rows = rows.stream().filter(Event::active).toList();
         }
-        grid.setItems(rows);
+        showRows();
         stats.setText("Событий: " + rows.size()
                 + " · неквитированных всего: " + service.unackedCount()
                 + " · активных сейчас: " + service.activeNow());
@@ -274,8 +494,17 @@ public class AlarmJournalView extends VerticalLayout {
     }
 
     private void ackVisible() {
-        List<Long> ids = rows.stream().filter(e -> !e.ack()).map(Event::id).toList();
-        if (ids.isEmpty()) { Notification.show("Все видимые события уже квитированы"); return; }
+        // «Видимые» = показанные с учётом фильтра иерархии, а не все загруженные
+        List<Long> ids = new ArrayList<>();
+        for (Event e : shown) {
+            if (!e.ack() && e.getId() != null) {
+                ids.add(e.id());
+            }
+        }
+        if (ids.isEmpty()) {
+            Notification.show("Все видимые события уже квитированы");
+            return;
+        }
         ackDialog(ids);
     }
 
@@ -366,7 +595,7 @@ public class AlarmJournalView extends VerticalLayout {
         if (auth == null || !auth.isAuthenticated()) return false;
         for (String role : roles) {
             if (auth.getAuthorities().stream()
-                    .anyMatch(a -> a.getAuthority().equals("ROLE_" + role))) {
+                    .anyMatch(a -> Objects.equals(a.getAuthority(), "ROLE_" + role))) {
                 return true;
             }
         }

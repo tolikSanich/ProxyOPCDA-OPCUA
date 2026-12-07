@@ -18,6 +18,7 @@ import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.TagValueFormatter;
 import com.opcproxy.ui.UiPollRegistry;
+import com.opcproxy.ui.components.ClientDownload;
 import com.opcproxy.ui.components.ViewHeader;
 import com.opcproxy.ui.dto.HierarchyNodeDto;
 import com.opcproxy.ui.services.ConnectionService;
@@ -266,8 +267,8 @@ public class PlantStructureView extends VerticalLayout {
                 .setHeader("Bad").setWidth("52px").setFlexGrow(0);
         tree.addComponentColumn(d -> num(cntOf(d).alarms(), "#e53935"))
                 .setHeader("Алармы").setWidth("66px").setFlexGrow(0);
-//        tree.addComponentColumn(this::nodeMenu)
-//                .setHeader("⋯").setWidth("48px").setFlexGrow(0);
+        tree.addComponentColumn(this::nodeMenu)
+                .setHeader("⋯").setWidth("48px").setFlexGrow(0);
         tree.setSelectionMode(Grid.SelectionMode.SINGLE);
         tree.asSingleSelect().addValueChangeListener(e -> {
             if (suppressTreeSelection) return;
@@ -293,25 +294,36 @@ public class PlantStructureView extends VerticalLayout {
         return p;
     }
 
+    /**
+     * Меню узла. Экспорт доступен всегда (в т.ч. на виртуальных узлах и для
+     * наблюдателя); изменение структуры — только на реальных узлах и при правах.
+     * Раньше кнопка для «Все объекты»/«Непривязанные» была отключена целиком,
+     * и клик по ней не делал ничего.
+     */
     private Button nodeMenu(HierarchyNodeDto d) {
         Button b = new Button(VaadinIcon.ELLIPSIS_DOTS_V.create());
         b.addThemeVariants(ButtonVariant.LUMO_TERTIARY_INLINE, ButtonVariant.LUMO_SMALL);
         boolean virtual = d.id() != null && (d.id() == ALL_ID || d.id() == UNASSIGNED_ID);
-        b.setEnabled(!virtual && canEdit());
-        if (virtual) {
-            b.setTooltipText("Системный узел");
-            return b;
-        }
+        boolean editable = !virtual && canEdit();
+
         ContextMenu m = new ContextMenu(b);
         m.setOpenOnClick(true);
-        m.addItem("Добавить дочерний", e -> addChildNode(d));
-        m.addItem("Редактировать", e -> editNode(d));
-        m.addItem("Копировать по образцу", e -> copyNode(d));
-        m.addItem("Удалить", e -> confirmDeleteNode(d));
-        m.addComponent(new Hr());
+        if (editable) {
+            m.addItem("Добавить дочерний", e -> addChildNode(d));
+            m.addItem("Редактировать", e -> editNode(d));
+            m.addItem("Копировать по образцу", e -> copyNode(d));
+            m.addItem("Удалить", e -> confirmDeleteNode(d));
+            m.addComponent(new Hr());
+        }
         m.addItem("Экспорт тегов CSV", e -> exportNode(d));
-        m.addItem("Импорт тегов CSV", e -> importNode(d));
-        m.addItem("Автоимпорт с DA", e -> autoImportNode(d));
+        if (editable) {
+            m.addComponent(new Hr());
+            m.addItem("Импорт тегов CSV", e -> importNode(d));
+            m.addItem("Автоимпорт с DA", e -> autoImportNode(d));
+        }
+        b.setTooltipText(virtual
+                ? "Системный узел: доступен экспорт тегов"
+                : "Действия с объектом");
         return b;
     }
 
@@ -338,19 +350,66 @@ public class PlantStructureView extends VerticalLayout {
         });
     }
 
+    /** п.4.4: экспорт тегов узла. Виртуальные узлы обрабатываются явно. */
     private void exportNode(HierarchyNodeDto d) {
-        try {
-            byte[] bytes = csvTagService.exportOfNode(subtree(d.id()));
-            String name = "tags-" + (d.name() == null ? "node"
-                    : d.name().replaceAll("[^A-Za-z0-9._-]", "_")) + ".csv";
-            StreamResource res = new StreamResource(name, () -> new ByteArrayInputStream(bytes));
-            Anchor a = new Anchor(res, "");
-            a.getElement().setAttribute("download", true);
-            add(a);
-            a.getElement().executeJs("this.click()").then(r -> remove(a));
-        } catch (Exception ex) {
-            Notification.show("Ошибка экспорта: " + ex.getMessage(), 4000, Notification.Position.MIDDLE);
+        if (d == null || d.id() == null) {
+            return;
         }
+        try {
+            List<Tag> tags = tagsOfNode(d);
+            if (tags.isEmpty()) {
+                Notification.show("В «" + d.name() + "» нет тегов для экспорта",
+                        3000, Notification.Position.BOTTOM_END);
+                return;
+            }
+            List<Long> ids = tags.stream()
+                    .map(Tag::getId)
+                    .filter(Objects::nonNull)
+                    .toList();
+            byte[] bytes = csvTagService.exportOfTagIds(ids);
+            String name = "tags-" + exportFileLabel(d) + ".csv";
+            ClientDownload.csv(bytes, name);
+            Notification.show("Экспорт: " + name + " · тегов " + ids.size(),
+                    2500, Notification.Position.BOTTOM_END);
+        } catch (Exception ex) {
+            log.warn("Экспорт тегов узла {}: {}", d.id(), ex.getMessage());
+            Notification.show("Ошибка экспорта: " + ex.getMessage(),
+                    4000, Notification.Position.MIDDLE);
+        }
+    }
+
+    /**
+     * Состав выборки узла — та же семантика, что у центральной таблицы:
+     * «Все объекты» (-2) → весь парк; «Непривязанные» (-1) → без привязки;
+     * обычный узел → сам узел и все потомки.
+     */
+    private List<Tag> tagsOfNode(HierarchyNodeDto d) {
+        long id = d.id();
+        if (id == ALL_ID) {
+            return snapshot;
+        }
+        if (id == UNASSIGNED_ID) {
+            return snapshot.stream()
+                    .filter(t -> t.getHierarchyNode() == null)
+                    .toList();
+        }
+        Set<Long> ids = subtree(id);
+        return snapshot.stream()
+                .filter(t -> t.getHierarchyNode() != null
+                        && ids.contains(t.getHierarchyNode().getId()))
+                .toList();
+    }
+
+    /** Имя файла: латиница/цифры, для виртуальных узлов — all / unsigned. */
+    private String exportFileLabel(HierarchyNodeDto d) {
+        long id = d.id();
+        if (id == ALL_ID) {
+            return "all";
+        }
+        if (id == UNASSIGNED_ID) {
+            return "unsigned";
+        }
+        return d.name() == null ? "node" : d.name().replaceAll("[^A-Za-z0-9._-]", "_");
     }
 
     private void importNode(HierarchyNodeDto d) {
