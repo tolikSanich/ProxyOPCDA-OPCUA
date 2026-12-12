@@ -80,7 +80,8 @@ public class SettingsService {
         Map<String, String> defaults = new HashMap<>();
         defaults.put("port", "4840");
         defaults.put("hostname", "localhost");
-        defaults.put("enabledPolicies", "None");
+        defaults.put("enabledPolicies", "Basic256Sha256");
+        defaults.put("securityModes", "Sign,SignAndEncrypt");
         defaults.put("trustAllClients", "true");
         defaults.put("defaultSamplingIntervalMs", "500");
         defaults.put("allowAnonymous", "true");

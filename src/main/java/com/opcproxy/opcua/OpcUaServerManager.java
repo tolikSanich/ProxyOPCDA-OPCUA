@@ -302,6 +302,7 @@ import java.util.concurrent.ConcurrentHashMap;
                 .build());
 
         if (uaCertificateManager.getCertificate() != null) {
+            List<MessageSecurityMode> modes = resolveSecurityModes(config.getSecurityModes());
             List<String> applied = new ArrayList<>();
             for (String raw : config.getEnabledPolicies()) {
                 SecurityPolicy policy = byName.get(normalizePolicy(raw));
@@ -311,20 +312,56 @@ import java.util.concurrent.ConcurrentHashMap;
                     continue;
                 }
                 if (policy == SecurityPolicy.None) continue;   // уже добавлен выше
-                endpoints.add(EndpointConfig.newBuilder()
-                        .setHostname(endpointHostname)
-                        .setBindAddress("0.0.0.0")
-                        .setBindPort(config.getPort())
-                        .setTransportProfile(TransportProfile.TCP_UASC_UABINARY)
-                        .setSecurityPolicy(policy)
-                        .setSecurityMode(MessageSecurityMode.SignAndEncrypt)
-                        .setCertificate(uaCertificateManager.getCertificate())
-                        .build());
-                applied.add(policy.name());
+                // Sign и SignAndEncrypt — отдельные endpoint'ы одной политики:
+                // клиенты, умеющие только подпись (без шифрования), тоже подключатся
+                for (MessageSecurityMode mode : modes) {
+                    endpoints.add(EndpointConfig.newBuilder()
+                            .setHostname(endpointHostname)
+                            .setBindAddress("0.0.0.0")
+                            .setBindPort(config.getPort())
+                            .setTransportProfile(TransportProfile.TCP_UASC_UABINARY)
+                            .setSecurityPolicy(policy)
+                            .setSecurityMode(mode)
+                            .setCertificate(uaCertificateManager.getCertificate())
+                            .build());
+                    applied.add(policy.name() + "/" + mode);
+                }
             }
             log.info("UA secure endpoints enabled: {}", applied);
         }
         return endpoints;
+    }
+
+    /**
+     * Парсинг режимов сообщений из конфига/БД. Поддерживаются только Sign и
+     * SignAndEncrypt (None живёт на отдельном endpoint'е). Пустой/мусорный
+     * список → дефолт [Sign, SignAndEncrypt], чтобы защищённые политики
+     * не остались без endpoint'ов.
+     */
+    static List<MessageSecurityMode> resolveSecurityModes(List<String> raw) {
+        List<MessageSecurityMode> modes = new ArrayList<>();
+        if (raw != null) {
+            for (String s : raw) {
+                String n = s == null ? "" : s.replace("_", "").trim().toLowerCase(Locale.ROOT);
+                MessageSecurityMode mode = switch (n) {
+                    case "sign" -> MessageSecurityMode.Sign;
+                    case "signandencrypt" -> MessageSecurityMode.SignAndEncrypt;
+                    default -> null;
+                };
+                if (mode == null) {
+                    if (!n.isEmpty()) {
+                        log.warn("OPC UA: режим безопасности '{}' не поддерживается — пропущен", s);
+                    }
+                } else if (!modes.contains(mode)) {
+                    modes.add(mode);
+                }
+            }
+        }
+        if (modes.isEmpty()) {
+            modes.add(MessageSecurityMode.Sign);
+            modes.add(MessageSecurityMode.SignAndEncrypt);
+        }
+        return modes;
     }
 
     /** lowercase без '_' и пробелов — устойчивое сравнение имён политик. */

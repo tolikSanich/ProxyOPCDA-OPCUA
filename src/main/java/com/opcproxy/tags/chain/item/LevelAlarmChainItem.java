@@ -138,8 +138,10 @@ public class LevelAlarmChainItem extends BaseChainItemCommon {
 
             if (!st.active) {
                 if (actCond) {
-                    if (st.trueSince == null) st.trueSince = now;
-                    else if (now - st.trueSince >= actNs) {
+                    if (st.trueSince == null) {
+                        st.trueSince = now;
+                    }
+                    if (now - st.trueSince >= actNs) {
                         st.active = true;
                         st.resetTimers();
                     }
@@ -148,8 +150,10 @@ public class LevelAlarmChainItem extends BaseChainItemCommon {
                 }
             } else {
                 if (clrCond) {
-                    if (st.falseSince == null) st.falseSince = now;
-                    else if (now - st.falseSince >= clrNs) {
+                    if (st.falseSince == null) {
+                        st.falseSince = now;
+                    }
+                    if (now - st.falseSince >= clrNs) {
                         st.active = false;
                         st.resetTimers();
                     }

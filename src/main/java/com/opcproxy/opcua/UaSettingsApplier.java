@@ -68,6 +68,17 @@ public class UaSettingsApplier {
             }
         }
 
+        // Режимы сообщений (Sign / SignAndEncrypt) для защищённых политик.
+        // Пустое значение в БД = дефолт конфига (оба режима).
+        String modesRaw = s.get("securityModes");
+        if (modesRaw != null && !modesRaw.isBlank()) {
+            List<String> modes = Arrays.stream(modesRaw.split(","))
+                    .map(String::trim)
+                    .filter(v -> !v.isEmpty())
+                    .toList();
+            if (!modes.isEmpty()) config.setSecurityModes(modes);
+        }
+
         // Логин/пароль: оба варианта ключей (новый "username" и исторический
         // "opcUaUsername") — безболезненная миграция
         ifPresent(s, "username",      config::setUsername);

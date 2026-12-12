@@ -73,6 +73,7 @@ public class SettingsView extends VerticalLayout {
     private final PasswordField opcUaPasswordField = new PasswordField("Пароль");
     private final Checkbox opcUaTrustAllCheckbox = new Checkbox("Доверять всем");
     private final CheckboxGroup<String> opcUaPoliciesGroup = new CheckboxGroup<>("Политики безопасности");
+    private final CheckboxGroup<String> opcUaModesGroup = new CheckboxGroup<>("Режимы сообщений (для защищённых политик)");
     private final TextField opcUaRootNodeField = new TextField("Название корневого узла");
 
     // ---- OPC DA поля ----
@@ -246,7 +247,9 @@ public class SettingsView extends VerticalLayout {
         securityForm.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 1));
         opcUaPoliciesGroup.setItems(availablePolicies());   // P0-фикс: только то, что реально есть в Milo
         opcUaPoliciesGroup.setWidthFull();
-        securityForm.add(opcUaPoliciesGroup, opcUaTrustAllCheckbox);
+        opcUaModesGroup.setItems("Sign", "SignAndEncrypt");
+        opcUaModesGroup.setWidthFull();
+        securityForm.add(opcUaPoliciesGroup, opcUaModesGroup, opcUaTrustAllCheckbox);
 
         // Корневой узел
         FormLayout rootNodeForm = new FormLayout();
@@ -265,6 +268,7 @@ public class SettingsView extends VerticalLayout {
             settings.put("port", String.valueOf(opcUaPortField.getValue()));
             settings.put("hostname", opcUaConfig.getHostname());
             settings.put("enabledPolicies", String.join(",", opcUaPoliciesGroup.getValue()));
+            settings.put("securityModes", String.join(",", opcUaModesGroup.getValue()));
             settings.put("trustAllClients", String.valueOf(opcUaTrustAllCheckbox.getValue()));
             settings.put("allowAnonymous", String.valueOf(opcUaAnonymousCheckbox.getValue()));
             settings.put("rootNodeName", opcUaRootNodeField.getValue());
@@ -483,14 +487,27 @@ public class SettingsView extends VerticalLayout {
         opcUaTrustAllCheckbox.setValue(Boolean.parseBoolean(opcUa.getOrDefault("trustAllClients", "true")));
         opcUaRootNodeField.setValue(opcUa.getOrDefault("rootNodeName", "Configuration"));
 
-        String policiesStr = opcUa.getOrDefault("enabledPolicies", "None");
+        String policiesStr = opcUa.getOrDefault("enabledPolicies", "Basic256Sha256");
         Set<String> selectable = new HashSet<>(availablePolicies());
         Set<String> policies = Arrays.stream(policiesStr.split(","))
                 .map(String::trim)
                 .filter(p -> !p.isEmpty())
                 .filter(selectable::contains)
                 .collect(Collectors.toSet());
+        // БД со старым значением "None" (или пустая) → дефолт Basic256Sha256,
+        // иначе защищённых endpoint'ов не будет вовсе
+        if (policies.isEmpty() && selectable.contains("Basic256Sha256")) {
+            policies.add("Basic256Sha256");
+        }
         opcUaPoliciesGroup.setValue(policies);
+
+        String modesStr = opcUa.getOrDefault("securityModes", "Sign,SignAndEncrypt");
+        Set<String> modes = Arrays.stream(modesStr.split(","))
+                .map(String::trim)
+                .filter(m -> m.equals("Sign") || m.equals("SignAndEncrypt"))
+                .collect(Collectors.toSet());
+        if (modes.isEmpty()) modes = new HashSet<>(Set.of("Sign", "SignAndEncrypt"));
+        opcUaModesGroup.setValue(modes);
 
         updateAuthFieldsVisibility();
 

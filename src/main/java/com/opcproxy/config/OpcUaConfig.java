@@ -28,7 +28,14 @@ public class OpcUaConfig {
     private int defaultSamplingIntervalMs = 1000;
 
     /** Политики защищённых endpoint'ов (None добавляется всегда в менеджере). */
-    private List<String> enabledPolicies = List.of("None");
+    private List<String> enabledPolicies = List.of("Basic256Sha256");
+
+    /**
+     * Режимы сообщений для защищённых политик: Sign и/или SignAndEncrypt.
+     * Для каждой включённой политики создаётся endpoint на каждый режим —
+     * клиенты со старыми стеками (только Sign) тоже смогут подключиться.
+     */
+    private List<String> securityModes = List.of("Sign", "SignAndEncrypt");
 
     private String trustStoreDir = "pki/trusted";
     private String rejectedStoreDir = "pki/rejected";

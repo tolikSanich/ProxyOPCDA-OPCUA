@@ -103,6 +103,10 @@ app:
     enabled-policies:
       - None
       - Basic256Sha256
+    # Режимы сообщений для защищённых политик: endpoint на каждый режим
+    security-modes:
+      - Sign
+      - SignAndEncrypt
     trust-all-clients: true      # для стенда; прод = false
     pki-dir: pki
     trust-store-dir: pki/trusted
@@ -139,6 +143,14 @@ app:
     buffer-capacity: ${MQTT_BUFFER_CAPACITY:10000}
     # Интервал проверки конфигурации
     config-refresh-ms: ${MQTT_CONFIG_REFRESH_MS:5000}
+    outbox:
+      watch-interval-ms: 2000
+      enabled: true
+      dir: data/mqtt-outbox
+      max-bytes: 67108864          # 64 МиБ на буфер
+      max-segment-bytes: 4194304   # 4 МиБ на сегмент
+      sync-every-records: 64       # fsync каждые N записей (durability vs скорость)
+      coalesce-values: true        # при восстановлении VALUE → последнее на топик
     embedded:
       enabled: ${MQTT_EMBEDDED_ENABLED:true}
       port: ${MQTT_EMBEDDED_PORT:1883}
@@ -191,7 +203,7 @@ logging:
     org.eclipse.milo: WARN
     org.jinterop: WARN      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
     rpc: WARN
-    io.moquette: WARN      # встроенный брокер: INFO сыпет сессионными событиями
+    io.moquette: ERROR      # WARN «CONNACK is sent but…» при шторме даёт половину объёма
     io.netty: WARN   # низкоуровневый RPC-транспорт
     org.jinterop.dcom.core.JISession: ERROR   # prepareForReleaseRef WARN-шум при destroy сессий
     org.jinterop.dcom.core.PingObject: OFF
