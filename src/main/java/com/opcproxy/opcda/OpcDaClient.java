@@ -217,7 +217,7 @@ public class OpcDaClient {
     // Подключение
     // ================================================================
 
-    private static String translateConnectError(Throwable e) {
+    private static String translateConnectError(Throwable e, String host){
         String msg = e.getMessage() == null ? "" : e.getMessage();
         if (msg.contains("0xC0000001") || msg.contains("0xC0000002")) {
             return "Удалённый хост не отвечает (0xC0000001/STATUS_UNSUCCESSFUL). "
@@ -231,13 +231,45 @@ public class OpcDaClient {
                     "или блокируется файрволом. Оригинал: " + msg;
         }
         if (msg.contains("0x80070005") || msg.contains("Access is denied")) {
-            return "DCOM Access Denied: проверьте права учётки (domain\\user) в dcomcnfg → " +
-                    "My Computer → COM Security → Access/Launch Permissions. Оригинал: " + msg;
+            return "DCOM Access Denied (0x80070005): аутентификация ПРОШЛА (NTLM принят), отказ "
+                    + "на этапе прав запуска/доступа. На ЦЕЛИ (для локальной цели — на самом "
+                    + "компьютере шлюза): dcomcnfg → Component Services → Computers → My Computer → "
+                    + "Properties → COM Security → Launch and Activation Permissions → Edit Default → "
+                    + "добавить учётку OPC: Local+Remote Launch, Local+Remote Activation; "
+                    + "Access Permissions → Local+Remote Access (плюс ANONYMOUS LOGON — для "
+                    + "DA-callback сервера в шлюз). Если у AppID сервера стоит custom security — "
+                    + "выдать права в самом узле AppID. Контроль: удалённая native-активация под этой "
+                    + "учёткой должна возвращать объект без исключения. Оригинал: " + msg;
         }
         if (msg.contains("0x80040154") || msg.contains("Class not registered")) {
             return "ProgID/CLSID не зарегистрирован на удалённом хосте. " +
                     "Укажите ProgID\\{CLSID} вручную. Оригинал: " + msg;
         }
+        if (msg.contains("0x80080005")) {
+            return "CO_E_SERVER_EXEC_FAILURE (0x80080005): RPC и права пройдены — SCM запустил "
+                    + "процесс сервера, но тот не завершил регистрацию. Для exe-серверов в "
+                    + "режиме 'launching user' это нестабильно; для Matrikon рекомендация вендора "
+                    + "— установить как NT-сервис (/SERVICE). Проверьте запуск exe вручную под "
+                    + "учёткой OPC на цели. Оригинал: " + msg;
+        }
+
+        if (msg.contains("0x80010111")) {
+            return "RPC_E_INVALID_HEADER (0x80010111): DCOM-активация отклонила наш запрос "
+                    + "(код возвращён в теле ответа, не RPC-fault). Провод верен: NTLM пройден, "
+                    + "запрос подписан/зашифрован (auth level 6, auth_len=16 — подтверждено "
+                    + "захватом), сервер принимает подпись (ответы приходят подписанными; "
+                    + "Matrikon этой же цели доходит до запуска процесса). Нативная активация тех "
+                    + "же CLSID под той же учёткой проходит → осталась разница в байтах "
+                    + "RemoteActivation-запроса. Запустите с -Dapp.opcda.dump-remact=true и "
+                    + "пришлите лог [REMACT REQUEST UNSEALED]. Оригинал: "
+                    + "…Дельты против native устранены (10-байтный хвост удалён, "
+                    + "COMVERSION 5.7). Если ошибка осталась: (1) проверьте, запущены ли "
+                    + "процессы серверов на цели — похоже, 0x80010111 возникает только при "
+                    + "наличии уже зарегистрированного класса; (2) снимите reference-захват "
+                    + "native-активации (arOPC/PowerShell) и пришлите REMACT-кадр для диффа. "
+                    + "Оригинал: " + msg;
+        }
+
         if (msg.contains("getDualStringArrayForOxid")) {
             return "Сервер вернул неполный DCOM-ответ активации (типично для DeltaV/" +
                     "Honeywell). Включите disableSessionSecurity=true для этого подключения. "
@@ -299,7 +331,7 @@ public class OpcDaClient {
                 publishState(ConnectionState.CONNECTING, ConnectionState.DISCONNECTED, e.getMessage());
                 cleanupScheduler();
                 connected.set(false);
-                String friendly = translateConnectError(e);
+                String friendly = translateConnectError(e, connectionConfig.getHost());
                 log.warn("Failed to connect to OPC DA server '{}': {} ({})",
                         connectionConfig.getName(), friendly, e.getClass().getSimpleName());
                 log.debug("Failed to connect to OPC DA server (stack): {}",

@@ -49,7 +49,9 @@ public class Server
 
     private boolean defaultActive = true;
     /** true (default, как в оригинале Utgard). false — для DeltaV/AIM.OPC, где NTLM session security ломает активацию. */
-    private boolean useSessionSecurity = true;
+    private boolean useSessionSecurity = Boolean.getBoolean("app.opcda.session-security");
+    /** NTLMv2 в AUTH3. true (default): цели с LmCompatibilityLevel >= 3 не принимают NTLMv1. */
+    private boolean useNTLMv2 = Boolean.parseBoolean(System.getProperty("app.opcda.ntlmv2", "true"));
 
 
     private int defaultUpdateRate = 1000;
@@ -76,6 +78,9 @@ public class Server
     }
     public void setUseSessionSecurity(boolean value) {
         this.useSessionSecurity = value;
+    }
+    public void setUseNTLMv2(boolean value) {
+        this.useNTLMv2 = value;
     }
     /**
      * Gets the scheduler for the server. Note that this scheduler might get blocked for
@@ -109,7 +114,7 @@ public class Server
             {
                 this.session = JISession.createSession ( this.connectionInformation.getDomain (), this.connectionInformation.getUser (), this.connectionInformation.getPassword () );
                 this.session.useSessionSecurity(this.useSessionSecurity);
-                this.session.useNTLMv2(true);
+                this.session.useNTLMv2(this.useNTLMv2);
                 this.session.setGlobalSocketTimeout ( socketTimeout );
                 this.comServer = new JIComServer ( JIClsid.valueOf ( this.connectionInformation.getClsid () ), this.connectionInformation.getHost (), this.session );
             }
@@ -117,7 +122,7 @@ public class Server
             {
                 this.session = JISession.createSession ( this.connectionInformation.getDomain (), this.connectionInformation.getUser (), this.connectionInformation.getPassword () );
                 this.session.useSessionSecurity(this.useSessionSecurity);
-                this.session.useNTLMv2(true);
+                this.session.useNTLMv2(this.useNTLMv2);
                 this.session.setGlobalSocketTimeout ( socketTimeout );
                 this.comServer = new JIComServer ( JIProgId.valueOf ( this.connectionInformation.getProgId () ), this.connectionInformation.getHost (), this.session );
                 logger.debug("j-Interop DCOM security: sessionSecurity={}, ntlmV2={}",

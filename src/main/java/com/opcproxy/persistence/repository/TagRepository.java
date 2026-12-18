@@ -102,5 +102,13 @@ public interface TagRepository extends JpaRepository<Tag, Long>,
     /** S-9-подготовка: имена одним запросом (уникальные имена при массовых операциях). */
     @Query("select t.name from Tag t")
     List<String> findAllNames();
+    /** Registry-sync: id→name без загрузки entity. */
+    @Query("select t.id as id, t.name as name from Tag t")
+    List<IdName> findAllIdNames();
+
+    interface IdName {
+        Long getId();
+        String getName();
+    }
 
 }

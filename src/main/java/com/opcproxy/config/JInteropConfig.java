@@ -20,12 +20,18 @@ public class JInteropConfig {
     @Value("${app.opcda.socket-timeout-ms:15000}")
     private int socketTimeoutMs;
 
+    /** Глобальный включатель NTLM session security (sign/seal). DANGER: ломает активацию на части хостов (0x80010111). */
+    @Value("${app.opcda.session-security:false}")
+    private boolean sessionSecurity;
+
     @PostConstruct
     public void configure() {
         System.setProperty("rpc.socketTimeout", String.valueOf(socketTimeoutMs));
         System.setProperty("java.net.preferIPv4Stack", "true");
-        log.info("j-Interop configured: rpc.socketTimeout={} ms, preferIPv4Stack=true. "
-                        + "NTLM signing/sealing is applied by patched JIComServer (session security).",
-                socketTimeoutMs);
+        // Server/OpcDaClient/Discovery — не Spring-бины: параметр идёт системным свойством
+        System.setProperty("app.opcda.session-security", String.valueOf(sessionSecurity));
+        log.info("j-Interop configured: rpc.socketTimeout={} ms, preferIPv4Stack=true, "
+                        + "session-security(sign/seal)={}",
+                socketTimeoutMs, sessionSecurity);
     }
 }

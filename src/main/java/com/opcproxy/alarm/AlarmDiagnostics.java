@@ -29,6 +29,13 @@ public class AlarmDiagnostics {
             int withAttrs = 0, withActivePreset = 0, inRegistry = 0, withAlarmAttr = 0, alarmTrue = 0;
 
             for (Tag t : all) {
+                // ФИКС: наличие в реестре считаем для ВСЕХ тегов. Раньше счётчик
+                // стоял после фильтра «attributes пусто» — при attributes=0 у всех
+                // тегов вывод «в реестре=0» был артефактом фильтра (реестр при этом
+                // был заполнен). Вводил в заблуждение при разборе инцидентов.
+                if (registry.getTagValue(t.getId()).isPresent()) {
+                    inRegistry++;
+                }
                 String a = t.getAttributes();
                 if (a == null || a.isBlank()) continue;
                 withAttrs++;
@@ -55,7 +62,11 @@ public class AlarmDiagnostics {
             log.info("ALARM-DIAG: тегов={} | attributes={} | активных уставок={} | в реестре={} "
                             + "| c .alarm-атрибутами={} | сейчас в аларме={} | строк в alarm_event={}",
                     all.size(), withAttrs, withActivePreset, inRegistry, withAlarmAttr, alarmTrue, rows);
-
+            if (inRegistry == 0 && !all.isEmpty()) {
+                log.warn("ALARM-DIAG: НИ ОДИН тег не найден в TagRegistry — реальная дыра "
+                        + "(не путать с attributes): проверьте TagRegistry.init() и "
+                        + "TagConfigChangedEvent после правок БД в обход TagService");
+            }
             if (withAttrs == 0) {
                 log.warn("ALARM-DIAG: ни у одного тега нет attributes → задайте уставки в карточке тега (вкладка Алармы)");
             } else if (withActivePreset == 0) {

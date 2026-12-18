@@ -669,7 +669,6 @@ public final class JIComServer extends Stub
         this.session.setStub ( this );
         this.session.setStub2 ( new JIRemUnknownServer ( session, this.remunknownIPID, getAddress () ) );
     }
-
     private void init() throws JIException
     {
         if ( this.remoteActivation != null && this.remoteActivation.isActivationSuccessful () )
@@ -713,64 +712,43 @@ public final class JIComServer extends Stub
             this.remoteActivation = null;
             throw new JIException ( e1 );
         }
-        finally
+
+        // ФИКС: проверка вынесена ИЗ finally. throw в finally подавлял исходное
+        // исключение из catch и делал код с getHresult() ниже недостижимым —
+        // реальный HRESULT активации никогда не попадал в лог.
+        if ( this.remoteActivation == null || !this.remoteActivation.isActivationSuccessful () )
         {
-            // Д-7 (лог 08.10 12:14:13, DeltaV): j-Interop 2.1.8 теряет HRESULT активации —
-            // при отклонении IRemoteActivation OBJREF приходит без OXID-bindings, и следом
-            // падал NPE getDualStringArrayForOxid() без кода причины. Отдаём читаемую ошибку.
-            if (this.remoteActivation == null || !this.remoteActivation.isActivationSuccessful ())
+            final int hresult = this.remoteActivation == null ? 0 : this.remoteActivation.getHresult ();
+            final String msg = "DCOM RemoteActivation отклонена: цель " + getAddress ()
+                    + ", CLSID {" + this.clsid + "}, HRESULT=0x" + String.format ( "%08X", hresult )
+                    + ". " + activationHint ( hresult );
+            logger.error ( msg );
+            if ( attachcomplete )
             {
-                final String msg = "DCOM-активация отклонена целью " + getAddress ()
-                        + " (CLSID " + this.clsid + "): OXID-bindings не возвращены. "
-                        + "Типовые причины: (1) DCOM Launch/Activation permissions для учётной записи "
-                        + "на цели (dcomcnfg → ApplicationID сервера → Безопасность); (2) запрет удалённой "
-                        + "активации политикой/антивирусом; (3) несовместимость NTLM session security — "
-                        + "тест: -Dapp.opcda.session-security=false.";
-                logger.error ( msg );
-                if ( attachcomplete && this.remoteActivation == null )
+                try
                 {
-                    try
-                    {
-                        detach ();
-                    }
-                    catch ( final IOException e )
-                    {
-                        logger.warn ( "Unable to detach during init", e );
-                    }
+                    detach ();
                 }
-                throw new RuntimeException(msg);
+                catch ( final IOException e )
+                {
+                    logger.warn ( "Unable to detach after failed activation", e );
+                }
             }
-
-            //the only time remactivation will be null will be case of an exception.
-
+            throw new JIException ( hresult != 0 ? hresult : JIErrorCodes.RPC_E_UNEXPECTED, msg );
         }
 
         // Now will setup syntax for IRemUnknown and the address.
         this.syntax = "00000143-0000-0000-c000-000000000046:0.0";
-        //now for the new ip and the port.
 
-        // P0-ФИКС: RemoteActivation мог вернуть RPC-OK, но без OXID-bindings
-// (встречается у Emerson DeltaV, некоторых Honeywell/ABB-серверов).
-// Раньше это давало NPE на getStringBindings() — неотличимо от бага клиента.
-        if ( !this.remoteActivation.isActivationSuccessful() )
+        if ( this.remoteActivation.getDualStringArrayForOxid () == null )
         {
-            throw new JIException(
-                    this.remoteActivation.getHresult(),
-                    "DCOM RemoteActivation failed for CLSID {" + this.clsid + "}, HRESULT=0x"
-                            + Integer.toHexString( this.remoteActivation.getHresult() )
-                            + ". Проверьте Launch/Access permissions в dcomcnfg на удалённом хосте "
-                            + "и совпадение учётной записи (domain\\user)." );
-        }
-        if ( this.remoteActivation.getDualStringArrayForOxid() == null )
-        {
-            throw new JIException(
+            throw new JIException (
                     JIErrorCodes.RPC_E_UNEXPECTED,
                     "RemoteActivation вернул пустой OXID для CLSID {" + this.clsid + "}. "
-                            + "Типичные причины: (1) OPC-сервер не поддерживает IRemoteActivation "
-                            + "в ожидаемом формате — укажите CLSID явно (ProgID\\{CLSID}); "
-                            + "(2) NTLM session security (sign/seal) несовместимо — попробуйте "
-                            + "отключить useSessionSecurity(); (3) нестандартный DCOM-стек "
-                            + "(DeltaV/Honeywell). Проверьте dcomcnfg на сервере." );
+                            + "Типичные причины: (1) вместо CLSID указан AppID — сверьте "
+                            + "HKCR\\CLSID\\{...}\\AppID; (2) NTLM session security (sign/seal) "
+                            + "несовместимо — попробуйте useSessionSecurity(false); "
+                            + "(3) нестандартный DCOM-стек. Проверьте dcomcnfg на сервере." );
         }
         final JIStringBinding[] bindings = this.remoteActivation.getDualStringArrayForOxid ().getStringBindings ();
         int i = 0;
@@ -781,36 +759,24 @@ public final class JIComServer extends Stub
         while ( i < bindings.length )
         {
             binding = bindings[i];
-            if ( binding.getTowerId () != 0x07 ) //this means, even though I asked for TCPIP something else was supplied, noticed this in win2k.
+            if ( binding.getTowerId () != 0x07 )
             {
                 i++;
                 continue;
             }
-            //get the one with IP address
             int index = binding.getNetworkAddress ().indexOf ( "." );
             if ( index != -1 )
             {
-                try
+                index = binding.getNetworkAddress ().indexOf ( "[" );
+                if ( index != -1 && binding.getNetworkAddress ().substring ( 0, index ).equalsIgnoreCase ( targetAddress ) )
                 {
-                    //Integer.parseInt(binding.getNetworkAddress().substring(0,index));
-                    index = binding.getNetworkAddress ().indexOf ( "[" );//this contains the port
-                    if ( index != -1 && binding.getNetworkAddress ().substring ( 0, index ).equalsIgnoreCase ( targetAddress ) )
-                    {
-                        break;
-                    }
-                }
-                catch ( final NumberFormatException e )
-                {
-
+                    break;
                 }
             }
             else
             {
-                //can only come for the name, saving it incase nothing matches the target address
-                //then we are not sure which is the right IP and which might be virtual, refer to
-                //issue faced by Igor.
                 nameBinding = binding;
-                index = binding.getNetworkAddress ().indexOf ( "[" );//this contains the port
+                index = binding.getNetworkAddress ().indexOf ( "[" );
                 if ( binding.getNetworkAddress ().substring ( 0, index ).equalsIgnoreCase ( targetAddress ) )
                 {
                     break;
@@ -823,9 +789,13 @@ public final class JIComServer extends Stub
         {
             binding = nameBinding;
         }
-        //will use this last binding .
-        //and currently only TCPIP is supported.
-        //now set the NTLMv2 Session Security.
+        if ( binding == null )
+        {
+            throw new JIException ( JIErrorCodes.RPC_E_UNEXPECTED,
+                    "RemoteActivation не вернул ни одного TCP/IP-биндинга для CLSID {"
+                            + this.clsid + "}. Проверьте, что сервер слушает ncacn_ip_tcp." );
+        }
+
         if ( this.session.isSessionSecurityEnabled () )
         {
             super.getProperties ().setProperty ( "rpc.ntlm.seal", "true" );
@@ -835,18 +805,39 @@ public final class JIComServer extends Stub
             super.getProperties ().setProperty ( "rpc.ntlm.ntlm2", "true" );
         }
 
-        String address = binding.getNetworkAddress (); //this will always have the port.
+        String address = binding.getNetworkAddress ();
         final int index = address.indexOf ( "[" );
-        final String hostname = binding.getNetworkAddress ().substring ( 0, index );
-        final String ipAddr = JISystem.getIPForHostName ( hostname ); //to use the binding supplied by the user.
-        if ( ipAddr != null )
+        final String hostname = index > 0 ? address.substring ( 0, index ) : address;
+        final String ipAddr = JISystem.getIPForHostName ( hostname );
+        if ( ipAddr != null && index > 0 )
         {
             address = ipAddr + address.substring ( index );
         }
 
-        //and currently only TCPIP is supported.
         setAddress ( "ncacn_ip_tcp:" + address );
         this.remunknownIPID = this.remoteActivation.getIPID ();
+    }
+    /** Расшифровка HRESULT активации — чтобы лог сразу указывал на причину. */
+    private static String activationHint ( final int hresult )
+    {
+        return switch ( hresult )
+        {
+            case 0x80040154 -> "REGDB_E_CLASSNOTREG: класс не зарегистрирован. "
+                    + "Частая причина — в поле указан AppID вместо CLSID "
+                    + "(сверьте HKCR\\CLSID\\{...} и его подраздел AppID).";
+            case 0x80070005 -> "E_ACCESSDENIED: нет прав Launch/Activation. "
+                    + "dcomcnfg → DCOM Config → узел с AppID сервера → Security → "
+                    + "Launch and Activation Permissions → Customize → учётка с Remote Launch/Activation.";
+            case 0x80080005 -> "CO_E_SERVER_EXEC_FAILURE: процесс сервера не запустился. "
+                    + "Identity = The interactive user требует активной сессии — войдите в систему на цели.";
+            case 0x8000401A -> "CO_E_RUNAS_LOGON_FAILURE: неверная учётка в Identity узла AppID.";
+            case 0x80004015 -> "CO_E_WRONG_SERVER_IDENTITY: несовпадение identity сервера.";
+            case 0x800706BA -> "RPC_S_SERVER_UNAVAILABLE: RPC недоступен (служба RpcSs / файрвол).";
+            case 0x800706D9 -> "EPT_S_NOT_REGISTERED: нет доступных эндпоинтов (динамические порты закрыты).";
+            case 0 -> "HRESULT не возвращён: цель ответила без OBJREF. "
+                    + "Проверьте CLSID, права на AppID и что сервер зарегистрирован как LocalServer32.";
+            default -> "Проверьте dcomcnfg на цели (AppID сервера → Security) и совпадение учётной записи.";
+        };
     }
 
     //Will give a call to IRemUnknown for the passed IID.

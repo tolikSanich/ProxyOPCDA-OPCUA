@@ -156,20 +156,32 @@ public class ConnectionPoller implements Runnable {
 
     private boolean establishSubscription(List<Tag> tags, long period, String name) throws Exception {
 
-        // FIX: j-Interop 2.1.8 падает (NPE в VariantBody.decode) на JICurrency, JIArray,
-        // и тегах с намеренной ошибкой чтения/записи (Read Error, Write Error, Write Only).
-        // Фильтруем их, чтобы SyncAccess не умирал и не рвал DCOM-канал.
+        // D-11: фильтр заведомо нечитаемых item'ов — ДО выбора Async20/SyncAccess.
+        // Раньше действовал только в SyncAccess-ветке: Async20 падал NPE в
+        // VariantBody.decode (JICurrency/JIArray/write-only) и ронял весь канал.
+        int total = tags.size();
+        List<Tag> usable = tags.stream()
+                .filter(t -> !isUnsupportedItem(t))
+                .collect(Collectors.toList());
+        int filteredOut = total - usable.size();
+        if (filteredOut > 0) {
+            log.info("'{}': отфильтровано {} заведомо нечитаемых item'ов (из {})",
+                    name, filteredOut, total);
+        }
 
-        if (tags.isEmpty()) {
-            log.warn("'{}': All tags filtered out (unsupported types), stopping subscription", name);
+        if (usable.isEmpty()) {
+            if (total > 0) {
+                log.warn("'{}': все {} тегов отфильтрованы (типы, не поддержанные j-Interop) — подписка не создаётся",
+                        name, total);
+            }
             try { client.stopSubscription(); } catch (Exception e) { log.debug("'{}': {}", name, e.getMessage()); }
             return true;
         }
 
         if (client.isAsyncSupported() && !Boolean.TRUE.equals(client.getConnectionConfig().getDisableAsync20())) {
             try {
-                client.subscribeAsyncAll(tags, period, this::onValue);
-                log.info("'{}': Async20 subscription established ({} tags)", name, tags.size());
+                client.subscribeAsyncAll(usable, period, this::onValue);
+                log.info("'{}': Async20 subscription established ({} tags)", name, usable.size());
                 return true;
             } catch (Exception e) {
                 log.warn("'{}': Async20 failed ({}), switching to SyncAccess",
@@ -178,38 +190,24 @@ public class ConnectionPoller implements Runnable {
             }
         }
         try {
-            tags = tags.stream()
-                    .filter(t -> {
-                        String id = t.getSourceItemId();
-                        if (id == null) return false;
-                        String lower = id.toLowerCase(Locale.ROOT);
-
-                        // Существующий фильтр
-                        if (lower.contains("uint8") || lower.contains("uint16")) {
-                            log.debug("Filtered unsupported UInt item '{}' from subscription", id);
-                            return false;
-                        }
-
-                        // НОВЫЙ ФИЛЬТР: Matrikon роняет сессию на Write Only / ArrayOf /
-                        // Read Error / Write Error, а также на VT_CY (Money) и массиве
-                        // качеств (Qualities) — j-Interop 2.1.8 NPE в VariantBody.decode.
-                        if (lower.contains("write only") || lower.contains("arrayof")
-                                || lower.contains("read error") || lower.contains("write error")
-                                || lower.endsWith(".money") || lower.endsWith(".qualities")) {
-                            log.debug("Filtered problematic item '{}' from subscription", id);
-                            return false;
-                        }
-
-                        return true;
-                    })
-                    .collect(Collectors.toList());
-            int n = client.subscribeAll(tags, period, this::onValue);
-            log.info("'{}': SyncAccess established ({} of {} tags)", name, n, tags.size());
+            int n = client.subscribeAll(usable, period, this::onValue);
+            log.info("'{}': SyncAccess established ({} of {} tags)", name, n, usable.size());
             return true;
         } catch (Exception e) {
             log.warn("'{}': SyncAccess failed: {}", name, e.getMessage());
             throw e;
         }
+    }
+
+    /** D-11: j-Interop 2.1.8 NPE в VariantBody.decode на этих item'ах — подписку на них не создаём. */
+    private static boolean isUnsupportedItem(Tag t) {
+        String id = t.getSourceItemId();
+        if (id == null) return true;
+        String lower = id.toLowerCase(Locale.ROOT);
+        return lower.contains("uint8") || lower.contains("uint16")
+                || lower.contains("write only") || lower.contains("arrayof")
+                || lower.contains("read error") || lower.contains("write error")
+                || lower.endsWith(".money") || lower.endsWith(".qualities");
     }
 
     private void onValue(Long tagId, Object value, String quality, Instant ts) {

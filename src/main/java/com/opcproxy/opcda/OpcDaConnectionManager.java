@@ -218,6 +218,10 @@ public class OpcDaConnectionManager {
         boolean forcedNow = !forceDisconnected.contains(connectionId);
         if (forcedNow) {
             forceDisconnected.add(connectionId);
+            log.warn("Подключение {}: Force Disconnect активен — авто-реконнект остановлен "
+                            + "до снятия (кнопка Detach на экране Servers & Tags). "
+                            + "Теги стоят в Bad_DisconnectedByUser.",
+                    connectionId);
         } else {
             forceDisconnected.remove(connectionId);
         }
@@ -429,7 +433,10 @@ public class OpcDaConnectionManager {
      * перепроверяют shouldTry (backoff), поэтому гонка с lifecycle-подключением безопасна.
      */
     private void dispatchReconnect(Long id) {
-        if (!reconnectInFlight.add(id)) return;          // уже в полёте с прошлого тика
+        // Ручной разрыв / фатальная ошибка: реконнект не нужен вовсе — не спавним ВТ
+        // и не берём слот reconnectInFlight (иначе каждые 5 с холостая задача).
+        if (forceDisconnected.contains(id)) return;
+        if (!reconnectInFlight.add(id)) return;          // уже в полёте с прошлого тика     // уже в полёте с прошлого тика
         Thread.ofVirtual().name("auto-reconnect-" + id).start(() -> {
             try {
                 if (!shouldTry(id)) return;              // backoff мог уйти вперёд
@@ -452,7 +459,9 @@ public class OpcDaConnectionManager {
         l.lock();
         try {
             if (forceDisconnected.contains(id)) {
-                log.debug("attemptReconnect cancelled for {}: forceDisconnected active", id);
+                log.warn("attemptReconnect  отклонён: у подключения {} активен Force Disconnect "
+                        + "(фатальная ошибка или ручной разрыв). Снимите его на экране "
+                        + "Servers & Tags (колонка Detach) или перезапустите шлюз.", id);
                 return;
             }
             OpcDaClient client = clients.get(id);

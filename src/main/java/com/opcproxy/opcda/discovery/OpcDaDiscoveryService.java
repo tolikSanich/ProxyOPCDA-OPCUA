@@ -214,7 +214,10 @@ public class OpcDaDiscoveryService {
         JISession session = null;
         try {
             session = JISession.createSession(domain, user, pass);
-            session.useSessionSecurity(true);
+            // Session security — тем же глобальным ключом, что и подключение (app.opcda.session-security).
+            // Хардкод true ломал активацию OpcEnum (0x80010111) на тех же хостах,
+            // где sign/seal не работает и для самого сервера DA.
+            session.useSessionSecurity(Boolean.getBoolean("app.opcda.session-security"));
             session.useNTLMv2(true);
             session.setGlobalSocketTimeout(Integer.getInteger("rpc.socketTimeout", 15000));
 

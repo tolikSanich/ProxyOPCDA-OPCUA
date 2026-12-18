@@ -160,7 +160,7 @@ app:
     separator: ";"
     encoding: "UTF-8"
   opcda:
-    session-security: false
+    session-security: true
     notfound-recheck-ms: 300000      # B5: период речеки Bad_NotFound
     reconnect-check-interval-ms: 5000
     socket-timeout-ms: 15000
@@ -194,6 +194,9 @@ server:
 logging:
   level:
     root: WARN
+    org.jinterop.dcom.core.JIComServer: DEBUG
+    org.jinterop: DEBUG      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
+    rpc: DEBUG
     com.opcproxy.mqtt: WARN
     com.opcproxy.opcda: DEBUG
     com.opcproxy: INFO
@@ -201,8 +204,6 @@ logging:
     com.opcproxy.opcua: INFO
     com.opcproxy.calc: ERROR
     org.eclipse.milo: WARN
-    org.jinterop: WARN      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
-    rpc: WARN
     io.moquette: ERROR      # WARN «CONNACK is sent but…» при шторме даёт половину объёма
     io.netty: WARN   # низкоуровневый RPC-транспорт
     org.jinterop.dcom.core.JISession: ERROR   # prepareForReleaseRef WARN-шум при destroy сессий

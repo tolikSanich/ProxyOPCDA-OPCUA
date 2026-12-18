@@ -91,6 +91,8 @@ public class ConnectionsDialog extends Dialog {
 
     private final Checkbox simulateWhenOfflineCheckbox =
             new Checkbox("Имитация при недоступном сервере");
+    private final Checkbox disableSessionSecurityCheckbox =
+            new Checkbox("Отключить NTLM session security (sign/seal)");
 
     private final Binder<OpcDaConnection> binder = new Binder<>(OpcDaConnection.class);
     private OpcDaConnection currentConnection;
@@ -208,6 +210,9 @@ public class ConnectionsDialog extends Dialog {
         simulateWhenOfflineCheckbox.setHelperText(
                 "Если включено — теги с имитацией продолжают передавать данные, " +
                         "когда OPC DA сервер недоступен. Если выключено — гаснут в Bad_NotConnected.");
+        disableSessionSecurityCheckbox.setHelperText(
+                "Для целей, отвергающих подписанный DCOM-канал (0x80010111 / DeltaV). "
+                        + "Отключает sign/seal только для этого подключения.");
         autoNameCheckbox.addValueChangeListener(e -> updateAutoName());
         hostField.addBlurListener(e -> {
             maybeResolveDomain();
@@ -440,6 +445,9 @@ public class ConnectionsDialog extends Dialog {
         binder.bind(simulateWhenOfflineCheckbox,
                 OpcDaConnection::getSimulateWhenOffline,
                 OpcDaConnection::setSimulateWhenOffline);
+        disableSessionSecurityCheckbox.setHelperText(
+                "Для целей, отвергающих подписанный DCOM-канал (0x80010111 / DeltaV). "
+                        + "Отключает sign/seal только для этого подключения.");
         binder.bind(descriptionArea, OpcDaConnection::getDescription, OpcDaConnection::setDescription);
     }
 
@@ -484,7 +492,7 @@ public class ConnectionsDialog extends Dialog {
         // ... в layout.add(...) вместо прежних rowIds, mismatchWarning:
         layout.add(nameField, autoNameCheckbox, rowHost, hostDomainHint,
                 detectedServersBox, checkIdsCheckbox, rowIds, mismatchWarning, rowUser,
-                rowMode, enabledCheckbox, simulateWhenOfflineCheckbox, descriptionArea);
+                rowMode, enabledCheckbox, simulateWhenOfflineCheckbox, disableSessionSecurityCheckbox, descriptionArea);
 
         testButton.addThemeVariants(ButtonVariant.LUMO_CONTRAST);
         testButton.addClickListener(e -> testConnection());
