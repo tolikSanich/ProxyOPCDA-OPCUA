@@ -7,6 +7,7 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
+
 import java.time.LocalDateTime;
 
 @AllArgsConstructor
@@ -32,11 +33,15 @@ public class OpcDaConnection implements Auditable {
     private String progIdOrClsid;
 
     /**
-     * @deprecated Этап 9: креды перенесены в {@code user_opc} +
+     * Этап 9 (legacy-транспорт): креды перенесены в {@code user_opc} +
      * {@code opc_da_connection_user_opc}. Для сохранённых подключений всегда NULL.
      * Поле оставлено только как переносчик plaintext/ENC при тесте
      * несохранённого подключения (entity без id, ConnectionTestService).
      * Удалить вместе с колонкой после перевода теста на явные креды.
+     *
+     * <p>Тег {@code @deprecated} намеренно не используется: поле активно
+     * участвует в тесте подключения, аннотация дала бы каскад предупреждений
+     * во всех вызывающих классах.
      */
     @jakarta.persistence.Transient
     private String username;
@@ -48,14 +53,8 @@ public class OpcDaConnection implements Auditable {
     @jakarta.persistence.Transient
     private String passwordEncrypted;
 
-    // ДОБАВЛЕНО: Явное указание колонки с дефолтным значением
     @Column(name = "domain", nullable = false, columnDefinition = "VARCHAR(255) DEFAULT ''")
     private String domain = "";
-
-    /**
-     * @deprecated Этап 9: см. {@link #username}. Значение из БД больше не участвует
-     * в подключении — резолвер отвергает legacy для entity с id.
-     */
 
     @Enumerated(EnumType.STRING)
     @Column(name = "default_read_mode", nullable = false)
@@ -71,6 +70,7 @@ public class OpcDaConnection implements Auditable {
     private Boolean enabled = true;
 
     private String description;
+
     // ---- DeltaV / AIM.OPC support ----
 
     /**
@@ -102,6 +102,22 @@ public class OpcDaConnection implements Auditable {
             columnDefinition = "BOOLEAN NOT NULL DEFAULT FALSE")
     private Boolean simulateWhenOffline = false;
 
+    /**
+     * В2: публиковать теги этого подключения в OPC UA.
+     * false — узлы тегов сервера не создаются в AddressSpace; опрос DA продолжается.
+     * columnDefinition с DEFAULT — для ddl-auto:update на существующей таблице.
+     */
+    @Column(name = "publish_ua", nullable = false,
+            columnDefinition = "BOOLEAN NOT NULL DEFAULT TRUE")
+    private Boolean publishUa = true;
+
+    /**
+     * В2: публиковать теги этого подключения в MQTT.
+     * false — значения не уходят брокеру; опрос DA и OPC UA не затрагиваются.
+     */
+    @Column(name = "publish_mqtt", nullable = false,
+            columnDefinition = "BOOLEAN NOT NULL DEFAULT TRUE")
+    private Boolean publishMqtt = true;
 
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;

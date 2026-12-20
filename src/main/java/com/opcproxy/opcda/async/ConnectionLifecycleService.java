@@ -34,7 +34,17 @@ public class ConnectionLifecycleService {
         log.info("Lifecycle: {} для подключения {}", event.type(), id);
         switch (event.type()) {
             // UPDATED требует rebind: tryConnect() при живом клиенте — no-op
-            case CREATED, ENABLED -> scheduleConnect(id, false);
+            case CREATED, ENABLED -> {
+                // Явное включение пользователем = намерение подключиться.
+                // Force Disconnect — отдельный флаг и переживает enabled:
+                // без сброса ENABLED уходил в tryConnect и молча отменялся
+                // ("forceDisconnected active (pre-lock)"), UI не показывал причины.
+                if (connectionManager.isForceDisconnected(id)) {
+                    log.info("Lifecycle: подключение {} включено — снимаю Force Disconnect", id);
+                    connectionManager.toggleForceDisconnect(id);
+                }
+                scheduleConnect(id, false);
+            }
             case UPDATED, RECONNECT -> scheduleConnect(id, true);
             case DISABLED, DELETED -> scheduleDisconnect(id);
         }

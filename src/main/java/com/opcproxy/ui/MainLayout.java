@@ -64,25 +64,25 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         SideNav nav = new SideNav();
 
         // Общие для всех аутентифицированных (просмотр)
-        nav.addItem(new SideNavItem("Servers & Tags", MasterDetailView.class));
+        nav.addItem(new SideNavItem("Серверы и теги", MasterDetailView.class));
         nav.addItem(new SideNavItem("Иерархия", HierarchyView.class, VaadinIcon.SITEMAP.create()));
         nav.addItem(new SideNavItem("Тренды", TrendsView.class, VaadinIcon.CHART.create()));
         nav.addItem(new SideNavItem("Журнал алармов", AlarmJournalView.class, VaadinIcon.BELL.create()));
 
         // ADMIN + OPERATOR: экраны с мутациями (импорт CSV, управление брокером)
         if (UiRoles.canEdit()) {
-            nav.addItem(new SideNavItem("Import/Export", ImportExportView.class));
-            nav.addItem(new SideNavItem("MQTT Dashboard", MqttDashboardView.class));
+            nav.addItem(new SideNavItem("Импорт и экспорт", ImportExportView.class));
+            nav.addItem(new SideNavItem("Панель MQTT", MqttDashboardView.class));
         }
 
         // Только ADMIN (ТЗ §5.10): пользователи, справочник кредов, аудит,
         // настройки, приёмка, миграция. Дублируется аннотациями на views —
         // прямой ввод URL тоже отсекается NavigationAccessControl.
         if (UiRoles.isAdmin()) {
-            nav.addItem(new SideNavItem("Users", UsersView.class));
-            nav.addItem(new SideNavItem("Users OPC", UsersOpcView.class));
-            nav.addItem(new SideNavItem("Audit", AuditView.class));
-            nav.addItem(new SideNavItem("Settings", SettingsView.class));
+            nav.addItem(new SideNavItem("Учётные записи OPC", UsersView.class));
+            nav.addItem(new SideNavItem("Учётные записи OPC", UsersOpcView.class));
+            nav.addItem(new SideNavItem("Аудит", AuditView.class));
+            nav.addItem(new SideNavItem("Настройки", SettingsView.class));
 //            nav.addItem(new SideNavItem("Приёмка", AcceptanceView.class, VaadinIcon.CLIPBOARD_CHECK.create()));
 //            nav.addItem(new SideNavItem("Миграция учётных данных",
 //                    CredentialsMigrationView.class, VaadinIcon.KEY.create()));

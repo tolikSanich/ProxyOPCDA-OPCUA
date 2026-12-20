@@ -66,8 +66,14 @@ public class TagRegistry {
                 disabled++;
             }
         }
+        // Виртуальные _status создаются ТОЛЬКО при useDefaultValue=true.
+        // Прежний лог подставлял tagValues.size() в оба placeholder и обещал
+        // «+260 _status» при фактическом одном — диагностика вводила в заблуждение.
+        long statusCount = tagValuesByName.keySet().stream()
+                .filter(TagRegistry::isStatusTag)
+                .count();
         log.info("Tag Registry initialized: {} tags (+{} _status virtual, {} disabled)",
-                tagValues.size(), tagValues.size(), disabled);
+                tagValues.size(), statusCount, disabled);
     }
 
     private boolean shouldApplyDefaultValue(String quality) {

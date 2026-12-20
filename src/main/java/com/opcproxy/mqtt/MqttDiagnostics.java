@@ -37,31 +37,49 @@ public class MqttDiagnostics {
             boolean embedded = props.getEmbedded() != null && props.getEmbedded().isEnabled();
             boolean connected = publisher.isConnected();
 
-            String url = setting("mqtt.brokerUrl",
-                    env.getProperty("app.mqtt.broker-url", "tcp://localhost:1883"));
+            // Ключи приведены к тем, что реально пишет MqttSettingsApplier:
+            // mqtt.broker (не brokerUrl) и mqtt.embeddedPort (не embedded.port).
+            // Прежние имена не существовали — диагностика всегда показывала
+            // дефолт tcp://localhost:1883 вместо фактического адреса.
+            String url = setting("mqtt.broker",
+                    env.getProperty("app.mqtt.broker", "tcp://localhost:1883"));
             String host = hostOf(url);
             int port = portOf(url);
+            String bind = setting("mqtt.embeddedBindAddress",
+                    env.getProperty("app.mqtt.embedded.bind-address", "127.0.0.1"));
+            boolean requireAuth = Boolean.parseBoolean(setting("mqtt.embeddedRequireAuth",
+                    env.getProperty("app.mqtt.embedded.require-auth", "false")));
             boolean listening = listening(host, port);
 
             Integer pubTags = jdbc.queryForObject(
                     "SELECT count(*) FROM tag WHERE publish_mqtt AND enabled", Integer.class);
 
             log.info("MQTT-DIAG: publisher.enabled={} | embedded.enabled={} | broker={} "
-                            + "| порт {}:{} слушает={} | publisher.connected={} | тегов publishMqtt={}",
-                    pubEnabled, embedded, url, host, port, listening, connected, pubTags);
+                            + "| порт {}:{} слушает={} | embedded bind={} | requireAuth={} "
+                            + "| publisher.connected={} | тегов publishMqtt={}",
+                    pubEnabled, embedded, url, host, port, listening, bind, requireAuth,
+                    connected, pubTags);
 
             if (!pubEnabled) {
                 log.warn("MQTT-DIAG: publisher выключен — включите app.mqtt.enabled / Settings → MQTT");
             } else if (connected) {
                 if (pubTags != null && pubTags == 0) {
                     log.warn("MQTT-DIAG: брокер доступен, но ни один тег не публикуется — "
-                            + "включите «Publish to MQTT» у тегов (группа G приёмки не проверяема)");
+                            + "включите «Publish to MQTT» у тегов");
                 }
             } else if (!listening) {
-                if (embedded) {
+                if (embedded && requireAuth) {
+                    log.error("MQTT-DIAG: встроенный брокер включён с requireAuth=true, но порт "
+                                    + "{}:{} не слушает. Вероятная причина — fail-closed: не заданы "
+                                    + "username/password публикатора (Settings → MQTT). Ищите ERROR "
+                                    + "EmbeddedMqttBrokerService на старте; при уровне WARN/INFO "
+                                    + "строка запуска не видна — поднимите уровень до INFO.",
+                            host, port);
+                } else if (embedded) {
                     log.error("MQTT-DIAG: встроенный брокер включён, но порт {}:{} не слушает — "
-                            + "bind не удался. Ищите ERROR EmbeddedMqttBrokerService в логе старта "
-                            + "(чаще всего порт занят внешним Mosquitto).", host, port);
+                                    + "bind не удался (чаще всего порт занят внешним Mosquitto). "
+                                    + "Проверьте bindAddress={} и ERROR EmbeddedMqttBrokerService.",
+                            host, port, bind);
                 } else {
                     log.warn("MQTT-DIAG: встроенный брокер выключен, внешнего на {}:{} нет. "
                             + "Включите app.mqtt.embedded.enabled=true либо укажите адрес "

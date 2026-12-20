@@ -93,6 +93,9 @@ public class MqttOutboxStore {
     private long totalBytes;
     private long dropped;
     private int sinceSync;
+    /** Троттлинг WARN о переполнении: не чаще раза в 30 с, со счётчиком потерь. */
+    private long overflowLastLogAt;
+    private long overflowLostSinceLog;
 
     public MqttOutboxStore(
             @Value("${app.mqtt.outbox.enabled:true}") boolean enabled,
@@ -480,6 +483,14 @@ public class MqttOutboxStore {
         }
     }
 
+    /**
+     * Вытеснение старейших сегментов при превышении лимита.
+     *
+     * <p>WARN троттлится: раньше писался на каждый append — при устойчивом
+     * переполнении это десятки строк в секунду и рост лога на гигабайты
+     * (инцидент с заполнением диска хоста). Потери накапливаются и
+     * выдаются одной строкой не чаще раза в 30 с.
+     */
     private void enforceBounds() {
         while (totalBytes > maxBytes && segments.size() > 1) {
             Seg oldest = segments.firstEntry().getValue();
@@ -490,17 +501,35 @@ public class MqttOutboxStore {
             try {
                 Files.deleteIfExists(oldest.path);
             } catch (IOException e) {
-                log.warn("MQTT outbox: сегмент {} не удалён: {}", oldest.path.getFileName(), e.toString());
+                if (overflowLogDue()) {
+                    log.warn("MQTT outbox: сегмент {} не удалён ({}) — вытеснение остановлено",
+                            oldest.path.getFileName(), e.toString());
+                }
                 break;
             }
             segments.remove(oldest.firstSeq);
             totalBytes -= oldest.bytes;
             dropped += oldest.records;
             if (lost > 0) {
-                log.warn("MQTT outbox: переполнение ({} > {} байт) — потеряно {} неопубликованных записей",
-                        totalBytes + oldest.bytes, maxBytes, lost);
+                overflowLostSinceLog += lost;
+                if (overflowLogDue()) {
+                    log.warn("MQTT outbox: переполнение (лимит {} байт) — потеряно {} неопубликованных "
+                                    + "записей с прошлого сообщения; всего вытеснено {}, байт сейчас {}",
+                            maxBytes, overflowLostSinceLog, dropped, totalBytes);
+                    overflowLostSinceLog = 0;
+                }
             }
         }
+    }
+
+    /** Окно троттлинга: true не чаще раза в 30 с. Вызывается под lock. */
+    private boolean overflowLogDue() {
+        long now = System.currentTimeMillis();
+        if (now - overflowLastLogAt < 30_000) {
+            return false;
+        }
+        overflowLastLogAt = now;
+        return true;
     }
 
     private List<Record> coalesce(List<Record> window) {

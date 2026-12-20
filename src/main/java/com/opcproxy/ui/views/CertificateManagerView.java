@@ -20,44 +20,52 @@ import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.tabs.Tab;
 import com.vaadin.flow.component.tabs.Tabs;
 import com.vaadin.flow.component.upload.Upload;
-import com.vaadin.flow.component.upload.receivers.MemoryBuffer;
+import com.vaadin.flow.server.streams.UploadHandler;
 import com.vaadin.flow.theme.lumo.LumoUtility;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
 
 /**
- * Экран управления сертификатами OPC UA (ТЗ §5.5.2).
- * Теперь является компонентом для встраивания в SettingsView.
+ * Экран управления сертификатами OPC UA (ТЗ §5.5.2) — компонент внутри SettingsView.
  *
- * Вкладки:
- * - Own: собственные сертификаты сервера (pki/own/)
- * - Trusted: доверенные сертификаты (pki/trusted/)
- * - Rejected: отклонённые сертификаты (pki/rejected/)
+ * <p>Вкладки: Own (pki/own/), Trusted (pki/trusted/), Rejected (pki/rejected/).
+ *
+ * <p>ФИКС: листенеры кнопок/комбобокса/Upload и колонки гридов создаются ОДИН раз
+ * в конструкторе. Раньше они добавлялись внутри showXxx() — каждое переключение
+ * вкладки дублировало колонки и множило обработчики (один клик «Создать сертификат»
+ * создавал несколько сертификатов, одна загрузка файла выполнялась повторно).
+ *
+ * <p>Upload переведён на UploadHandler: MemoryBuffer/setReceiver/
+ * addSucceededListener/addFailedListener помечены for removal в Vaadin 25.
  */
 @Slf4j
-// УДАЛЕНО: @PageTitle и @Route, так как теперь это компонент внутри SettingsView
 public class CertificateManagerView extends VerticalLayout {
 
     private final CertificateService certificateService;
     private final Tabs tabs = new Tabs();
     private final VerticalLayout content = new VerticalLayout();
 
-    private boolean suppressActiveChange = false;
-
-    // Own certificates
+    // Own
     private final ComboBox<CertificateInfo> ownCertBox = new ComboBox<>("Активный сертификат сервера");
     private final Button createCertButton = new Button("Создать сертификат", new Icon(VaadinIcon.PLUS));
     private final Button refreshOwnButton = new Button("Обновить", new Icon(VaadinIcon.REFRESH));
+    private final Button resetActiveButton =
+            new Button("Сбросить на pki/server.der", new Icon(VaadinIcon.UNLINK));
+    private final Span activeValue = new Span();
+    private final Div activeInfo = new Div();
+    private HorizontalLayout ownControls;
 
-    // Trusted certificates
+    // Trusted
     private final Grid<CertificateInfo> trustedGrid = new Grid<>();
     private final Upload uploadTrusted = new Upload();
     private final Button refreshTrustedButton = new Button("Обновить", new Icon(VaadinIcon.REFRESH));
+    private HorizontalLayout trustedControls;
 
-    // Rejected certificates
+    // Rejected
     private final Grid<CertificateInfo> rejectedGrid = new Grid<>();
     private final Button refreshRejectedButton = new Button("Обновить", new Icon(VaadinIcon.REFRESH));
+    private HorizontalLayout rejectedControls;
 
     public CertificateManagerView(CertificateService certificateService) {
         this.certificateService = certificateService;
@@ -66,6 +74,10 @@ public class CertificateManagerView extends VerticalLayout {
         setSizeFull();
 
         createHeader();
+        buildActiveInfo();
+        initOwnControls();
+        initTrustedControls();
+        initRejectedControls();
         createTabs();
         loadOwnCertificates();
     }
@@ -96,21 +108,35 @@ public class CertificateManagerView extends VerticalLayout {
         showOwnCertificates();
     }
 
-    // ==================== OWN CERTIFICATES ====================
-    private void showOwnCertificates() {
-        content.removeAll();
-        H3 title = new H3("Собственные сертификаты сервера (pki/own/)");
+    // ==================== wiring: один раз ====================
 
+    private void buildActiveInfo() {
+        activeInfo.addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Background.CONTRAST_5,
+                LumoUtility.BorderRadius.MEDIUM, LumoUtility.Margin.Top.MEDIUM);
+        Span label = new Span("Текущий активный сертификат: ");
+        label.addClassNames(LumoUtility.FontWeight.BOLD);
+        Span note = new Span("  (изменения применяются при перезапуске приложения — Settings → Restart)");
+        note.addClassNames(LumoUtility.FontSize.SMALL, LumoUtility.TextColor.SECONDARY);
+        activeInfo.add(label, activeValue, note);
+    }
+
+    private void initOwnControls() {
         ownCertBox.setItemLabelGenerator(CertificateInfo::displayName);
         ownCertBox.setWidth("400px");
         ownCertBox.addValueChangeListener(e -> {
-            if (e.getValue() != null) {
-                certificateService.setActiveOwnCertificate(e.getValue().fileName());
-                Notification.show("Активный: " + e.getValue().cn()
-                                + " — применится после перезапуска приложения",
-                        4000, Notification.Position.BOTTOM_END);
-                refreshActiveInfo();   // подпись ниже обновится при следующем открытии вкладки
+            CertificateInfo v = e.getValue();
+            if (v == null) {
+                return;
             }
+            // Программная установка при загрузке списка — не пользовательский выбор
+            String active = certificateService.getActiveOwnFileName().orElse(null);
+            if (v.fileName().equals(active)) {
+                return;
+            }
+            certificateService.setActiveOwnCertificate(v.fileName());
+            refreshActiveInfo();
+            Notification.show("Активный: " + v.cn() + " — применится после перезапуска приложения",
+                    4000, Notification.Position.BOTTOM_END);
         });
 
         createCertButton.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
@@ -119,45 +145,131 @@ public class CertificateManagerView extends VerticalLayout {
         refreshOwnButton.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
         refreshOwnButton.addClickListener(e -> loadOwnCertificates());
 
-        // P1-4: сброс на дефолт — активный по умолчанию лежит в корне pki/,
-        // в own/ его нет, поэтому отдельная кнопка, а не пункт комбобокса
-        Button resetActive = new Button("Сбросить на pki/server.der", new Icon(VaadinIcon.UNLINK));
-        resetActive.addThemeVariants(ButtonVariant.LUMO_TERTIARY, ButtonVariant.LUMO_SMALL);
-        resetActive.addClickListener(e -> {
+        resetActiveButton.addThemeVariants(ButtonVariant.LUMO_TERTIARY, ButtonVariant.LUMO_SMALL);
+        resetActiveButton.addClickListener(e -> {
             certificateService.resetActiveToDefault();
             loadOwnCertificates();
+            refreshActiveInfo();
             Notification.show("Активный сертификат сброшен на pki/server.der "
                             + "— применится после перезапуска приложения",
                     4000, Notification.Position.BOTTOM_END);
         });
 
-        HorizontalLayout controls = new HorizontalLayout(ownCertBox, createCertButton,
-                refreshOwnButton, resetActive);
-        controls.setAlignItems(FlexComponent.Alignment.END);
-        controls.setWidthFull();
-
-        content.add(title, controls);
-        content.add(activeInfoDiv());   // P1-4: честная сводка «кто сейчас активный»
+        ownControls = new HorizontalLayout(ownCertBox, createCertButton,
+                refreshOwnButton, resetActiveButton);
+        ownControls.setAlignItems(FlexComponent.Alignment.END);
+        ownControls.setWidthFull();
     }
 
-    /** Сводка активного сертификата (значение читает и UaCertificateManager при старте). */
-    private Div activeInfoDiv() {
-        Div currentInfo = new Div();
-        currentInfo.addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Background.CONTRAST_5,
-                LumoUtility.BorderRadius.MEDIUM, LumoUtility.Margin.Top.MEDIUM);
-        Span labelText = new Span("Текущий активный сертификат: ");
-        labelText.addClassNames(LumoUtility.FontWeight.BOLD);
-        Span valueText = new Span("pki/" + certificateService.getActiveCertificateFileName());
-        Span note = new Span("  (изменения применяются при перезапуске приложения — Settings → Restart)");
-        note.addClassNames(LumoUtility.FontSize.SMALL, LumoUtility.TextColor.SECONDARY);
-        currentInfo.add(labelText, valueText, note);
-        return currentInfo;
+    private void initTrustedControls() {
+        uploadTrusted.setAcceptedFileExtensions(".der", ".cer");
+        uploadTrusted.setMaxFileSize(1_048_576); // 1 MB
+        uploadTrusted.setMaxFiles(1);
+        uploadTrusted.setDropAllowed(false);
+        Button pick = new Button("Загрузить сертификат", VaadinIcon.UPLOAD.create());
+        pick.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
+        uploadTrusted.setUploadButton(pick);
+        uploadTrusted.setUploadHandler((UploadHandler) ctx -> {
+            String fileName = ctx.getFileName();
+            try {
+                byte[] bytes = ctx.getInputStream().readAllBytes();
+                certificateService.uploadCertificate(fileName, bytes, "trusted");
+                getUI().ifPresent(ui -> ui.access(() -> {
+                    uploadTrusted.clearFileList();
+                    Notification.show("Сертификат загружен: " + fileName,
+                            3000, Notification.Position.BOTTOM_END);
+                    loadTrustedCertificates();
+                }));
+            } catch (Exception ex) {
+                log.warn("Загрузка сертификата '{}' не удалась: {}", fileName, ex.toString());
+                getUI().ifPresent(ui -> ui.access(() -> {
+                    uploadTrusted.clearFileList();
+                    Notification.show("Ошибка загрузки: " + ex.getMessage(),
+                            5000, Notification.Position.MIDDLE);
+                }));
+            }
+        });
+
+        refreshTrustedButton.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
+        refreshTrustedButton.addClickListener(e -> loadTrustedCertificates());
+
+        trustedControls = new HorizontalLayout(uploadTrusted, refreshTrustedButton);
+        trustedControls.setAlignItems(FlexComponent.Alignment.END);
+
+        trustedGrid.addColumn(CertificateInfo::cn).setHeader("Common Name")
+                .setFlexGrow(2).setResizable(true);
+        trustedGrid.addColumn(CertificateInfo::validTo).setHeader("Valid To")
+                .setFlexGrow(1).setResizable(true);
+        trustedGrid.addComponentColumn(cert -> {
+            Span status = new Span(cert.isExpired() ? "❌" : (cert.expiresSoon() ? "⚠️" : "✅"));
+            status.getElement().setProperty("title",
+                    cert.isExpired() ? "Expired" : (cert.expiresSoon() ? "Expiring soon" : "Valid"));
+            return status;
+        }).setHeader("Status").setFlexGrow(0).setWidth("80px");
+        trustedGrid.addComponentColumn(cert -> {
+            Button detailsBtn = new Button(new Icon(VaadinIcon.INFO_CIRCLE));
+            detailsBtn.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
+            detailsBtn.addClickListener(e -> new CertificateDetailsDialog(cert).open());
+
+            Button deleteBtn = new Button(new Icon(VaadinIcon.TRASH));
+            deleteBtn.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY,
+                    ButtonVariant.LUMO_ERROR);
+            deleteBtn.addClickListener(e -> confirmDelete("trusted", cert));
+
+            return new HorizontalLayout(detailsBtn, deleteBtn);
+        }).setHeader("Actions").setFlexGrow(0).setWidth("120px");
+    }
+
+    private void initRejectedControls() {
+        refreshRejectedButton.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
+        refreshRejectedButton.addClickListener(e -> loadRejectedCertificates());
+
+        rejectedControls = new HorizontalLayout(refreshRejectedButton);
+        rejectedControls.setAlignItems(FlexComponent.Alignment.END);
+
+        rejectedGrid.addColumn(CertificateInfo::cn).setHeader("Common Name")
+                .setFlexGrow(2).setResizable(true);
+        rejectedGrid.addColumn(CertificateInfo::validTo).setHeader("Valid To")
+                .setFlexGrow(1).setResizable(true);
+        rejectedGrid.addComponentColumn(cert -> {
+            Button acceptBtn = new Button("Принять", new Icon(VaadinIcon.CHECK));
+            acceptBtn.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_SUCCESS);
+            acceptBtn.addClickListener(e -> acceptCertificate(cert));
+
+            Button deleteBtn = new Button(new Icon(VaadinIcon.TRASH));
+            deleteBtn.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY,
+                    ButtonVariant.LUMO_ERROR);
+            deleteBtn.addClickListener(e -> confirmDelete("rejected", cert));
+
+            return new HorizontalLayout(acceptBtn, deleteBtn);
+        }).setHeader("Actions").setFlexGrow(0).setWidth("200px");
+    }
+
+    // ==================== вкладки: только контент ====================
+
+    private void showOwnCertificates() {
+        content.removeAll();
+        content.add(new H3("Собственные сертификаты сервера (pki/own/)"), ownControls, activeInfo);
+        refreshActiveInfo();
+    }
+
+    private void showTrustedCertificates() {
+        content.removeAll();
+        content.add(new H3("Доверенные сертификаты (pki/trusted/)"), trustedControls, trustedGrid);
+        loadTrustedCertificates();
+    }
+
+    private void showRejectedCertificates() {
+        content.removeAll();
+        content.add(new H3("Отклонённые сертификаты (pki/rejected/)"), rejectedControls, rejectedGrid);
+        loadRejectedCertificates();
     }
 
     private void refreshActiveInfo() {
-        // Контент вкладки пересобирается при переключении — обновление происходит
-        // автоматически в showOwnCertificates(); метод оставлен как точка расширения.
+        activeValue.setText("pki/" + certificateService.getActiveCertificateFileName());
     }
+
+    // ==================== данные и действия ====================
 
     private void loadOwnCertificates() {
         List<CertificateInfo> certs = certificateService.getOwnCertificates();
@@ -166,6 +278,15 @@ public class CertificateManagerView extends VerticalLayout {
                 .flatMap(active -> certs.stream()
                         .filter(c -> c.fileName().equals(active)).findFirst())
                 .ifPresent(ownCertBox::setValue);
+        refreshActiveInfo();
+    }
+
+    private void loadTrustedCertificates() {
+        trustedGrid.setItems(certificateService.getTrustedCertificates());
+    }
+
+    private void loadRejectedCertificates() {
+        rejectedGrid.setItems(certificateService.getRejectedCertificates());
     }
 
     private void createCertificate() {
@@ -182,8 +303,7 @@ public class CertificateManagerView extends VerticalLayout {
                 Notification.show("Сертификат создан и активирован (после рестарта): " + cert.cn(),
                         4000, Notification.Position.BOTTOM_END);
                 loadOwnCertificates();
-                content.removeAll();
-                showOwnCertificates();   // перерисовать сводку активного
+                showOwnCertificates();
             } catch (Exception ex) {
                 Notification.show("Ошибка создания сертификата: " + ex.getMessage(),
                         5000, Notification.Position.MIDDLE);
@@ -191,104 +311,6 @@ public class CertificateManagerView extends VerticalLayout {
             }
         });
         dialog.open();
-    }
-
-
-
-
-    // ==================== TRUSTED CERTIFICATES ====================
-    private void showTrustedCertificates() {
-        content.removeAll();
-        H3 title = new H3("Доверенные сертификаты (pki/trusted/)");
-
-        MemoryBuffer buffer = new MemoryBuffer();
-        uploadTrusted.setReceiver(buffer);
-        uploadTrusted.setAcceptedFileTypes(".der", ".cer");
-        uploadTrusted.setMaxFileSize(1_048_576); // 1 MB
-
-        uploadTrusted.addSucceededListener(e -> {
-            try {
-                String fileName = e.getFileName();
-                byte[] contentBytes = buffer.getInputStream().readAllBytes();
-                certificateService.uploadCertificate(fileName, contentBytes, "trusted");
-                Notification.show("Сертификат загружен: " + fileName, 3000, Notification.Position.BOTTOM_END);
-                loadTrustedCertificates();
-            } catch (Exception ex) {
-                Notification.show("Ошибка загрузки: " + ex.getMessage(), 5000, Notification.Position.MIDDLE);
-            }
-        });
-
-        uploadTrusted.addFailedListener(e -> {
-            Notification.show("Загрузка не удалась: " + e.getReason().getMessage(),
-                    5000, Notification.Position.MIDDLE);
-        });
-
-        refreshTrustedButton.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
-        refreshTrustedButton.addClickListener(e -> loadTrustedCertificates());
-
-        HorizontalLayout controls = new HorizontalLayout(uploadTrusted, refreshTrustedButton);
-        controls.setAlignItems(FlexComponent.Alignment.END);
-
-        trustedGrid.addColumn(CertificateInfo::cn).setHeader("Common Name").setFlexGrow(2);
-        trustedGrid.addColumn(CertificateInfo::validTo).setHeader("Valid To").setFlexGrow(1);
-        trustedGrid.addComponentColumn(cert -> {
-            Span status = new Span(cert.isExpired() ? "❌" : (cert.expiresSoon() ? "⚠️" : "✅"));
-            status.getElement().setProperty("title",
-                    cert.isExpired() ? "Expired" : (cert.expiresSoon() ? "Expiring soon" : "Valid"));
-            return status;
-        }).setHeader("Status").setFlexGrow(0).setWidth("80px");
-
-        trustedGrid.addComponentColumn(cert -> {
-            Button detailsBtn = new Button(new Icon(VaadinIcon.INFO_CIRCLE));
-            detailsBtn.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
-            detailsBtn.addClickListener(e -> new CertificateDetailsDialog(cert).open());
-
-            Button deleteBtn = new Button(new Icon(VaadinIcon.TRASH));
-            deleteBtn.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY, ButtonVariant.LUMO_ERROR);
-            deleteBtn.addClickListener(e -> confirmDelete("trusted", cert));
-
-            return new HorizontalLayout(detailsBtn, deleteBtn);
-        }).setHeader("Actions").setFlexGrow(0).setWidth("120px");
-
-        content.add(title, controls, trustedGrid);
-        loadTrustedCertificates();
-    }
-
-    private void loadTrustedCertificates() {
-        trustedGrid.setItems(certificateService.getTrustedCertificates());
-    }
-
-    // ==================== REJECTED CERTIFICATES ====================
-    private void showRejectedCertificates() {
-        content.removeAll();
-        H3 title = new H3("Отклонённые сертификаты (pki/rejected/)");
-
-        refreshRejectedButton.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
-        refreshRejectedButton.addClickListener(e -> loadRejectedCertificates());
-
-        HorizontalLayout controls = new HorizontalLayout(refreshRejectedButton);
-        controls.setAlignItems(FlexComponent.Alignment.END);
-
-        rejectedGrid.addColumn(CertificateInfo::cn).setHeader("Common Name").setFlexGrow(2);
-        rejectedGrid.addColumn(CertificateInfo::validTo).setHeader("Valid To").setFlexGrow(1);
-        rejectedGrid.addComponentColumn(cert -> {
-            Button acceptBtn = new Button("Принять", new Icon(VaadinIcon.CHECK));
-            acceptBtn.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_SUCCESS);
-            acceptBtn.addClickListener(e -> acceptCertificate(cert));
-
-            Button deleteBtn = new Button(new Icon(VaadinIcon.TRASH));
-            deleteBtn.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY, ButtonVariant.LUMO_ERROR);
-            deleteBtn.addClickListener(e -> confirmDelete("rejected", cert));
-
-            return new HorizontalLayout(acceptBtn, deleteBtn);
-        }).setHeader("Actions").setFlexGrow(0).setWidth("200px");
-
-        content.add(title, controls, rejectedGrid);
-        loadRejectedCertificates();
-    }
-
-    private void loadRejectedCertificates() {
-        rejectedGrid.setItems(certificateService.getRejectedCertificates());
     }
 
     private void acceptCertificate(CertificateInfo cert) {
@@ -300,7 +322,8 @@ public class CertificateManagerView extends VerticalLayout {
         dialog.addConfirmListener(e -> {
             try {
                 certificateService.acceptCertificate(cert.fileName());
-                Notification.show("Сертификат принят: " + cert.cn(), 3000, Notification.Position.BOTTOM_END);
+                Notification.show("Сертификат принят: " + cert.cn(),
+                        3000, Notification.Position.BOTTOM_END);
                 loadTrustedCertificates();
                 loadRejectedCertificates();
             } catch (Exception ex) {

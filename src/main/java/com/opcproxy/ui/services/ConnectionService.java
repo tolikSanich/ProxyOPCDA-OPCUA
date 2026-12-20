@@ -87,6 +87,43 @@ public class ConnectionService {
         return saved;
     }
     /**
+     * В2: раздельная публикация подключения в OPC UA и MQTT.
+     * Опрос DA не затрагивается — поллер продолжает работать, значения в реестре живые.
+     *
+     * <p>Сохранение через {@link #save(OpcDaConnection)} — пароль/маска и
+     * ConnectionConfigChangedEvent обрабатываются штатно. Дополнительно
+     * публикуем агрегированный TagConfigChangedEvent(null, null): его слушает
+     * AddressSpaceBuilder.syncAll(), который создаст/снимет узлы тегов сервера.
+     * MQTT подхватит флаг сам на ближайшем refreshTagConfigs (5 с).
+     *
+     * @param publishUa   null — не менять
+     * @param publishMqtt null — не менять
+     */
+    @Transactional
+    public OpcDaConnection setPublishFlags(Long id, Boolean publishUa, Boolean publishMqtt) {
+        OpcDaConnection c = connectionRepository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("Подключение не найдено: " + id));
+        boolean changed = false;
+        if (publishUa != null && !publishUa.equals(c.getPublishUa())) {
+            c.setPublishUa(publishUa);
+            changed = true;
+        }
+        if (publishMqtt != null && !publishMqtt.equals(c.getPublishMqtt())) {
+            c.setPublishMqtt(publishMqtt);
+            changed = true;
+        }
+        if (!changed) {
+            return c;
+        }
+        // Пароль в entity отсутствует (@Transient) — save() его не затрёт.
+        OpcDaConnection saved = save(c);
+        eventPublisher.publishEvent(
+                new com.opcproxy.opcda.async.TagConfigChangedEvent(null, null));
+        log.info("Публикация '{}': UA={}, MQTT={}", saved.getName(),
+                saved.getPublishUa(), saved.getPublishMqtt());
+        return saved;
+    }
+    /**
      * Этап 2 (ТЗ 4.2 §4.8): сохранение подключения с учёткой из справочника.
      * 1) Легаси-поля СИНХРОНИЗИРУЮТСЯ копией кредов UserOpc (username/domain/ENC-пароль
      *    переносятся как есть) — до финальной миграции rollback на legacy-путь безболезнен.

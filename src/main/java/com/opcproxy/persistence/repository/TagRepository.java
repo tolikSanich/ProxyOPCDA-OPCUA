@@ -69,6 +69,15 @@ public interface TagRepository extends JpaRepository<Tag, Long>,
      * отдаём только поля конфигурации публикации. Фильтр publishMqtt=true:
      * конфиг остальных тегов публикатору не нужен (conf==null => скип).
      * D-DT: dataType нужен для ISO-форматирования DATETIME в payload.
+     *
+     * <p>В2: второй уровень гейта — флаг подключения {@code publish_mqtt}.
+     * Сервер, снятый с публикации, не отдаёт ни одного конфига, поэтому
+     * MqttPublisherService не публикует его теги, не тратя цикл на фильтрацию.
+     *
+     * <p>JOIN именно LEFT: у CALC-тегов connection IS NULL, inner join
+     * (неявный {@code t.connection.publishMqtt}) выбросил бы их из публикации.
+     * {@code publishMqtt IS NULL} трактуется как «публиковать» — та же семантика,
+     * что в AddressSpaceBuilder.uaPublished(), для строк до миграции.
      */
     @Query("""
     select t.id as id, t.name as name,
@@ -80,7 +89,10 @@ public interface TagRepository extends JpaRepository<Tag, Long>,
     t.dataType as dataType
     from Tag t
     left join t.intervalProfile ip
-    where t.enabled = true and t.publishMqtt = true
+    left join t.connection c
+    where t.enabled = true
+      and t.publishMqtt = true
+      and (c.id is null or c.publishMqtt is null or c.publishMqtt = true)
     """)
     List<MqttConf> findMqttConfigs();
 

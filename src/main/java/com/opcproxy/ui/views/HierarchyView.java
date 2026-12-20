@@ -81,28 +81,19 @@ public class HierarchyView extends VerticalLayout {
         H2 title = new H2("Структура предприятия");
         title.addClassName("margin-b-none");
         boolean canEdit = hasAnyRole("ADMIN", "OPERATOR");
-        // 1. Фильтр сдвинут влево (сразу после заголовка)
+
         searchField.setPlaceholder("Поиск по имени, тегу или описанию...");
         searchField.setClearButtonVisible(true);
         searchField.setValueChangeMode(ValueChangeMode.LAZY);
         searchField.addValueChangeListener(e -> applyFilter(e.getValue()));
         searchField.setWidth("300px");
 
-        // 2. Экспорт
-        Anchor exportAnchor = new Anchor(new StreamResource("hierarchy.csv", () -> {
-            try {
-                return new ByteArrayInputStream(csvService.exportAll());
-            } catch (Exception e) {
-                Notification.show("Ошибка экспорта: " + e.getMessage(), 5000, Notification.Position.MIDDLE);
-                return new ByteArrayInputStream(new byte[0]);
-            }
-        }), "");
-        exportAnchor.getElement().setAttribute("download", true);
+        // Экспорт: Blob вместо StreamResource+Anchor (deprecated for removal).
+        // Заодно нет гонки «Anchor отсоединён до GET» → нет 403 на выдаче файла.
         Button exportBtn = new Button("Экспорт CSV", new Icon(VaadinIcon.DOWNLOAD));
         exportBtn.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
-        exportAnchor.add(exportBtn);
+        exportBtn.addClickListener(e -> exportHierarchyCsv());
 
-        // 3. Импорт (Загрузка)
         Upload upload = new Upload();
         upload.setAcceptedFileExtensions(".csv");
         upload.setUploadHandler((UploadHandler) ctx -> {
@@ -113,17 +104,21 @@ public class HierarchyView extends VerticalLayout {
                     if (report.hasErrors()) {
                         showImportErrorsDialog(report);
                     } else {
-                        Notification.show("Импорт завершен: создано " + report.created() + ", обновлено " + report.updated(), 5000, Notification.Position.BOTTOM_END);
+                        Notification.show("Импорт завершен: создано " + report.created()
+                                        + ", обновлено " + report.updated(),
+                                5000, Notification.Position.BOTTOM_END);
                     }
                 });
             } catch (Exception ex) {
-                UI.getCurrent().access(() -> Notification.show("Критическая ошибка импорта: " + ex.getMessage(), 5000, Notification.Position.MIDDLE));
+                UI.getCurrent().access(() -> Notification.show(
+                        "Критическая ошибка импорта: " + ex.getMessage(),
+                        5000, Notification.Position.MIDDLE));
             }
         });
         Button uploadBtn = new Button("Импорт CSV", new Icon(VaadinIcon.UPLOAD));
         uploadBtn.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
         upload.setUploadButton(uploadBtn);
-        upload.setDropAllowed(false); // Скрываем зону drag&drop для компактности
+        upload.setDropAllowed(false);
 
         Button addRootBtn = new Button("Добавить Завод", new Icon(VaadinIcon.PLUS));
         addRootBtn.setVisible(canEdit);
@@ -133,11 +128,47 @@ public class HierarchyView extends VerticalLayout {
         Button refreshBtn = new Button(new Icon(VaadinIcon.REFRESH), e -> refreshData());
         refreshBtn.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
 
-        HorizontalLayout header = new HorizontalLayout(title, searchField, refreshBtn, upload, exportAnchor, addRootBtn);
+        HorizontalLayout header = new HorizontalLayout(title, searchField, refreshBtn,
+                upload, exportBtn, addRootBtn);
         header.setWidthFull();
         header.setAlignItems(FlexComponent.Alignment.CENTER);
         header.expand(title);
         add(header);
+    }
+
+    /** Экспорт иерархии в CSV. */
+    private void exportHierarchyCsv() {
+        try {
+            byte[] bytes = csvService.exportAll();
+            if (bytes == null || bytes.length == 0) {
+                Notification.show("Экспорт пуст: в иерархии нет узлов",
+                        3000, Notification.Position.BOTTOM_END);
+                return;
+            }
+            downloadCsv("hierarchy.csv", bytes);
+        } catch (Exception ex) {
+            Notification.show("Ошибка экспорта: " + ex.getMessage(),
+                    5000, Notification.Position.MIDDLE);
+        }
+    }
+
+    /**
+     * Выгрузка без HTTP-запроса: байты → base64 → Blob → ссылка с download.
+     * Blob, а не data-URI: нет ограничения на длину URL.
+     */
+    private void downloadCsv(String filename, byte[] bytes) {
+        String base64 = Base64.getEncoder().encodeToString(bytes);
+        getUI().ifPresent(ui -> ui.getPage().executeJs(
+                "const bin = atob($0);"
+                        + "const buf = new Uint8Array(bin.length);"
+                        + "for (let i = 0; i < bin.length; i++) { buf[i] = bin.charCodeAt(i); }"
+                        + "const blob = new Blob([buf], { type: 'text/csv;charset=utf-8' });"
+                        + "const url = URL.createObjectURL(blob);"
+                        + "const a = document.createElement('a');"
+                        + "a.href = url; a.download = $1; a.style.display = 'none';"
+                        + "document.body.appendChild(a); a.click();"
+                        + "setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);",
+                base64, filename));
     }
 
     private void showImportErrorsDialog(HierarchyCsvService.ImportReport report) {

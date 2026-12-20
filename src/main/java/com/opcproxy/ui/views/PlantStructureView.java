@@ -41,6 +41,7 @@ import com.vaadin.flow.component.formlayout.FormLayout;
 import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.grid.GridVariant;
 import com.vaadin.flow.component.grid.contextmenu.GridContextMenu;
+import com.vaadin.flow.component.grid.contextmenu.GridMenuItem;
 import com.vaadin.flow.component.html.*;
 import com.vaadin.flow.component.icon.Icon;
 import com.vaadin.flow.component.icon.VaadinIcon;
@@ -276,15 +277,7 @@ public class PlantStructureView extends VerticalLayout {
             selection = d == null ? Sel.all() : selOf(d);
             reloadTags();
         });
-        GridContextMenu<HierarchyNodeDto> menu = tree.addContextMenu();
-        menu.addItem("Добавить дочерний", e -> e.getItem().ifPresent(this::addChildNode));
-        menu.addItem("Редактировать", e -> e.getItem().ifPresent(this::editNode));
-        menu.addItem("Копировать по образцу", e -> e.getItem().ifPresent(this::copyNode));
-        menu.addItem("Удалить", e -> e.getItem().ifPresent(this::confirmDeleteNode));
-        menu.addComponent(new Hr());
-        menu.addItem("Экспорт тегов CSV", e -> e.getItem().ifPresent(this::exportNode));
-        menu.addItem("Импорт тегов CSV", e -> e.getItem().ifPresent(this::importNode));
-        menu.addItem("Автоимпорт с DA", e -> e.getItem().ifPresent(this::autoImportNode));
+        installTreeContextMenu();
         VerticalLayout p = new VerticalLayout(searchRow, showCategories, treeSummary, tree);
         p.setPadding(false);
         p.setSpacing(false);
@@ -293,7 +286,89 @@ public class PlantStructureView extends VerticalLayout {
         p.expand(tree);
         return p;
     }
+    /**
+     * п.3.1.1: удаление тегов объекта. Диалог показывает путь и число тегов,
+     * чекбокс включает все вложенные объекты. Структура узлов не меняется.
+     */
+    private void confirmDeleteTagsOfNode(HierarchyNodeDto d) {
+        List<Tag> direct = tagsOfNode(d, false);
+        List<Tag> deep = tagsOfNode(d, true);
 
+        if (deep.isEmpty()) {
+            Notification.show("В объекте «" + d.path() + "» нет тегов",
+                    2500, Notification.Position.BOTTOM_END);
+            return;
+        }
+
+        Dialog dlg = new Dialog();
+        dlg.setHeaderTitle("Удалить теги объекта");
+        dlg.setWidth("520px");
+        dlg.setCloseOnOutsideClick(false);
+
+        Span path = new Span(d.path());
+        path.getStyle().set("font-weight", "700").set("font-size", "14px");
+
+        Checkbox recursive = new Checkbox("Рекурсивно — во всех дочерних объектах");
+        recursive.setValue(false);
+        recursive.setEnabled(deep.size() > direct.size());
+        recursive.setTooltipText("Включить теги всех вложенных объектов поддерева");
+
+        Span count = new Span();
+        count.getStyle().set("font-size", "13px")
+                .set("color", "var(--lumo-error-text-color)")
+                .set("font-weight", "600");
+
+        Span warn = new Span("Действие необратимо. История тегов и запись в аудите сохранятся, "
+                + "сами теги и их узлы OPC UA будут удалены.");
+        warn.getStyle().set("font-size", "12px")
+                .set("color", "var(--lumo-secondary-text-color)");
+
+        Runnable refreshCount = () -> {
+            int n = Boolean.TRUE.equals(recursive.getValue()) ? deep.size() : direct.size();
+            count.setText("Будет удалено тегов: " + n);
+        };
+        recursive.addValueChangeListener(e -> refreshCount.run());
+        refreshCount.run();
+
+        VerticalLayout body = new VerticalLayout(path, recursive, count, warn);
+        body.setPadding(false);
+        body.setSpacing(true);
+        dlg.add(body);
+
+        Button ok = new Button("Удалить", ev -> {
+            dlg.close();
+            deleteTagsOfNode(d, Boolean.TRUE.equals(recursive.getValue()));
+        });
+        ok.addThemeVariants(ButtonVariant.LUMO_PRIMARY, ButtonVariant.LUMO_ERROR);
+        dlg.getFooter().add(new Button("Отмена", ev -> dlg.close()), ok);
+        dlg.open();
+    }
+
+
+    /** Удаление с изоляцией ошибки на тег и итогом в логе и уведомлении. */
+    private void deleteTagsOfNode(HierarchyNodeDto d, boolean recursive) {
+        List<Tag> victims = tagsOfNode(d, recursive);
+        int removed = 0;
+        int failed = 0;
+        for (Tag t : victims) {
+            try {
+                tagService.delete(t.getId());
+                removed++;
+            } catch (Exception ex) {
+                failed++;
+                log.warn("Удаление тега '{}' объекта '{}': {}",
+                        t.getName(), d.path(), ex.toString());
+            }
+        }
+        selectedTag = null;
+        reloadAll();
+        log.info("Удаление тегов объекта '{}' (рекурсивно={}): удалено={}, ошибок={}",
+                d.path(), recursive, removed, failed);
+        Notification.show("Удалено тегов: " + removed
+                        + (failed > 0 ? ", ошибок: " + failed : ""),
+                failed > 0 ? 6000 : 3000,
+                failed > 0 ? Notification.Position.MIDDLE : Notification.Position.BOTTOM_END);
+    }
     /**
      * Меню узла. Экспорт доступен всегда (в т.ч. на виртуальных узлах и для
      * наблюдателя); изменение структуры — только на реальных узлах и при правах.
@@ -680,8 +755,31 @@ public class PlantStructureView extends VerticalLayout {
             tagService.setEnabled(t.getId(), false);
             reloadTags();
         }));
+        menu.addComponent(new Hr());
+        menu.addItem("Автоимпорт с DA…", e -> autoImportForSelection());
     }
-
+    /**
+     * Автоимпорт из меню таблицы тегов: целевой объект берётся у выбранного тега.
+     * Автоимпорт всегда добавляет теги в конкретный объект, поэтому без привязки
+     * выдаём подсказку, а не молча ничего не делаем.
+     */
+    private void autoImportForSelection() {
+        Tag t = grid.asSingleSelect().getValue();
+        Long nodeId = (t != null && t.getHierarchyNode() != null)
+                ? t.getHierarchyNode().getId() : null;
+        if (nodeId == null) {
+            Notification.show("Выберите объект в дереве слева (ПКМ → «Автоимпорт с DA») "
+                            + "или тег с привязкой — автоимпорт добавляет теги в конкретный объект",
+                    4500, Notification.Position.MIDDLE);
+            return;
+        }
+        hierarchyService.findAllDtos().stream()
+                .filter(d -> nodeId.equals(d.id()))
+                .findFirst()
+                .ifPresentOrElse(this::autoImportNode,
+                        () -> Notification.show("Объект выбранного тега не найден в структуре",
+                                3500, Notification.Position.MIDDLE));
+    }
     private Span valueSpan(Tag t) {
         Span s = new Span("—");
         s.addClassNames(LumoUtility.FontSize.SMALL);
@@ -969,7 +1067,191 @@ public class PlantStructureView extends VerticalLayout {
         treeSummary.setText("Объектов: " + visible.size()
                 + " · непривязанных тегов: " + unassigned.total());
     }
+    /** Пункт меню: иконка + подпись + подсказка при наведении. */
+    private HorizontalLayout menuItem(VaadinIcon icon, String label, String tooltip) {
+        Icon i = icon.create();
+        i.setSize("14px");
+        HorizontalLayout h = new HorizontalLayout(i, new Span(label));
+        h.getElement().getClassList().add("opc-menu-item");
+        h.getElement().setAttribute("title", tooltip);
+        h.setPadding(false);
+        h.setSpacing(false);
+        h.setAlignItems(FlexComponent.Alignment.CENTER);
+        return h;
+    }
 
+    /**
+     * Контекстное меню дерева. Виртуальные узлы («Все объекты» id=-2,
+     * «Непривязанные» id=-1) не редактируются и не удаляются.
+     *
+     * <p>В3/В4: физического удаления тегов здесь НЕТ — только отвязка
+     * (hierarchy_node_id = NULL → «Непривязанные»). Удаление — на экране
+     * «По серверам».
+     */
+    private void installTreeContextMenu() {
+        GridContextMenu<HierarchyNodeDto> menu = tree.addContextMenu();
+
+        GridMenuItem<HierarchyNodeDto> add = menu.addItem(
+                menuItem(VaadinIcon.PLUS_CIRCLE, "Новый объект…",
+                        "Создать дочерний объект в выбранной ветви"),
+                e -> e.getItem().ifPresent(this::addChildNode));
+
+        GridMenuItem<HierarchyNodeDto> edit = menu.addItem(
+                menuItem(VaadinIcon.EDIT, "Изменить…", "Имя, обозначение, описание объекта"),
+                e -> e.getItem().ifPresent(this::editNode));
+
+        GridMenuItem<HierarchyNodeDto> copy = menu.addItem(
+                menuItem(VaadinIcon.COPY, "Копировать по образцу…",
+                        "Создать объект с теми же параметрами"),
+                e -> e.getItem().ifPresent(this::copyNode));
+
+        menu.addComponent(new Hr());
+
+        GridMenuItem<HierarchyNodeDto> exp = menu.addItem(
+                menuItem(VaadinIcon.DOWNLOAD_ALT, "Экспорт тегов CSV…",
+                        "Выгрузить теги выбранной ветви, включая вложенные"),
+                e -> e.getItem().ifPresent(this::exportNode));
+
+        GridMenuItem<HierarchyNodeDto> imp = menu.addItem(
+                menuItem(VaadinIcon.UPLOAD_ALT, "Импорт тегов CSV…",
+                        "Загрузить теги из CSV прямо в выбранный объект"),
+                e -> e.getItem().ifPresent(this::importNode));
+
+        GridMenuItem<HierarchyNodeDto> auto = menu.addItem(
+                menuItem(VaadinIcon.CLOUD_DOWNLOAD, "Автоимпорт с DA…",
+                        "Просмотреть адресное пространство сервера и добавить теги"),
+                e -> e.getItem().ifPresent(this::autoImportNode));
+
+        menu.addComponent(new Hr());
+
+        // В3/В4: отвязка вместо удаления
+        GridMenuItem<HierarchyNodeDto> unbind = menu.addItem(
+                menuItem(VaadinIcon.UNLINK, "Отвязать теги…",
+                        "Перенести теги объекта в «Непривязанные (unsigned)». "
+                                + "Теги не удаляются и остаются в OPC UA/MQTT"),
+                e -> e.getItem().ifPresent(this::confirmUnbindTagsOfNode));
+
+        GridMenuItem<HierarchyNodeDto> delNode = menu.addItem(
+                menuItem(VaadinIcon.TRASH, "Удалить объект…",
+                        "Удалить сам объект; его теги переходят в «Непривязанные»"),
+                e -> e.getItem().ifPresent(this::confirmDeleteNode));
+
+        menu.setDynamicContentHandler(d -> {
+            if (d == null) {
+                return false;
+            }
+            boolean virtual = d.id() != null && d.id() < 0;
+            add.setEnabled(!virtual);
+            edit.setEnabled(!virtual);
+            copy.setEnabled(!virtual);
+            imp.setEnabled(!virtual);
+            auto.setEnabled(!virtual);
+            delNode.setEnabled(!virtual);
+            unbind.setEnabled(cntOf(d).total() > 0);
+            return true;
+        });
+    }
+
+    /**
+     * В3/В4: отвязка тегов объекта. Диалог показывает путь и число тегов,
+     * чекбокс включает все вложенные объекты. Теги НЕ удаляются.
+     */
+    private void confirmUnbindTagsOfNode(HierarchyNodeDto d) {
+        List<Tag> direct = tagsOfNode(d, false);
+        List<Tag> deep = tagsOfNode(d, true);
+
+        if (deep.isEmpty()) {
+            Notification.show("В объекте «" + d.path() + "» нет привязанных тегов",
+                    2500, Notification.Position.BOTTOM_END);
+            return;
+        }
+
+        Dialog dlg = new Dialog();
+        dlg.setHeaderTitle("Отвязать теги от объекта");
+        dlg.setWidth("540px");
+        dlg.setCloseOnOutsideClick(false);
+
+        Span path = new Span(d.path());
+        path.getStyle().set("font-weight", "700").set("font-size", "14px");
+
+        Checkbox recursive = new Checkbox("Рекурсивно — во всех дочерних объектах");
+        recursive.setValue(false);
+        recursive.setEnabled(deep.size() > direct.size());
+        recursive.setTooltipText("Включить теги всех вложенных объектов поддерева");
+
+        Span count = new Span();
+        count.getStyle().set("font-size", "13px").set("font-weight", "600")
+                .set("color", "var(--lumo-primary-text-color)");
+
+        Span note = new Span("Теги не удаляются: они переходят в «Непривязанные (unsigned)» "
+                + "и продолжают публиковаться в OPC UA и MQTT. Узлы OPC UA тегов не меняются. "
+                + "Физическое удаление доступно только на экране «По серверам».");
+        note.getStyle().set("font-size", "12px")
+                .set("color", "var(--lumo-secondary-text-color)");
+
+        Runnable refreshCount = () -> count.setText("Будет отвязано тегов: "
+                + (Boolean.TRUE.equals(recursive.getValue()) ? deep.size() : direct.size()));
+        recursive.addValueChangeListener(e -> refreshCount.run());
+        refreshCount.run();
+
+        VerticalLayout body = new VerticalLayout(path, recursive, count, note);
+        body.setPadding(false);
+        body.setSpacing(true);
+        dlg.add(body);
+
+        Button ok = new Button("Отвязать", ev -> {
+            dlg.close();
+            unbindTagsOfNode(d, Boolean.TRUE.equals(recursive.getValue()));
+        });
+        ok.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
+        dlg.getFooter().add(new Button("Отмена", ev -> dlg.close()), ok);
+        dlg.open();
+    }
+    /** Теги объекта: только его собственные либо всё поддерево. */
+    private List<Tag> tagsOfNode(HierarchyNodeDto d, boolean recursive) {
+        long id = d.id() == null ? 0L : d.id();
+        Set<Long> scope = recursive ? subtree(id) : Set.of(id);
+        boolean all = scope.contains(-2L);
+        boolean unassigned = scope.contains(-1L);
+        return tagService.findAll().stream()
+                .filter(t -> {
+                    Long nid = t.getHierarchyNode() != null ? t.getHierarchyNode().getId() : null;
+                    if (all) {
+                        return true;
+                    }
+                    if (nid == null) {
+                        return unassigned;
+                    }
+                    return scope.contains(nid);
+                })
+                .toList();
+    }
+    /**
+     * Отвязка одним батчем — одно агрегированное событие (Q-18), без шторма
+     * пересборок UA. NodeId тегов не меняется: иерархия влияет только на папки.
+     */
+    private void unbindTagsOfNode(HierarchyNodeDto d, boolean recursive) {
+        List<Tag> victims = new ArrayList<>(tagsOfNode(d, recursive));
+        if (victims.isEmpty()) {
+            Notification.show("Нет тегов для отвязки", 2500, Notification.Position.BOTTOM_END);
+            return;
+        }
+        for (Tag t : victims) {
+            t.setHierarchyNode(null);
+        }
+        try {
+            tagService.saveAll(victims);
+            log.info("Отвязка тегов объекта '{}' (рекурсивно={}): отвязано={}",
+                    d.path(), recursive, victims.size());
+            Notification.show("Отвязано тегов: " + victims.size(),
+                    3000, Notification.Position.BOTTOM_END);
+        } catch (Exception ex) {
+            log.error("Отвязка тегов объекта '{}' не выполнена: {}", d.path(), ex.toString());
+            Notification.show("Ошибка отвязки: " + ex.getMessage(),
+                    6000, Notification.Position.MIDDLE);
+        }
+        reloadAll();
+    }
     private HierarchyNodeDto nearestVisibleParent(HierarchyNodeDto d, Set<Long> visible, boolean cats) {
         Long p = parentOf.get(d.id());
         int guard = 0;

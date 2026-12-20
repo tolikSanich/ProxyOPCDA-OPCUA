@@ -96,12 +96,19 @@ public class AddressSpaceBuilder {
     public void build(OpcUaServer server) throws UaException {
         if (built) return;
         built = true;
-        this.server = server; // <-- Сохраняем сервер
+        this.server = server;                                   // <-- Сохраняем сервер
         namespace = new CustomNamespace(server, opcUaConfig.getNamespaceUri());
         namespace.setHistoryProvider(uaHistoryProvider);
         namespace.startup();
         buildAddressSpace();
         serverStatusService.init(namespace);
+        // В2: применяем гейт publish_ua сразу после сборки — иначе узлы
+        // непубликуемых серверов жили бы до первого TagConfigChangedEvent.
+        try {
+            syncAll();
+        } catch (Exception ex) {
+            log.warn("UA: стартовый syncAll не выполнен: {}", ex.toString());
+        }
         log.info("✅ AddressSpaceBuilder initialized (hierarchical stats)");
     }
 
@@ -204,6 +211,16 @@ public class AddressSpaceBuilder {
 
     /** Синхронизация одного тега: узел, _status, simulation-properties, аларм. */
     private void syncOneTag(Tag t) throws UaException {
+        // В2: сервер снят с публикации в UA — узел не создаём, существующий снимаем.
+        // removeTagNode() заодно убирает _status, simulation-property и аларм.
+        if (!uaPublished(t)) {
+            if (tagNodes.containsKey(t.getId())) {
+                removeTagNode(t.getId());
+                log.info("UA: тег '{}' снят с публикации (publish_ua=false у сервера)", t.getName());
+            }
+            return;
+        }
+
         UaVariableNode n = tagNodes.get(t.getId());
         if (n == null) {
             createTagNode(targetFolderFor(t), t);
@@ -284,7 +301,15 @@ public class AddressSpaceBuilder {
         if (t.getHierarchyNode() == null) return unassignedFolder();
         return hierarchyFolders.getOrDefault(t.getHierarchyNode().getId(), unassignedFolder());
     }
-
+    /**
+     * В2: публикация тега в OPC UA разрешена на уровне подключения.
+     * CALC-теги (connection == null) публикуются всегда.
+     * null трактуем как «публиковать» — безопасный дефолт для старых строк.
+     */
+    private boolean uaPublished(Tag t) {
+        OpcDaConnection c = t.getConnection();
+        return c == null || !Boolean.FALSE.equals(c.getPublishUa());
+    }
     /** Папки узлов иерархии: создать новые (+stat-узлы), переименовать, удалить. */
     private void syncHierarchyFolders() {
         List<HierarchyNode> all = hierarchyRepository.findAll();
@@ -795,6 +820,7 @@ public class AddressSpaceBuilder {
         // Применяем текущее значение из реестра
         applyStatusRegistryValue(statusNode, tag.getName());
     }
+
     private void applyRegistryValue(UaVariableNode node, Long tagId) {
         // ФИКС-2: тег не нужен — только NodeId узла (ищем id обратным lookup'ом
         // не требуется: значение берём из реестра по ключу узла)

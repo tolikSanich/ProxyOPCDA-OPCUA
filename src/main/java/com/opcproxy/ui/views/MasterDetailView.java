@@ -87,7 +87,7 @@ import java.util.*;
  * </ul>
  */
 @Slf4j
-@PageTitle("Servers & Tags")
+@PageTitle("Серверы и теги")
 @Route(value = "masterdetail", layout = MainLayout.class)
 @PermitAll
 public class MasterDetailView extends VerticalLayout {
@@ -466,46 +466,47 @@ public class MasterDetailView extends VerticalLayout {
         masterGrid.addSelectionListener(e -> e.getFirstSelectedItem()
                 .ifPresentOrElse(this::selectServer, this::clearServerSelection));
 
-        GridContextMenu<OpcDaConnection> menu = masterGrid.addContextMenu();
-        menu.addItem("Правка", e -> e.getItem().ifPresent(c ->
-                connectionsDialog.edit(connectionService.findById(c.getId()).orElse(null))));
-        menu.addItem("Копировать сервер…", e -> e.getItem().ifPresent(this::copyServerDialog));
-        menu.addItem("Удалить сервер", e -> e.getItem().ifPresent(this::confirmDeleteServer));
-        menu.addItem("Удалить все теги сервера", e -> e.getItem()
-                .ifPresent(this::confirmDeleteAllTagsOfServer));
-        menu.addItem("Удалить ВСЕ серверы", e -> confirmDeleteAllServers());
-        menu.addComponent(new Hr());
-        menu.addItem("Импорт серверов из CSV…", e -> openServerImportDialog());
-        menu.addItem("Импорт конфигурации arOPC…", e -> openArOpcImportDialog());
-        menu.addItem("Экспорт серверов в CSV…", e -> exportServersCsv());
-        menu.addItem("Экспорт тегоов в CSV…", e -> e.getItem().ifPresentOrElse(
-                this::exportTagsOfServerCsv, this::exportAllTagsCsv));
-        menu.addComponent(new Hr());
-        menu.addItem("Включить", e -> e.getItem().ifPresent(c -> {
-            connectionService.setEnabled(c.getId(), true);
-            refreshMaster();
-            refreshDetail();
-        }));
-        menu.addItem("Выключить", e -> e.getItem().ifPresent(c -> {
-            connectionService.setEnabled(c.getId(), false);
-            refreshMaster();
-            refreshDetail();
-        }));
-        menu.addItem("Включить все теги", e -> e.getItem().ifPresent(c -> {
-            tagService.setEnabledByConnection(c.getId(), true);
-            refreshDetail();
-            refreshMaster();
-        }));
-        menu.addItem("Выключить все теги", e -> e.getItem().ifPresent(c -> {
-            tagService.setEnabledByConnection(c.getId(), false);
-            refreshDetail();
-            refreshMaster();
-        }));
-        menu.addComponent(new Hr());
-        menu.addItem("Force Disconnect / Reconnect", e -> e.getItem().ifPresent(c -> {
-            connectionManager.toggleForceDisconnect(c.getId());
-            refreshMaster();
-        }));
+//        GridContextMenu<OpcDaConnection> menu = masterGrid.addContextMenu();
+//        menu.addItem("Правка", e -> e.getItem().ifPresent(c ->
+//                connectionsDialog.edit(connectionService.findById(c.getId()).orElse(null))));
+//        menu.addItem("Копировать сервер…", e -> e.getItem().ifPresent(this::copyServerDialog));
+//        menu.addItem("Удалить сервер", e -> e.getItem().ifPresent(this::confirmDeleteServer));
+//        menu.addItem("Удалить все теги сервера", e -> e.getItem()
+//                .ifPresent(this::confirmDeleteAllTagsOfServer));
+//        menu.addItem("Удалить ВСЕ серверы", e -> confirmDeleteAllServers());
+//        menu.addComponent(new Hr());
+//        menu.addItem("Импорт серверов из CSV…", e -> openServerImportDialog());
+//        menu.addItem("Импорт конфигурации arOPC…", e -> openArOpcImportDialog());
+//        menu.addItem("Экспорт серверов в CSV…", e -> exportServersCsv());
+//        menu.addItem("Экспорт тегоов в CSV…", e -> e.getItem().ifPresentOrElse(
+//                this::exportTagsOfServerCsv, this::exportAllTagsCsv));
+//        menu.addComponent(new Hr());
+//        menu.addItem("Включить", e -> e.getItem().ifPresent(c -> {
+//            connectionService.setEnabled(c.getId(), true);
+//            refreshMaster();
+//            refreshDetail();
+//        }));
+//        menu.addItem("Выключить", e -> e.getItem().ifPresent(c -> {
+//            connectionService.setEnabled(c.getId(), false);
+//            refreshMaster();
+//            refreshDetail();
+//        }));
+//        menu.addItem("Включить все теги", e -> e.getItem().ifPresent(c -> {
+//            tagService.setEnabledByConnection(c.getId(), true);
+//            refreshDetail();
+//            refreshMaster();
+//        }));
+//        menu.addItem("Выключить все теги", e -> e.getItem().ifPresent(c -> {
+//            tagService.setEnabledByConnection(c.getId(), false);
+//            refreshDetail();
+//            refreshMaster();
+//        }));
+//        menu.addComponent(new Hr());
+//        menu.addItem("Force Disconnect / Reconnect", e -> e.getItem().ifPresent(c -> {
+//            connectionManager.toggleForceDisconnect(c.getId());
+//            refreshMaster();
+//        }));
+        installMasterContextMenu();
     }
     private void buildDetailGrid() {
         detailGrid.setSizeFull();
@@ -563,6 +564,11 @@ public class MasterDetailView extends VerticalLayout {
         GridMenuItem<Tag> unfreeze = menu.addItem(menuItem(VaadinIcon.CHECK_CIRCLE, "Разморозить"),
                 e -> e.getItem().ifPresent(t -> toggleTag(t, true)));
         // SNOWFLAKE отсутствует в VaadinIcon 25 — используем PAUSE
+        menu.addComponent(new Hr());
+        GridMenuItem<Tag> auditItem = menu.addItem(
+                menuItem(VaadinIcon.CLIPBOARD_CHECK, "Аудит тега"),
+                e -> e.getItem().ifPresent(this::openTagAudit));
+        auditItem.setEnabled(isAdmin());
         GridMenuItem<Tag> freeze = menu.addItem(menuItem(VaadinIcon.PAUSE, "Заморозить"),
                 e -> e.getItem().ifPresent(t -> toggleTag(t, false)));
         menu.addOpenedChangeListener(ev -> {
@@ -572,7 +578,34 @@ public class MasterDetailView extends VerticalLayout {
             freeze.setEnabled(t != null && on);
         });
     }
+    /** Журнал аудита конфигурации доступен только ADMIN (ТЗ §5.10). */
+    @SuppressWarnings("deprecation")
+    private static boolean isAdmin() {
+        try {
+            var auth = new VaadinAwareSecurityContextHolderStrategy()
+                    .getContext().getAuthentication();
+            return auth != null && auth.isAuthenticated()
+                    && auth.getAuthorities().stream()
+                    .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+        } catch (Exception e) {
+            return false;
+        }
+    }
 
+    /** Переход в журнал аудита с фильтром по этому тегу. */
+    private void openTagAudit(Tag t) {
+        if (!isAdmin()) {
+            notify("Журнал аудита доступен только ADMIN", NotificationVariant.LUMO_WARNING);
+            return;
+        }
+        if (t.getId() == null) {
+            return;
+        }
+        getUI().ifPresent(ui -> ui.navigate(AuditView.class,
+                new com.vaadin.flow.router.QueryParameters(Map.of(
+                        "entityType", List.of("Tag"),
+                        "entityId", List.of(String.valueOf(t.getId()))))));
+    }
     /** п.2.7: единая настройка «тянется + сортируется» для колонки detail-таблицы. */
     private static <T> Grid.Column<T> grid2Column(Grid.Column<T> c) {
         c.setResizable(true);
@@ -732,6 +765,18 @@ public class MasterDetailView extends VerticalLayout {
         i.setSize("14px");
         HorizontalLayout h = new HorizontalLayout(i, new Span(label));
         h.getElement().getClassList().add("opc-menu-item");
+        h.setPadding(false);
+        h.setSpacing(false);
+        h.setAlignItems(FlexComponent.Alignment.CENTER);
+        return h;
+    }
+    /** Пункт меню: иконка + подпись + подсказка при наведении. */
+    private HorizontalLayout menuItem(VaadinIcon icon, String label, String tooltip) {
+        Icon i = icon.create();
+        i.setSize("14px");
+        HorizontalLayout h = new HorizontalLayout(i, new Span(label));
+        h.getElement().getClassList().add("opc-menu-item");
+        h.getElement().setAttribute("title", tooltip);
         h.setPadding(false);
         h.setSpacing(false);
         h.setAlignItems(FlexComponent.Alignment.CENTER);
@@ -1214,13 +1259,35 @@ public class MasterDetailView extends VerticalLayout {
         }
     }
 
+    /**
+     * Выгрузка CSV без HTTP-запроса: байты приходят в браузер как base64,
+     * собираются в Blob и сохраняются ссылкой с атрибутом download.
+     *
+     * <p>Убрано StreamResource + Anchor (deprecated for removal в Vaadin 25).
+     * Заодно устранена гонка: прежний {@code executeJs("this.click()").then(remove)}
+     * отсоединял Anchor до фактического GET — Vaadin снимал регистрацию
+     * динамического ресурса, и браузер получал 403 с пустым телом.
+     *
+     * <p>Blob, а не data-URI: нет ограничения на длину URL — выгрузка всего
+     * парка тегов (тысячи строк) проходит без обрезки.
+     */
     private void downloadCsv(String filename, byte[] bytes) {
-        var res = new com.vaadin.flow.server.StreamResource(filename,
-                () -> new java.io.ByteArrayInputStream(bytes));
-        Anchor anchor = new Anchor(res, "");
-        anchor.getElement().setAttribute("download", true);
-        add(anchor);
-        anchor.getElement().executeJs("this.click()").then(r -> remove(anchor));
+        if (bytes == null || bytes.length == 0) {
+            notify("Нечего выгружать: файл пуст", NotificationVariant.LUMO_WARNING);
+            return;
+        }
+        String base64 = Base64.getEncoder().encodeToString(bytes);
+        getUI().ifPresent(ui -> ui.getPage().executeJs(
+                "const bin = atob($0);"
+                        + "const buf = new Uint8Array(bin.length);"
+                        + "for (let i = 0; i < bin.length; i++) { buf[i] = bin.charCodeAt(i); }"
+                        + "const blob = new Blob([buf], { type: 'text/csv;charset=utf-8' });"
+                        + "const url = URL.createObjectURL(blob);"
+                        + "const a = document.createElement('a');"
+                        + "a.href = url; a.download = $1; a.style.display = 'none';"
+                        + "document.body.appendChild(a); a.click();"
+                        + "setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);",
+                base64, filename));
     }
 
     // ==================================================================
@@ -1402,5 +1469,229 @@ public class MasterDetailView extends VerticalLayout {
 
     private static boolean contains(String s, String lower) {
         return s != null && s.toLowerCase().contains(lower);
+    }
+    /** Включить/выключить опрос сервера (влияет на узлы OPC UA). */
+    private void setServerEnabled(OpcDaConnection c, boolean enabled) {
+        connectionService.setEnabled(c.getId(), enabled);
+        refreshMaster();
+        refreshDetail();
+        notify((enabled ? "Сервер включён: " : "Сервер выключен: ") + c.getName(),
+                NotificationVariant.LUMO_SUCCESS);
+    }
+
+    /** Заморозить/разморозить все теги сервера (enabled у тегов). */
+    private void setServerTagsFrozen(OpcDaConnection c, boolean frozen) {
+        tagService.setEnabledByConnection(c.getId(), !frozen);
+        refreshDetail();
+        refreshMaster();
+        notify((frozen ? "Теги заморожены: " : "Теги разморожены: ") + c.getName(),
+                NotificationVariant.LUMO_SUCCESS);
+    }
+
+    /** Все теги сервера выключены → считаем сервер замороженным. */
+    private boolean serverFrozen(OpcDaConnection c) {
+        List<Tag> own = tagSnapshot.stream()
+                .filter(t -> t.getConnection() != null
+                        && Objects.equals(c.getId(), t.getConnection().getId()))
+                .toList();
+        return !own.isEmpty() && own.stream().noneMatch(t -> Boolean.TRUE.equals(t.getEnabled()));
+    }
+    /**
+     * Контекстное меню мастера. Naming по практике Ignition/Kepware/Matrikon:
+     * пары toggle свёрнуты в один динамический пункт, «…» только у диалогов,
+     * иконка + title на каждом пункте. Подменю не используется: у
+     * GridContextMenu в Vaadin 25 нет addSubMenu(Component).
+     */
+    /** Импорт тегов для сервера — переход на экран импорта/экспорта. */
+    private void openTagImportForServer(OpcDaConnection c) {
+        getUI().ifPresent(ui -> ui.navigate(ImportExportView.class));
+    }
+    /** Автоимпорт тегов browse'ом выбранного DA-сервера (ТЗ 5.0 §5.3). */
+    private void openAutoImportDialog(OpcDaConnection c) {
+        new AutoImportDialog(connectionManager, executor, tagService, c, () -> {
+            refreshDetail();
+            refreshMaster();
+        }).open();
+    }
+    /**
+     * Контекстное меню мастера. Пары toggle свёрнуты в динамические пункты,
+     * «…» только у диалогов, иконка + title на каждом.
+     *
+     * <p>API Vaadin 25: разделитель — addComponent(Hr), не add(Hr);
+     * подменю недоступно (нет addSubMenu(Component)); SNOWFLAKE в VaadinIcon
+     * отсутствует — для заморозки используется PAUSE (как в detail-меню).
+     */
+    private void installMasterContextMenu() {
+        GridContextMenu<OpcDaConnection> menu = masterGrid.addContextMenu();
+
+        menu.addItem(menuItem(VaadinIcon.PLUS_CIRCLE, "Новый сервер…",
+                        "Создать подключение OPC DA"),
+                e -> connectionsDialog.edit(null));
+
+        GridMenuItem<OpcDaConnection> edit = menu.addItem(
+                menuItem(VaadinIcon.EDIT, "Изменить…",
+                        "Параметры подключения, учётная запись, таймауты"),
+                e -> e.getItem().ifPresent(c -> connectionsDialog.edit(
+                        connectionService.findById(c.getId()).orElse(null))));
+
+        GridMenuItem<OpcDaConnection> dup = menu.addItem(
+                menuItem(VaadinIcon.COPY, "Дублировать…",
+                        "Копия подключения — с тегами или только подключение"),
+                e -> e.getItem().ifPresent(this::copyServerDialog));
+
+        menu.addComponent(new Hr());
+
+        GridMenuItem<OpcDaConnection> link = menu.addItem(
+                menuItem(VaadinIcon.LINK, "Отключить связь",
+                        "Разорвать DCOM-сессию; автопереподключение приостановлено"),
+                e -> e.getItem().ifPresent(c -> {
+                    connectionManager.toggleForceDisconnect(c.getId());
+                    refreshMaster();
+                }));
+
+        GridMenuItem<OpcDaConnection> freeze = menu.addItem(
+                menuItem(VaadinIcon.PAUSE, "Заморозить теги",
+                        "Выключить все теги сервера — значения перестанут обновляться"),
+                e -> e.getItem().ifPresent(c -> setServerTagsFrozen(c, !serverFrozen(c))));
+
+        GridMenuItem<OpcDaConnection> power = menu.addItem(
+                menuItem(VaadinIcon.POWER_OFF, "Выключить сервер",
+                        "Прекратить опрос DA и снять узлы сервера из OPC UA"),
+                e -> e.getItem().ifPresent(c ->
+                        setServerEnabled(c, !Boolean.TRUE.equals(c.getEnabled()))));
+
+        menu.addComponent(new Hr());
+
+        // В2: публикация наружу — независимо от опроса DA
+        GridMenuItem<OpcDaConnection> pubUa = menu.addItem(
+                menuItem(VaadinIcon.SITEMAP, "Не публиковать в OPC UA",
+                        "Снять теги сервера из адресного пространства UA; опрос DA продолжается"),
+                e -> e.getItem().ifPresent(c -> {
+                    connectionService.setPublishFlags(c.getId(),
+                            Boolean.FALSE.equals(c.getPublishUa()), null);
+                    refreshMaster();
+                    refreshDetail();
+                }));
+
+        GridMenuItem<OpcDaConnection> pubMqtt = menu.addItem(
+                menuItem(VaadinIcon.CLOUD_UPLOAD, "Не публиковать в MQTT",
+                        "Значения сервера не уходят брокеру; опрос DA и OPC UA не затрагиваются"),
+                e -> e.getItem().ifPresent(c -> {
+                    connectionService.setPublishFlags(c.getId(), null,
+                            Boolean.FALSE.equals(c.getPublishMqtt()));
+                    refreshMaster();
+                }));
+
+        menu.addComponent(new Hr());
+
+        menu.addItem(menuItem(VaadinIcon.UPLOAD, "Импорт серверов…",
+                        "CSV со списком подключений"),
+                e -> openServerImportDialog());
+
+        GridMenuItem<OpcDaConnection> impTags = menu.addItem(
+                menuItem(VaadinIcon.UPLOAD_ALT, "Импорт тегов CSV…",
+                        "Открыть экран импорта/экспорта тегов"),
+                e -> e.getItem().ifPresent(this::openTagImportForServer));
+
+        // Автоимпорт: browse адресного пространства выбранного сервера
+        GridMenuItem<OpcDaConnection> autoImport = menu.addItem(
+                menuItem(VaadinIcon.SEARCH, "Автоимпорт с DA…",
+                        "Просмотреть адресное пространство выбранного сервера и добавить теги. "
+                                + "Сервер должен быть подключён"),
+                e -> e.getItem().ifPresent(this::openAutoImportDialog));
+
+        menu.addItem(menuItem(VaadinIcon.FILE_CODE, "Импорт arOPC…",
+                        "XML конфигурации arOPC: теги плоским списком в «Непривязанные»"),
+                e -> openArOpcImportDialog());
+
+        menu.addItem(menuItem(VaadinIcon.DOWNLOAD, "Экспорт серверов…",
+                        "Все подключения шлюза в CSV"),
+                e -> exportServersCsv());
+
+        GridMenuItem<OpcDaConnection> expTags = menu.addItem(
+                menuItem(VaadinIcon.DOWNLOAD_ALT, "Экспорт тегов…",
+                        "Теги выбранного сервера; без выбора — все теги"),
+                e -> e.getItem().ifPresentOrElse(
+                        this::exportTagsOfServerCsv, this::exportAllTagsCsv));
+
+        menu.addComponent(new Hr());
+
+        GridMenuItem<OpcDaConnection> delTags = menu.addItem(
+                menuItem(VaadinIcon.ERASER, "Удалить теги сервера…",
+                        "Удалить все теги выбранного подключения; само подключение останется"),
+                e -> e.getItem().ifPresent(this::confirmDeleteAllTagsOfServer));
+
+        GridMenuItem<OpcDaConnection> delSrv = menu.addItem(
+                menuItem(VaadinIcon.CLOSE_SMALL, "Удалить сервер…",
+                        "Удалить подключение вместе с его тегами"),
+                e -> e.getItem().ifPresent(this::confirmDeleteServer));
+
+        GridMenuItem<OpcDaConnection> delAll = menu.addItem(
+                menuItem(VaadinIcon.WARNING, "Удалить все серверы…",
+                        "Удалить все подключения шлюза и их теги"),
+                e -> confirmDeleteAllServers());
+
+        menu.setDynamicContentHandler(c -> {
+            boolean row = c != null;
+            edit.setEnabled(row);
+            dup.setEnabled(row);
+            impTags.setEnabled(row);
+            autoImport.setEnabled(row && canEdit);
+            delTags.setEnabled(row);
+            delSrv.setEnabled(row);
+
+            if (row) {
+                boolean enabled = Boolean.TRUE.equals(c.getEnabled());
+                boolean frozen = serverFrozen(c);
+                boolean connected = connectionService.getStatus(c.getId())
+                        == ConnectionState.CONNECTED;
+                boolean ua = !Boolean.FALSE.equals(c.getPublishUa());
+                boolean mqtt = !Boolean.FALSE.equals(c.getPublishMqtt());
+
+                link.setText("");
+                link.add(menuItem(connected ? VaadinIcon.CLOSE_SMALL : VaadinIcon.LINK,
+                        connected ? "Отключить связь" : "Восстановить связь",
+                        connected ? "Разорвать DCOM-сессию и остановить автопереподключение"
+                                : "Снять принудительный разрыв и подключиться заново"));
+
+                freeze.setText("");
+                freeze.add(menuItem(frozen ? VaadinIcon.PLAY : VaadinIcon.PAUSE,
+                        frozen ? "Разморозить теги" : "Заморозить теги",
+                        frozen ? "Включить все теги сервера — обновление возобновится"
+                                : "Выключить все теги сервера — значения перестанут обновляться"));
+
+                power.setText("");
+                power.add(menuItem(enabled ? VaadinIcon.POWER_OFF : VaadinIcon.PLAY,
+                        enabled ? "Выключить сервер" : "Включить сервер",
+                        enabled ? "Прекратить опрос DA и снять узлы из OPC UA"
+                                : "Возобновить опрос DA и вернуть узлы в OPC UA"));
+
+                pubUa.setText("");
+                pubUa.add(menuItem(ua ? VaadinIcon.EYE_SLASH : VaadinIcon.SITEMAP,
+                        ua ? "Не публиковать в OPC UA" : "Публиковать в OPC UA",
+                        ua ? "Снять теги сервера из адресного пространства UA; опрос DA продолжается"
+                                : "Вернуть теги сервера в адресное пространство UA"));
+
+                pubMqtt.setText("");
+                pubMqtt.add(menuItem(mqtt ? VaadinIcon.CLOUD_UPLOAD_O : VaadinIcon.CLOUD_UPLOAD,
+                        mqtt ? "Не публиковать в MQTT" : "Публиковать в MQTT",
+                        mqtt ? "Значения сервера не уходят брокеру; опрос DA и OPC UA не затрагиваются"
+                                : "Возобновить публикацию значений сервера в MQTT"));
+
+                expTags.setText("");
+                expTags.add(menuItem(VaadinIcon.DOWNLOAD_ALT, "Экспорт тегов сервера…",
+                        "Выгрузить теги «" + c.getName() + "» в CSV"));
+            } else {
+                link.setEnabled(false);
+                freeze.setEnabled(false);
+                power.setEnabled(false);
+                pubUa.setEnabled(false);
+                pubMqtt.setEnabled(false);
+                expTags.setText("");
+                expTags.add(menuItem(VaadinIcon.DOWNLOAD_ALT, "Экспорт всех тегов…",
+                        "Выгрузить все теги шлюза в CSV"));
+            }
+            return true;
+        });
     }
 }

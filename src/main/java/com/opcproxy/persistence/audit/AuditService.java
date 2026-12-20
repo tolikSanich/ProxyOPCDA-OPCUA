@@ -151,21 +151,38 @@ public class AuditService {
     @Transactional(readOnly = true)
     public Page<AuditLog> search(String entityType, String action, String actor,
                                  LocalDateTime from, LocalDateTime to, Pageable pageable) {
-        return auditLogRepository.findAll(specOf(entityType, action, actor, from, to), pageable);
+        return search(entityType, null, action, actor, from, to, pageable);
+    }
+
+    /** Поиск с фильтром по конкретному объекту (переход «Аудит тега»). */
+    @Transactional(readOnly = true)
+    public Page<AuditLog> search(String entityType, Long entityId, String action, String actor,
+                                 LocalDateTime from, LocalDateTime to, Pageable pageable) {
+        return auditLogRepository.findAll(
+                specOf(entityType, entityId, action, actor, from, to), pageable);
     }
 
     @Transactional(readOnly = true)
     public long count(String entityType, String action, String actor,
                       LocalDateTime from, LocalDateTime to) {
-        return auditLogRepository.count(specOf(entityType, action, actor, from, to));
+        return count(entityType, null, action, actor, from, to);
     }
 
-    private Specification<AuditLog> specOf(String entityType, String action, String actor,
-                                           LocalDateTime from, LocalDateTime to) {
+    @Transactional(readOnly = true)
+    public long count(String entityType, Long entityId, String action, String actor,
+                      LocalDateTime from, LocalDateTime to) {
+        return auditLogRepository.count(
+                specOf(entityType, entityId, action, actor, from, to));
+    }
+
+    private Specification<AuditLog> specOf(String entityType, Long entityId, String action,
+                                           String actor, LocalDateTime from, LocalDateTime to) {
         return (root, q, cb) -> {
             List<jakarta.persistence.criteria.Predicate> ps = new ArrayList<>();
             if (entityType != null && !entityType.isBlank())
                 ps.add(cb.like(cb.lower(root.get("entityType")), "%" + entityType.toLowerCase() + "%"));
+            if (entityId != null)
+                ps.add(cb.equal(root.get("entityId"), entityId));
             if (action != null && !action.isBlank())
                 ps.add(cb.equal(root.get("action"), action));
             if (actor != null && !actor.isBlank())

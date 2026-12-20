@@ -194,22 +194,25 @@ server:
 logging:
   level:
     root: WARN
-    org.jinterop.dcom.core.JIComServer: DEBUG
-    org.jinterop: DEBUG      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
-    rpc: DEBUG
-    com.opcproxy.mqtt: WARN
-    com.opcproxy.opcda: DEBUG
+    org.jinterop: WARN      # убирает Sending REQUEST/RESPONSE и addUpdateOXIDs
+    org.jinterop.dcom.core.JIComServer: WARN
+    org.jinterop.dcom.core.JIRemActivation: DEBUG
+    org.jinterop.dcom.core.JISession: ERROR   # prepareForReleaseRef WARN-шум при destroy сессий
+    org.jinterop.dcom.core.PingObject: OFF
+    rpc: WARN
     com.opcproxy: INFO
     com.opcproxy.alarm: DEBUG
-    com.opcproxy.opcua: INFO
     com.opcproxy.calc: ERROR
+    com.opcproxy.opcda: DEBUG
+    com.opcproxy.opcda.OpcDaClient: DEBUG            # WARN «Failed to connect» на каждом backoff-ретрае
+    com.opcproxy.opcua: INFO
+    com.opcproxy.mqtt: INFO
+    com.opcproxy.tags.HierarchyStatsVerifier: WARN
+    com.opcproxy.opcua.AddressSpaceBuilder: WARN
+    org.openscada.opc.lib.da.Server: ERROR         # INFO «Socket timeout/Failed to connect/Destroying session»
     org.eclipse.milo: WARN
     io.moquette: ERROR      # WARN «CONNACK is sent but…» при шторме даёт половину объёма
     io.netty: WARN   # низкоуровневый RPC-транспорт
-    org.jinterop.dcom.core.JISession: ERROR   # prepareForReleaseRef WARN-шум при destroy сессий
-    org.jinterop.dcom.core.PingObject: OFF
     org.openscada.opc.lib.da.AccessBase: OFF
     # ===== ВРЕМЕННО: шум недоступных DCOM/брокера. Удалить блок после стабилизации стенда =====
-#    com.opcproxy.opcda.OpcDaClient: OFF            # WARN «Failed to connect» на каждом backoff-ретрае
-    org.openscada.opc.lib.da.Server: ERROR         # INFO «Socket timeout/Failed to connect/Destroying session»
     org.openscada: ERROR
