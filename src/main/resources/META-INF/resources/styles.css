@@ -378,3 +378,28 @@ vaadin-grid.opc-grid.opc-grid--alarm vaadin-grid-cell-content > span {
     vertical-align: middle;
     line-height: 18px;
 }
+/* Административно выключенный сервер: нейтральный серый, имя зачёркнуто.
+   Не красный — это решение оператора, а не авария. */
+vaadin-grid::part(row-server-off) {
+    background: var(--lumo-contrast-5pct);
+    color: var(--lumo-tertiary-text-color);
+}
+vaadin-grid::part(row-server-off) vaadin-grid-cell-content {
+    text-decoration: line-through;
+    text-decoration-color: var(--lumo-contrast-30pct);
+}
+
+/* Теги, снятые с публикации (UA или MQTT): пунктирная левая кромка, приглушение. */
+vaadin-grid::part(row-nopub) {
+    background: repeating-linear-gradient(
+            135deg,
+            transparent, transparent 6px,
+            var(--lumo-contrast-5pct) 6px, var(--lumo-contrast-5pct) 12px);
+    color: var(--lumo-secondary-text-color);
+}
+vaadin-grid::part(row-nopub) {
+    background: repeating-linear-gradient(135deg,
+    transparent, transparent 6px,
+    var(--lumo-contrast-5pct) 6px, var(--lumo-contrast-5pct) 12px);
+    color: var(--lumo-secondary-text-color);
+}

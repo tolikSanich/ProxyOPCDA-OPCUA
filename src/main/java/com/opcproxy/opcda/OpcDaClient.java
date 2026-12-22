@@ -216,72 +216,118 @@ public class OpcDaClient {
     // ================================================================
     // Подключение
     // ================================================================
-
-    private static String translateConnectError(Throwable e, String host){
+    /**
+     * Превращает сырые DCOM/SMB-ошибки в диагностику с указанием следующего действия.
+     *
+     * <p>Ветка 0x80010111 переписана по итогам разбора инцидента: причина — исторический
+     * кадр RemoteActivation в j-Interop (COMVERSION 5.2 + 10-байтный «адрес клиента»).
+     * SCM Windows 10 20H2+/11 его отвергает, Server 2016 терпит. Флаги
+     * {@code app.opcda.comversion=5.2} и {@code app.opcda.remact-legacy-tail=true} —
+     * это ОТКАТ на старое поведение, а не исправление; их наличие проверяется здесь
+     * по фактическим системным свойствам, а не декларируется в тексте.
+     */
+    private static String translateConnectError(Throwable e, String host) {
+        String h = (host == null || host.isBlank()) ? "<host>" : host;
         String msg = e.getMessage() == null ? "" : e.getMessage();
+
         if (msg.contains("0xC0000001") || msg.contains("0xC0000002")) {
-            return "Удалённый хост не отвечает (0xC0000001/STATUS_UNSUCCESSFUL). "
-                    + "Проверьте: ping <host>, порт 135 (RPC Endpoint Mapper), "
+            return "Удалённый хост " + h + " не отвечает (0xC0000001/STATUS_UNSUCCESSFUL). "
+                    + "Проверьте: ping " + h + ", порт 135 (RPC Endpoint Mapper), "
                     + "диапазон 1024–65535 для DCOM, отсутствие блокировки файрволом. "
                     + "Для AIM.OPC также проверьте DCOM Launch/Activation permissions "
                     + "и отключите «DCOM hardening» (KB5004442). Оригинал: " + msg;
         }
         if (msg.contains("0x800706BA")) {
-            return "RPC-сервер недоступен на <host>. Служба RPC (RpcSs) не запущена " +
-                    "или блокируется файрволом. Оригинал: " + msg;
+            return "RPC-сервер недоступен на " + h + ". Служба RPC (RpcSs) не запущена "
+                    + "или блокируется файрволом. Оригинал: " + msg;
         }
         if (msg.contains("0x80070005") || msg.contains("Access is denied")) {
             return "DCOM Access Denied (0x80070005): аутентификация ПРОШЛА (NTLM принят), отказ "
-                    + "на этапе прав запуска/доступа. На ЦЕЛИ (для локальной цели — на самом "
-                    + "компьютере шлюза): dcomcnfg → Component Services → Computers → My Computer → "
-                    + "Properties → COM Security → Launch and Activation Permissions → Edit Default → "
-                    + "добавить учётку OPC: Local+Remote Launch, Local+Remote Activation; "
-                    + "Access Permissions → Local+Remote Access (плюс ANONYMOUS LOGON — для "
-                    + "DA-callback сервера в шлюз). Если у AppID сервера стоит custom security — "
+                    + "на этапе прав запуска/доступа. На ЦЕЛИ " + h + " (для локальной цели — на "
+                    + "самом компьютере шлюза): dcomcnfg → Component Services → Computers → "
+                    + "My Computer → Properties → COM Security → Launch and Activation Permissions "
+                    + "→ Edit Default → добавить учётку OPC: Local+Remote Launch, Local+Remote "
+                    + "Activation; Access Permissions → Local+Remote Access (плюс ANONYMOUS LOGON — "
+                    + "для DA-callback сервера в шлюз). Если у AppID сервера стоит custom security — "
                     + "выдать права в самом узле AppID. Контроль: удалённая native-активация под этой "
                     + "учёткой должна возвращать объект без исключения. Оригинал: " + msg;
         }
         if (msg.contains("0x80040154") || msg.contains("Class not registered")) {
-            return "ProgID/CLSID не зарегистрирован на удалённом хосте. " +
-                    "Укажите ProgID\\{CLSID} вручную. Оригинал: " + msg;
+            return "ProgID/CLSID не зарегистрирован на " + h + ". Частая причина — в поле "
+                    + "подключения указан AppID вместо CLSID: это РАЗНЫЕ guid, AppID лежит "
+                    + "в значении HKCR\\CLSID\\{...}\\AppID и служит только узлом настройки прав. "
+                    + "Сверьте на цели: reg query \"HKCR\\CLSID\\{<guid>}\" /reg:32 и /reg:64 "
+                    + "(32-битные серверы регистрируются в Wow6432Node). Укажите ProgID\\{CLSID} "
+                    + "вручную — этот режим не требует SMB-резолва реестра. Оригинал: " + msg;
         }
         if (msg.contains("0x80080005")) {
-            return "CO_E_SERVER_EXEC_FAILURE (0x80080005): RPC и права пройдены — SCM запустил "
-                    + "процесс сервера, но тот не завершил регистрацию. Для exe-серверов в "
-                    + "режиме 'launching user' это нестабильно; для Matrikon рекомендация вендора "
-                    + "— установить как NT-сервис (/SERVICE). Проверьте запуск exe вручную под "
-                    + "учёткой OPC на цели. Оригинал: " + msg;
-        }
-
-        if (msg.contains("0x80010111")) {
-            return "RPC_E_INVALID_HEADER (0x80010111): DCOM-активация отклонила наш запрос "
-                    + "(код возвращён в теле ответа, не RPC-fault). Провод верен: NTLM пройден, "
-                    + "запрос подписан/зашифрован (auth level 6, auth_len=16 — подтверждено "
-                    + "захватом), сервер принимает подпись (ответы приходят подписанными; "
-                    + "Matrikon этой же цели доходит до запуска процесса). Нативная активация тех "
-                    + "же CLSID под той же учёткой проходит → осталась разница в байтах "
-                    + "RemoteActivation-запроса. Запустите с -Dapp.opcda.dump-remact=true и "
-                    + "пришлите лог [REMACT REQUEST UNSEALED]. Оригинал: "
-                    + "…Дельты против native устранены (10-байтный хвост удалён, "
-                    + "COMVERSION 5.7). Если ошибка осталась: (1) проверьте, запущены ли "
-                    + "процессы серверов на цели — похоже, 0x80010111 возникает только при "
-                    + "наличии уже зарегистрированного класса; (2) снимите reference-захват "
-                    + "native-активации (arOPC/PowerShell) и пришлите REMACT-кадр для диффа. "
+            return "CO_E_SERVER_EXEC_FAILURE (0x80080005): RPC и права пройдены — SCM на " + h
+                    + " запустил процесс сервера, но тот не завершил регистрацию class factory. "
+                    + "Подтверждённая причина: GUI exe-сервер (OPCSim, OpcTestServer) поднят "
+                    + "в Session 0 без интерактивного рабочего стола — так происходит при "
+                    + "AppID RunAs='Launching user' (значение отсутствует) или конкретной учётке. "
+                    + "Лечение: (1) установить сервер как NT-службу — в AppID прописать "
+                    + "LocalService + ServiceParameters, RunAs убрать (рабочая конфигурация "
+                    + "Matrikon: служба под LocalSystem, ServiceParameters='-Service'); либо "
+                    + "(2) AppID RunAs='Interactive User' и держать на цели залогиненную сессию. "
+                    + "Контроль: Get-Process <exe> | Select Id,SessionId — при интерактивном "
+                    + "режиме SessionId=1, не 0. После неудачного запуска ОБЯЗАТЕЛЬНО погасить "
+                    + "осиротевший процесс, иначе все последующие активации дадут 0x80010111. "
                     + "Оригинал: " + msg;
         }
-
+        if (msg.contains("0x80010111")) {
+            return invalidHeaderHint(host, msg);
+        }
         if (msg.contains("getDualStringArrayForOxid")) {
-            return "Сервер вернул неполный DCOM-ответ активации (типично для DeltaV/" +
-                    "Honeywell). Включите disableSessionSecurity=true для этого подключения. "
+            return "Сервер вернул неполный DCOM-ответ активации (типично для DeltaV/"
+                    + "Honeywell). Включите disableSessionSecurity=true для этого подключения. "
                     + "Оригинал: " + msg;
         }
         if (msg.contains("0x8001FFFF")) {
-            return "DCOM internal error: проверьте java.net.preferIPv4Stack=true " +
-                    "и доступность резолва хоста. Оригинал: " + msg;
+            return "DCOM internal error: проверьте java.net.preferIPv4Stack=true "
+                    + "и доступность резолва хоста " + h + ". Оригинал: " + msg;
         }
         return msg;
     }
-
+    /**
+     * Подсказка для RPC_E_INVALID_HEADER по итогам A/B-разбора.
+     *
+     * <p>Изолированная переменная — COMVERSION в ORPCTHIS: SCM Windows 10 21H2
+     * отвергает 5.2, Server 2016 принимает; 5.7 (как у native) работает на обоих.
+     * 10-байтный legacy-хвост проверен отдельно и на отказ НЕ влияет — обвинять
+     * его нельзя, это уводит диагностику в сторону.
+     */
+    private static String invalidHeaderHint(String host, String msg) {
+        String h = (host == null || host.isBlank()) ? "<host>" : host;
+        boolean com52 = "5.2".equalsIgnoreCase(System.getProperty("app.opcda.comversion"));
+        boolean legacyTail = Boolean.getBoolean("app.opcda.remact-legacy-tail");
+        StringBuilder sb = new StringBuilder();
+        sb.append("RPC_E_INVALID_HEADER (0x80010111): SCM на ").append(h)
+                .append(" отверг кадр RemoteActivation — код пришёл в теле ответа, "
+                        + "не RPC-fault, значит RPC и NTLM прошли. ");
+        if (com52) {
+            sb.append("ПРИЧИНА: задан -Dapp.opcda.comversion=5.2. Подтверждено A/B: "
+                    + "SCM Windows 10 21H2 отвергает ORPCTHIS с COMVERSION 5.2, "
+                    + "Server 2016 принимает — отсюда «на одном хосте работает, "
+                    + "на другом нет». Уберите флаг (дефолт 5.7, как у native-клиентов) "
+                    + "и перезапустите шлюз. ");
+        } else {
+            sb.append("COMVERSION исправный (5.7). ");
+            if (legacyTail) {
+                sb.append("Флаг app.opcda.remact-legacy-tail=true безвреден: A/B показал, "
+                        + "что при 5.7 хвост не мешает. На причину не влияет. ");
+            }
+            sb.append("Проверьте на ").append(h)
+                    .append(" процессы OPC-серверов: после неудачного запуска "
+                            + "(сначала 0x80080005) остаётся полузарегистрированный класс, "
+                            + "и все последующие активации дают 0x80010111. Погасите процесс "
+                            + "(Stop-Process -Name <exe> -Force) и повторите подключение. "
+                            + "При AppID RunAs='Interactive User' держите на цели "
+                            + "залогиненную сессию: процесс должен быть в SessionId=1, не 0. ");
+        }
+        sb.append("Оригинал: ").append(msg);
+        return sb.toString();
+    }
     public void connect() throws Exception {
         lock.lock();
         try {
@@ -478,7 +524,51 @@ public class OpcDaClient {
         }
         return buckets;
     }
-
+    /**
+     * Несколько тегов шлюза могут ссылаться на один ItemID сервера (разное
+     * масштабирование/уставки на один сигнал). Подписка создаёт ОДИН Item
+     * на ItemID, а доставка размножается на всех владельцев.
+     *
+     * <p>Без этого itemToTagId (Map&lt;Item,Long&gt;) и callback Async20
+     * перезаписывались: значение получал только один тег, остальные навсегда
+     * оставались с качеством на момент подписки.
+     *
+     * <p>Если дублей нет — возвращается исходный sink без обёртки.
+     */
+    private TagValueSink fanOutSink(Collection<Tag> tags, TagValueSink delegate) {
+        Map<String, List<Long>> byItem = new HashMap<>();
+        for (Tag t : tags) {
+            if (t.getId() == null || t.getSourceItemId() == null) {
+                continue;
+            }
+            byItem.computeIfAbsent(t.getSourceItemId(), k -> new ArrayList<>()).add(t.getId());
+        }
+        Map<Long, List<Long>> owners = new HashMap<>();
+        for (List<Long> ids : byItem.values()) {
+            if (ids.size() < 2) {
+                continue;
+            }
+            List<Long> shared = List.copyOf(ids);
+            for (Long id : shared) {
+                owners.put(id, shared);
+            }
+        }
+        if (owners.isEmpty()) {
+            return delegate;
+        }
+        log.info("'{}': {} ItemID обслуживают несколько тегов — включён fan-out",
+                connectionConfig.getName(), byItem.values().stream().filter(v -> v.size() > 1).count());
+        return (tagId, value, quality, timestamp) -> {
+            List<Long> all = owners.get(tagId);
+            if (all == null) {
+                delegate.accept(tagId, value, quality, timestamp);
+                return;
+            }
+            for (Long id : all) {
+                delegate.accept(id, value, quality, timestamp);
+            }
+        };
+    }
     public int subscribeAll(Collection<Tag> tags, long periodMs, TagValueSink sink) throws Exception {
         lock.lock();
         try {
@@ -487,6 +577,11 @@ public class OpcDaClient {
                 throw new IllegalStateException("Not connected: " + connectionConfig.getName());
             }
             if (tags == null || tags.isEmpty()) return 0;
+
+            // Один Item на ItemID; значение размножается fan-out sink'ом.
+            final TagValueSink fan = fanOutSink(tags, sink);
+            final Set<String> registeredItems = new HashSet<>();
+
             int subscribed = 0;
             for (Map.Entry<Integer, List<Tag>> e : bucketsByPeriod(tags, periodMs).entrySet()) {
                 List<Tag> bucket = e.getValue();
@@ -496,8 +591,17 @@ public class OpcDaClient {
                     List<Item> chunkItems = new CopyOnWriteArrayList<>();
                     for (Tag tag : chunk) {
                         String itemId = tag.getSourceItemId();
+                        if (itemId == null) {
+                            continue;
+                        }
                         if (quarantinedItemIds.contains(itemId)) {
-                            sink.accept(tag.getId(), null, "Bad_DataLost", Instant.now());
+                            fan.accept(tag.getId(), null, "Bad_DataLost", Instant.now());
+                            continue;
+                        }
+                        if (!registeredItems.add(itemId)) {
+                            // ItemID уже подписан в этом цикле — тег получит
+                            // значение через fan-out, второй Item не создаём.
+                            subscribed++;
                             continue;
                         }
                         try {
@@ -509,11 +613,11 @@ public class OpcDaClient {
                         } catch (Exception ex) {
                             log.debug("Subscribe failed for item '{}': {}", itemId, ex.getMessage());
                             notFoundItemIds.add(itemId);
-                            sink.accept(tag.getId(), null, "Bad_NotFound", Instant.now());
+                            fan.accept(tag.getId(), null, "Bad_NotFound", Instant.now());
                         }
                     }
                     if (!chunkItems.isEmpty()) {
-                        Runnable pollTask = () -> pollChunk(chunkItems, sink);
+                        Runnable pollTask = () -> pollChunk(chunkItems, fan);
                         ScheduledFuture<?> future = scheduler.scheduleAtFixedRate(
                                 pollTask, 0, e.getKey(), TimeUnit.MILLISECONDS);
                         customPollers.add(future);
@@ -657,6 +761,8 @@ public class OpcDaClient {
             if (!connected.get() || server == null) {
                 throw new IllegalStateException("Not connected: " + connectionConfig.getName());
             }
+            final TagValueSink fan = fanOutSink(tags, sink);
+            final Set<String> registeredItems = new HashSet<>();
             int subscribed = 0;
             try {
                 for (Map.Entry<Integer, List<Tag>> e : bucketsByPeriod(tags, periodMs).entrySet()) {
@@ -666,11 +772,25 @@ public class OpcDaClient {
                                 Math.min(i + MAX_ITEMS_PER_ACCESS, bucket.size()));
                         FailFastAsync20Access access =
                                 new FailFastAsync20Access(server, e.getKey(), true);
+                        boolean any = false;
                         for (Tag tag : chunk) {
+                            String itemId = tag.getSourceItemId();
+                            if (itemId == null) {
+                                continue;
+                            }
+                            if (!registeredItems.add(itemId)) {
+                                // дубль ItemID: callback уже зарегистрирован,
+                                // значение придёт через fan-out
+                                subscribed++;
+                                continue;
+                            }
                             final Long tagId = tag.getId();
-                            access.addItem(tag.getSourceItemId(),
-                                    (item, state) -> deliverValue(tagId, state, sink));
+                            access.addItem(itemId, (item, state) -> deliverValue(tagId, state, fan));
                             subscribed++;
+                            any = true;
+                        }
+                        if (!any) {
+                            continue;   // пустой access не биндим
                         }
                         access.bind();
                         Exception startError = access.getStartError();
@@ -689,7 +809,6 @@ public class OpcDaClient {
             lock.unlock();
         }
     }
-
     public void stopSubscription() {
         lock.lock();
         try {

@@ -123,27 +123,61 @@ public class TrendsView extends VerticalLayout {
         H8("8 часов", Duration.ofHours(8)),
         D1("24 часа", Duration.ofHours(24)),
         D7("7 дней", Duration.ofDays(7));
-        final String label; final Duration span;
-        Preset(String l, Duration s) { label = l; span = s; }
+        final String label;
+        final Duration span;
+
+        Preset(String l, Duration s) {
+            label = l;
+            span = s;
+        }
     }
 
-    private record Pt(Instant ts, Double num, String text, String quality, boolean sim) {}
+    private record Pt(Instant ts, Double num, String text, String quality, boolean sim) {
+    }
 
-    private record Axis(double lo, double hi, int dec, List<Double> ticks) {}
+    /**
+     * D-43: bool=true — ось только для BOOLEAN-перьев, подписи FALSE/TRUE.
+     * 4-арг конструктор сохранён: вызовы в draw() и nice() не меняются.
+     */
+    private record Axis(double lo, double hi, int dec, List<Double> ticks, boolean bool) {
+        Axis(double lo, double hi, int dec, List<Double> ticks) {
+            this(lo, hi, dec, ticks, false); }
+    }
 
-    private record Alarm(String label, double value, boolean high) {}
+    private record Alarm(String label, double value, boolean high) {
+    }
 
-    /** Перо тренда. */
+    /**
+     * Перо тренда.
+     */
     public static final class Pen {
-        final long tagId; final String name; final DataType type; final String itemId; final String attrs;
+        final long tagId;
+        final String name;
+        final DataType type;
+        final String itemId;
+        final String attrs;
 
-        String color; String axis = "L"; String style = "Линия"; boolean visible = true;
+        String color;
+        String axis = "L";
+        String style = "Линия";
+        boolean visible = true;
         List<Pt> pts = List.of();
         double min = Double.NaN, max = Double.NaN, avg = Double.NaN;
-        Double last; long good; long sim;
+        Double last;
+        /** D-43: доля времени в TRUE (NaN — не BOOLEAN или мало точек). */
+        double dutyTrue = Double.NaN;
+        /** D-43: число переключений состояния в окне. */
+        long transitions;
+        long good;
+        long sim;
+
         Pen(Tag t, String color) {
-            tagId = t.getId(); name = t.getName(); type = t.getDataType();
-            itemId = t.getSourceItemId(); attrs = t.getAttributes(); this.color = color;
+            tagId = t.getId();
+            name = t.getName();
+            type = t.getDataType();
+            itemId = t.getSourceItemId();
+            attrs = t.getAttributes();
+            this.color = color;
         }
     }
 
@@ -230,12 +264,15 @@ public class TrendsView extends VerticalLayout {
         Span sub = new Span("Сравнение архивных сигналов · общая ось времени · курсор значений");
         sub.getStyle().set("color", "rgba(255,255,255,.82)").set("font-size", "13px");
         VerticalLayout left = new VerticalLayout(title, sub);
-        left.setPadding(false); left.setSpacing(false);
+        left.setPadding(false);
+        left.setSpacing(false);
 
         viewsBox.setWidth("210px");
         viewsBox.setPlaceholder("Выбрать вид…");
         viewsBox.setClearButtonVisible(true);
-        viewsBox.addValueChangeListener(e -> { if (e.getValue() != null) loadView(e.getValue()); });
+        viewsBox.addValueChangeListener(e -> {
+            if (e.getValue() != null) loadView(e.getValue());
+        });
 
         Button save = new Button("Сохранить вид", VaadinIcon.SAFE.create(), e -> saveViewDialog());
         save.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
@@ -296,7 +333,8 @@ public class TrendsView extends VerticalLayout {
 
     private Component body() {
         VerticalLayout left = new VerticalLayout(chartCard(), cursorCard(), legend, readout);
-        left.setPadding(false); left.setSpacing(true);
+        left.setPadding(false);
+        left.setSpacing(true);
         left.addClassName("trends-scroll");
         left.getStyle().set("overflow-y", "auto").set("padding", "16px 16px 24px 20px");
         left.setSizeFull();
@@ -502,11 +540,11 @@ public class TrendsView extends VerticalLayout {
         themeBox.setValue("Светлая");
         gridCb.setValue(true); fillCb.setValue(false); alarmCb.setValue(true);
         simCb.setValue(true); qualityCb.setValue(true); legendCb.setValue(true);
-        pens.forEach(p -> p.style = "Линия");
+        // D-43: сброс возвращает разумные дефолты, а не ломает дискретный сигнал.
+        pens.forEach(p -> p.style = p.type == DataType.BOOLEAN ? "Ступени" : "Линия");
         cursor = 1.0; cursorRange.setProperty("value", "1000");
         refreshPens(); render();
     }
-
     private void randomize() {
         if (historized.isEmpty()) { Notification.show("Нет историзируемых тегов"); return; }
         pens.clear();
@@ -525,9 +563,12 @@ public class TrendsView extends VerticalLayout {
     private void addPenSilent(Tag t) {
         if (pens.stream().anyMatch(p -> p.tagId == t.getId())) return;
         if (pens.size() >= 8) { Notification.show("Максимум 8 перьев", 2000, Notification.Position.BOTTOM_END); return; }
-        pens.add(new Pen(t, PALETTE[pens.size() % PALETTE.length]));
+        Pen p = new Pen(t, PALETTE[pens.size() % PALETTE.length]);
+        // D-43: дискретный сигнал линией даёт наклонные переходы 0→1 — вводит
+        // в заблуждение. Эталон: HistoryChartDialog.resolveStyle(boolRaw).
+        if (t.getDataType() == DataType.BOOLEAN) p.style = "Ступени";
+        pens.add(p);
     }
-
     private void refreshPens() {
         penList.removeAll();
         penCount.setText("Перья · " + pens.size() + " / 8");
@@ -614,9 +655,16 @@ public class TrendsView extends VerticalLayout {
         if (p.pts.isEmpty()) return "нет данных в окне";
         StringBuilder b = new StringBuilder();
         b.append(p.pts.size()).append(" тчк · Good ").append(p.good * 100 / p.pts.size()).append('%');
-        if (!Double.isNaN(p.min)) b.append(" · min ").append(fmt(p.min, p.type))
-                .append(" · max ").append(fmt(p.max, p.type))
-                .append(" · avg ").append(fmt(p.avg, p.type));
+        if (p.type == DataType.BOOLEAN && !Double.isNaN(p.dutyTrue)) {
+            // fmt(avg, BOOLEAN) давал «avg TRUE» для 0.48 — бессмыслица.
+            // Эталон HistoryChartDialog: доля времени + переключения.
+            b.append(" · TRUE ").append(String.format(Locale.ROOT, "%.1f", p.dutyTrue * 100))
+                    .append("% времени · переключений ").append(p.transitions);
+        } else if (!Double.isNaN(p.min)) {
+            b.append(" · min ").append(fmt(p.min, p.type))
+                    .append(" · max ").append(fmt(p.max, p.type))
+                    .append(" · avg ").append(fmt(p.avg, p.type));
+        }
         if (p.sim > 0) b.append(" · SIM ").append(p.sim);
         return b.toString();
     }
@@ -729,6 +777,27 @@ public class TrendsView extends VerticalLayout {
         p.last = p.pts.isEmpty() ? null : p.pts.get(p.pts.size() - 1).num();
         p.good = p.pts.stream().filter(x -> x.quality() != null && x.quality().startsWith("Good")).count();
         p.sim = p.pts.stream().filter(Pt::sim).count();
+
+        // D-43: перенос из HistoryChartDialog.rebuildStats — значение семпла
+        // действует до следующего; последний интервал нулевой (to == ts).
+        p.dutyTrue = Double.NaN;
+        p.transitions = 0;
+        if (p.type == DataType.BOOLEAN && v.size() >= 2) {
+            List<Pt> num = p.pts.stream().filter(x -> x.num() != null).toList();
+            long t0 = num.get(0).ts().toEpochMilli();
+            long t1 = num.get(num.size() - 1).ts().toEpochMilli();
+            long trueMs = 0;
+            long transitions = 0;
+            for (int i = 0; i < num.size(); i++) {
+                double val = num.get(i).num();
+                long to = (i + 1 < num.size()) ? num.get(i + 1).ts().toEpochMilli() : t1;
+                if (val != 0) trueMs += Math.max(0, to - num.get(i).ts().toEpochMilli());
+                if (i > 0 && num.get(i - 1).num() != val) transitions++;
+            }
+            long total = Math.max(1, t1 - t0);
+            p.dutyTrue = (double) trueMs / total;
+            p.transitions = transitions;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -963,6 +1032,15 @@ public class TrendsView extends VerticalLayout {
     }
 
     private Axis axisOf(List<Pen> group) {
+        // D-43: как в HistoryChartDialog.renderSvg — для BOOLEAN ось строго 0..1,
+        // тики 0/1, подписи FALSE/TRUE. Уставки в(vals) не подмешиваем:
+        // диапазон фиксирован, линии уставок draw() нарисует сам, если попадут в 0..1.
+        boolean allBool = !group.isEmpty()
+                && group.stream().allMatch(p -> p.type == DataType.BOOLEAN);
+        if (allBool) {
+            return new Axis(0, 1, 0, List.of(0.0, 1.0), true);
+        }
+
         List<Double> vals = new ArrayList<>();
         boolean integral = !group.isEmpty();
         for (Pen p : group) {
@@ -1000,8 +1078,11 @@ public class TrendsView extends VerticalLayout {
         return integral ? Math.max(1, Math.round(s)) : s;
     }
 
+    /** D-43: перенос yLabel из HistoryChartDialog — для булевой оси FALSE/TRUE. */
     private static String tick(double v, Axis ax) {
-        return ax.dec() == 0 ? String.valueOf(Math.round(v)) : String.format(Locale.ROOT, "%." + ax.dec() + "f", v);
+        if (ax.bool()) return v >= 0.5 ? "TRUE" : "FALSE";
+        return ax.dec() == 0 ? String.valueOf(Math.round(v))
+                : String.format(Locale.ROOT, "%." + ax.dec() + "f", v);
     }
 
     private static int px(long t, long t0, long t1, int pw) { return ML + (int) ((t - t0) * (long) pw / Math.max(1, t1 - t0)); }
@@ -1168,8 +1249,14 @@ public class TrendsView extends VerticalLayout {
         List<String> r = new ArrayList<>();
         for (Pen p : vis) {
             StringBuilder b = new StringBuilder(p.name).append("  [").append(p.type).append("]");
-            if (!Double.isNaN(p.min)) b.append("  min ").append(fmt(p.min, p.type))
-                    .append("  max ").append(fmt(p.max, p.type)).append("  avg ").append(fmt(p.avg, p.type));
+            if (p.type == DataType.BOOLEAN && !Double.isNaN(p.dutyTrue)) {
+                b.append("  TRUE ").append(String.format(Locale.ROOT, "%.1f", p.dutyTrue * 100))
+                        .append("% времени  переключений ").append(p.transitions);
+            } else if (!Double.isNaN(p.min)) {
+                b.append("  min ").append(fmt(p.min, p.type))
+                        .append("  max ").append(fmt(p.max, p.type))
+                        .append("  avg ").append(fmt(p.avg, p.type));
+            }
             for (Alarm a : alarms(p)) b.append("  · ").append(a.label()).append("=").append(fmt(a.value(), p.type));
             r.add(p.color + "|" + b);
         }

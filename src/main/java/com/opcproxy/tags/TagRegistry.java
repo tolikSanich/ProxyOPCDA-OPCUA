@@ -112,6 +112,14 @@ public class TagRegistry {
         }
         boolean isSimulated = tagConfig != null && Boolean.TRUE.equals(tagConfig.getSimulated());
 
+        // 6.1: cancel(false) не прерывает уже выполняющийся tick симулятора.
+        // Если имитацию выключили, запоздавшая запись не должна возвращать
+        // Uncertain_Substituted поверх восстановленного реального значения.
+        if (source == TagUpdateSource.SIMULATION && !isSimulated) {
+            log.debug("Simulation tick({}) отброшен: имитация выключена в конфигурации", tagId);
+            return;
+        }
+
         if (isSimulated && (source == TagUpdateSource.DA || source == TagUpdateSource.CALC)) {
             Object variantInput = (effectiveValue instanceof
                     org.eclipse.milo.opcua.stack.core.types.builtin.DateTime dt)
@@ -136,9 +144,7 @@ public class TagRegistry {
                 ? dt.getJavaDate().toInstant() : effectiveValue;
         Variant newValue = Variant.valueOf(variantInput);
 
-        // ФИКС: subscriptionState считаем из ИСХОДНОГО качества (до маскировки FORCE_GOOD).
-        // Иначе Bad_DeviceFailure + FORCE_GOOD давал CONNECTED, и тег считался Good в статистике
-        // узла иерархии (AssetStatsService). TG-02: обрыв/ошибка источника не маскируется.
+        // subscriptionState считаем из ИСХОДНОГО качества (до маскировки FORCE_GOOD).
         SubscriptionState newSub = SubscriptionState.fromQuality(quality);
 
         tagValue.updatePrimary(newValue, effectiveQuality, timestamp, newSub);
@@ -264,12 +270,19 @@ public class TagRegistry {
         configureChain(tag, fresh);
         fresh.setSimulatedFlag(Boolean.TRUE.equals(tag.getSimulated()));
 
+        // 6.1: имитацию ВЫКЛЮЧИЛИ. copyPrimaryFrom перенёс последнее значение
+        // симулятора (Uncertain_Substituted) — его нужно вернуть к реальному DA,
+        // иначе тег навсегда останется Uncertain: симулятор остановлен, а
+        // отфильтрованный/неподписанный item новых данных не пришлёт.
+        boolean wasSimulated = old != null && old.snapshot().simulated();
+        boolean nowSimulated = Boolean.TRUE.equals(tag.getSimulated());
+        boolean restored = false;
+        if (wasSimulated && !nowSimulated) {
+            restored = restoreRealValue(tag, fresh, old);
+        }
+
         // P0-Default: применить default value при регистрации тега для DA-тегов.
-        // Отфильтрованные из подписки теги (.money/.qualities/write error) сразу
-        // получают configured default вместо Bad/null — иначе UI показывает «—»
-        // и красный статус, хотя пользователь явно задал подстановку (ТЗ TG-03).
-        // TG-02: блокировка Bad_NotConnected сохранена в shouldApplyDefaultValue —
-        // при реальном обрыве сервера default value НЕ применяется.
+        // TG-02: блокировка Bad_NotConnected сохранена в shouldApplyDefaultValue.
         if (!Boolean.TRUE.equals(tag.getSimulated())
                 && tag.getSourceType() == SourceType.DA
                 && Boolean.TRUE.equals(tag.getUseDefaultValue())) {
@@ -289,16 +302,50 @@ public class TagRegistry {
             if (oldStatus != null) {
                 statusValue.copyPrimaryFrom(oldStatus);
             } else {
-                // ФИКС: статус берётся из УЖЕ обновлённого fresh (после default value),
-                // а не из начального Bad/null.
                 boolean parentGood = Quality.of(fresh.getQuality()).isGood();
                 statusValue.updatePrimary(Variant.valueOf(parentGood), "Good",
                         Instant.now(), SubscriptionState.CONNECTED);
             }
             tagValuesByName.put(statusName, statusValue);
         }
+
+        // Публикуем ПОСЛЕ default-блока: подписчики (UA/MQTT/UI) должны увидеть
+        // итоговое значение, а не промежуточное до подстановки.
+        if (restored) {
+            publishRestored(tag, fresh);
+        }
+    }
+    /**
+     * 6.1: возврат к реальному значению после снятия имитации.
+     * Реальный DA хранится в underlying — поднимаем его в primary.
+     * Если реальных данных не было вовсе, тег честно гаснет в Bad_NoData,
+     * а не остаётся Uncertain с числом из симулятора.
+     *
+     * @return true — значение изменено, нужна публикация события
+     */
+    private boolean restoreRealValue(Tag tag, TagValue fresh, TagValue old) {
+        Variant realValue = old.underlyingValue;
+        boolean hasReal = realValue != null && !realValue.isNull();
+        Object value = hasReal ? realValue.getValue() : null;
+        String quality = hasReal ? old.underlyingQuality : "Bad_NoData";
+        Instant ts = hasReal && old.underlyingTimestamp != null
+                ? old.underlyingTimestamp : Instant.now();
+        fresh.updatePrimary(Variant.valueOf(value), quality, ts,
+                SubscriptionState.fromQuality(quality));
+        log.info("Имитация снята с тега '{}': восстановлено реальное значение, качество={}",
+                tag.getName(), quality);
+        return true;
     }
 
+    /** Событие после восстановления — по тому же контракту, что updateTagValue. */
+    private void publishRestored(Tag tag, TagValue fresh) {
+        TagValueSnapshot s = fresh.snapshot();
+        Object eventValue = s.value().isNull() ? null : s.value().getValue();
+        eventPublisher.publishEvent(new TagValueUpdatedEvent(
+                this, tag.getId(), eventValue, s.quality(), s.timestamp(), null,
+                s.subscriptionState(), s.attributes()));
+        updateStatusTag(tag.getId(), fresh, s.timestamp());
+    }
     private void configureChain(Tag tag, TagValue tagValue) {
         TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
 

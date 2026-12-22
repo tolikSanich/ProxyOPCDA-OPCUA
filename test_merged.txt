@@ -1,0 +1,3753 @@
+=========={Begin src/test/java/com/opcproxy/calc/CalcEngineServiceDependencyTest.java}
+package com.opcproxy.calc;
+
+import com.opcproxy.core.SubscriptionState;
+import com.opcproxy.core.Variant;
+import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.DataType;
+import com.opcproxy.persistence.enums.SourceType;
+import com.opcproxy.persistence.repository.TagRepository;
+import com.opcproxy.tags.TagRegistry;
+import com.opcproxy.tags.TagValueSnapshot;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
+
+import java.time.Instant;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class CalcEngineServiceDependencyTest {
+
+    private TagRegistry registry;
+    private CalcDependencyValidator validator;
+    private CalcEngineService service;
+
+    @BeforeEach
+    void setUp() {
+        TagRepository repo = mock(TagRepository.class);
+        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        registry = new TagRegistry(publisher, repo);
+        validator = mock(CalcDependencyValidator.class);
+        SpelCalcEngine engine = mock(SpelCalcEngine.class);
+        service = new CalcEngineService(repo, registry, engine, validator);
+    }
+
+    private Tag calcTag() {
+        Tag t = new Tag();
+        t.setName("C");
+        t.setSourceType(SourceType.CALC);
+        t.setDataType(DataType.DOUBLE);
+        return t;
+    }
+
+    private Tag daTag(long id, String name) {
+        Tag t = new Tag();
+        t.setId(id);
+        t.setName(name);
+        t.setSourceType(SourceType.DA);
+        t.setDataType(DataType.DOUBLE);
+        return t;
+    }
+
+    @Test
+    void good_when_all_deps_good() {
+        Tag c = calcTag();
+        when(validator.valueDependenciesOf(c)).thenReturn(List.of("A"));
+
+        registry.registerTag(daTag(1L, "A"));
+        registry.updateTagValue(1L, 10.0, "Good", Instant.now());
+
+        assertEquals(CalcEngineService.DependencyQuality.GOOD,
+                service.evaluateWorstQuality(c));
+    }
+
+    @Test
+    void uncertain_when_dep_uncertain() {
+        Tag c = calcTag();
+        when(validator.valueDependenciesOf(c)).thenReturn(List.of("A"));
+
+        registry.registerTag(daTag(1L, "A"));
+        registry.updateTagValue(1L, 10.0, "Uncertain_Substituted", Instant.now());
+
+        assertEquals(CalcEngineService.DependencyQuality.UNCERTAIN,
+                service.evaluateWorstQuality(c));
+    }
+
+    @Test
+    void bad_when_dep_bad_configuration() {
+        // Канал есть, значение недействительно → BAD (не UNAVAILABLE).
+        Tag c = calcTag();
+        when(validator.valueDependenciesOf(c)).thenReturn(List.of("A"));
+
+        registry.registerTag(daTag(1L, "A"));
+        registry.updateTagValue(1L, null, "Bad_Configuration", Instant.now());
+
+        assertEquals(CalcEngineService.DependencyQuality.BAD,
+                service.evaluateWorstQuality(c));
+    }
+
+    @Test
+    void bad_when_dep_disabled() {
+        // Тег выключен — канал есть, значение недействительно → BAD.
+        Tag c = calcTag();
+        when(validator.valueDependenciesOf(c)).thenReturn(List.of("A"));
+
+        registry.registerTag(daTag(1L, "A"));
+        registry.updateTagValue(1L, null, "Bad_Disabled", Instant.now());
+
+        assertEquals(CalcEngineService.DependencyQuality.BAD,
+                service.evaluateWorstQuality(c));
+    }
+
+    @Test
+    void unavailable_when_dep_not_connected() {
+        Tag c = calcTag();
+        when(validator.valueDependenciesOf(c)).thenReturn(List.of("A"));
+
+        registry.registerTag(daTag(1L, "A"));
+        registry.updateTagValue(1L, null, "Bad_NotConnected", Instant.now());
+
+        assertEquals(CalcEngineService.DependencyQuality.UNAVAILABLE,
+                service.evaluateWorstQuality(c));
+    }
+
+    @Test
+    void unavailable_when_dep_not_found() {
+        Tag c = calcTag();
+        when(validator.valueDependenciesOf(c)).thenReturn(List.of("A"));
+
+        registry.registerTag(daTag(1L, "A"));
+        registry.updateTagValue(1L, null, "Bad_NotFound", Instant.now());
+
+        assertEquals(CalcEngineService.DependencyQuality.UNAVAILABLE,
+                service.evaluateWorstQuality(c));
+    }
+
+    @Test
+    void unavailable_when_dep_missing_from_registry() {
+        Tag c = calcTag();
+        when(validator.valueDependenciesOf(c)).thenReturn(List.of("Nonexistent"));
+
+        assertEquals(CalcEngineService.DependencyQuality.UNAVAILABLE,
+                service.evaluateWorstQuality(c));
+    }
+
+    @Test
+    void unavailable_when_dep_not_registered() {
+        // Свежезарегистрированный тег (без первого значения) → NOT_REGISTERED → UNAVAILABLE.
+        Tag c = calcTag();
+        when(validator.valueDependenciesOf(c)).thenReturn(List.of("A"));
+
+        registry.registerTag(daTag(1L, "A"));
+
+        assertEquals(CalcEngineService.DependencyQuality.UNAVAILABLE,
+                service.evaluateWorstQuality(c));
+    }
+}
+=========={End src/test/java/com/opcproxy/calc/CalcEngineServiceDependencyTest.java}
+
+=========={Begin src/test/java/com/opcproxy/calc/SpelInjectionTest.java}
+package com.opcproxy.calc;
+
+import com.opcproxy.persistence.repository.TagRepository;
+import com.opcproxy.tags.TagRegistry;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
+
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+
+/**
+ * P0-7: SpEL RCE — reflective chains и T(...) должны быть заблокированы
+ * SimpleEvaluationContext'ом.
+ */
+class SpelInjectionTest {
+
+    private SpelCalcEngine engine;
+
+    @BeforeEach
+    void setUp() {
+        TagRepository repo = mock(TagRepository.class);
+        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        TagRegistry registry = new TagRegistry(publisher, repo);
+        CalcFunctions functions = new CalcFunctions(registry);
+        // Конструктор SpelCalcEngine(TagRegistry, CalcFunctions)
+        engine = new SpelCalcEngine(registry, functions);
+    }
+
+    @Test
+    void getClass_chain_blocked() {
+        // #A.getClass() — reflective method resolver отсутствует
+        assertThrows(Exception.class, () ->
+                engine.evaluate(1L,
+                        "#A.getClass().forName('java.lang.Runtime')",
+                        Map.of("A", 1), Map.of()));
+    }
+
+    @Test
+    void T_type_locator_blocked() {
+        // T(java.lang.Runtime) — type locator отсутствует
+        assertThrows(Exception.class, () ->
+                engine.evaluate(1L, "T(java.lang.Runtime).getRuntime()", Map.of(), Map.of()));
+    }
+
+    @Test
+    void process_builder_blocked() {
+        // Ещё один вектор через Runtime.exec
+        assertThrows(Exception.class, () ->
+                engine.evaluate(1L,
+                        "#A.class.forName('java.lang.Runtime').getRuntime().exec('calc')",
+                        Map.of("A", ""), Map.of()));
+    }
+
+    @Test
+    void allowed_functions_still_work() {
+        // #abs доступен, как и было — простой вызов проходит без исключения
+        Object result = engine.evaluate(1L, "#abs(-5)", Map.of(), Map.of());
+        // результат — double (CalcFunctionHolder.abs(double))
+        org.junit.jupiter.api.Assertions.assertEquals(5.0,
+                ((Number) result).doubleValue(), 1e-9);
+    }
+}
+=========={End src/test/java/com/opcproxy/calc/SpelInjectionTest.java}
+
+=========={Begin src/test/java/com/opcproxy/core/CoreTypesTest.java}
+package com.opcproxy.core;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class CoreTypesTest {
+
+    // ---------- IODirection ----------
+
+    @Test
+    void iodirection_values() {
+        assertEquals(2, IODirection.values().length);
+        assertEquals(IODirection.INPUT,  IODirection.valueOf("INPUT"));
+        assertEquals(IODirection.OUTPUT, IODirection.valueOf("OUTPUT"));
+    }
+
+    // ---------- DataItemInformationBase: конструкторы ----------
+
+    @Test
+    void info_default_is_input() {
+        final var info = new DataItemInformationBase("Tank1");
+        assertEquals("Tank1", info.getName());
+        assertEquals(Set.of(IODirection.INPUT), info.getIODirection());
+    }
+
+    @Test
+    void info_with_explicit_directions() {
+        final var info = new DataItemInformationBase("Cmd1",
+                EnumSet.of(IODirection.INPUT, IODirection.OUTPUT));
+        assertEquals(2, info.getIODirection().size());
+        assertTrue(info.getIODirection().containsAll(
+                EnumSet.of(IODirection.INPUT, IODirection.OUTPUT)));
+    }
+
+    @Test
+    void info_blank_name_rejected() {
+        assertThrows(IllegalArgumentException.class, () -> new DataItemInformationBase(""));
+        assertThrows(IllegalArgumentException.class, () -> new DataItemInformationBase("   "));
+        assertThrows(NullPointerException.class, () -> new DataItemInformationBase((String) null));
+    }
+
+    @Test
+    void info_null_or_empty_directions() {
+        final var infoEmpty = new DataItemInformationBase("T", EnumSet.noneOf(IODirection.class));
+        assertTrue(infoEmpty.getIODirection().isEmpty());
+
+        final var infoNull = new DataItemInformationBase("T", (Set<IODirection>) null);
+        assertTrue(infoNull.getIODirection().isEmpty());
+    }
+
+    // ---------- DataItemInformationBase: equals/hashCode ----------
+
+    @Test
+    void info_equality_by_name_only() {
+        // КРИТИЧНО: iodirection НЕ участвует в equals (контракт оригинала)
+        final var a = new DataItemInformationBase("Tank1", EnumSet.of(IODirection.INPUT));
+        final var b = new DataItemInformationBase("Tank1", EnumSet.of(IODirection.OUTPUT));
+        final var c = new DataItemInformationBase("Tank2", EnumSet.of(IODirection.INPUT));
+
+        assertEquals(a, b);
+        assertEquals(a.hashCode(), b.hashCode());
+        assertNotEquals(a, c);
+        assertNotEquals(a, null);
+        assertNotEquals(a, "Tank1");
+    }
+
+    @Test
+    void info_usable_as_hashmap_key() {
+        // lookupItem(new DataItemInformationBase(id)) должен работать
+        final var map = new java.util.HashMap<DataItemInformation, String>();
+        map.put(new DataItemInformationBase("Tank1", EnumSet.of(IODirection.INPUT)), "value1");
+        assertEquals("value1", map.get(new DataItemInformationBase("Tank1")));
+        assertNull(map.get(new DataItemInformationBase("Tank2")));
+    }
+
+    // ---------- DataItemInformationBase: unmodifiable ----------
+
+    @Test
+    void info_direction_is_immutable_copy() {
+        final Set<IODirection> src = new HashSet<>(Set.of(IODirection.INPUT));
+        final var info = new DataItemInformationBase("T", src);
+
+        // Изменение исходного set не влияет на info
+        src.add(IODirection.OUTPUT);
+        assertEquals(Set.of(IODirection.INPUT), info.getIODirection());
+
+        // Сам getIODirection() — unmodifiable
+        assertThrows(UnsupportedOperationException.class,
+                () -> info.getIODirection().add(IODirection.OUTPUT));
+    }
+
+    @Test
+    void info_copy_constructor() {
+        final DataItemInformation src = new DataItemInformationBase(
+                "Tank1", EnumSet.of(IODirection.INPUT, IODirection.OUTPUT));
+        final var copy = new DataItemInformationBase(src);
+
+        assertEquals(src.getName(), copy.getName());
+        assertEquals(src.getIODirection(), copy.getIODirection());
+        assertEquals(src, copy);   // equals по имени
+    }
+
+    // ---------- AttributeMode ----------
+
+    @Test
+    void attribute_mode_values() {
+        assertEquals(2, AttributeMode.values().length);
+        assertEquals(AttributeMode.SET,    AttributeMode.valueOf("SET"));
+        assertEquals(AttributeMode.UPDATE, AttributeMode.valueOf("UPDATE"));
+    }
+}
+=========={End src/test/java/com/opcproxy/core/CoreTypesTest.java}
+
+=========={Begin src/test/java/com/opcproxy/core/QualityTest.java}
+package com.opcproxy.core;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class QualityTest {
+
+    @Test
+    void of_null_is_unknown() {
+        assertEquals(Quality.UNKNOWN, Quality.of(null));
+    }
+
+    @Test
+    void of_blank_is_unknown() {
+        assertEquals(Quality.UNKNOWN, Quality.of(""));
+        assertEquals(Quality.UNKNOWN, Quality.of("   "));
+    }
+
+    @Test
+    void of_exact_codes() {
+        assertEquals(Quality.GOOD, Quality.of("Good"));
+        assertEquals(Quality.GOOD_LOCAL_OVERRIDE, Quality.of("Good_LocalOverride"));
+        assertEquals(Quality.BAD_NOT_CONNECTED, Quality.of("Bad_NotConnected"));
+        assertEquals(Quality.BAD_DISABLED, Quality.of("Bad_Disabled"));
+        assertEquals(Quality.BAD_DEPENDENCY_UNAVAILABLE, Quality.of("Bad_DependencyUnavailable"));
+        assertEquals(Quality.UNCERTAIN_SUBSTITUTED, Quality.of("Uncertain_Substituted"));
+        assertEquals(Quality.UNCERTAIN_DEPENDENCY_UNCERTAIN, Quality.of("Uncertain_DependencyUncertain"));
+    }
+
+    @Test
+    void of_fallback_by_prefix() {
+        // Неизвестный подкод с известным префиксом — level по префиксу.
+        assertEquals(Quality.BAD, Quality.of("Bad_SomeNewSubcode"));
+        assertEquals(Quality.GOOD, Quality.of("Good_SomeNewSubcode"));
+        assertEquals(Quality.UNCERTAIN, Quality.of("Uncertain_SomeNewSubcode"));
+    }
+
+    @Test
+    void of_unknown_subcode_is_unknown() {
+        assertEquals(Quality.UNKNOWN, Quality.of("Foo_Bar"));
+        assertEquals(Quality.UNKNOWN, Quality.of("Blah"));
+    }
+
+    @Test
+    void levels_match_old_startsWith() {
+        // GOOD family
+        assertTrue(Quality.GOOD.isGood());
+        assertTrue(Quality.GOOD_LOCAL_OVERRIDE.isGood());
+        // UNCERTAIN family
+        assertTrue(Quality.UNCERTAIN.isUncertain());
+        assertTrue(Quality.UNCERTAIN_SUBSTITUTED.isUncertain());
+        // BAD family (включая Unknown)
+        assertTrue(Quality.BAD.isBad());
+        assertTrue(Quality.BAD_NOT_CONNECTED.isBad());
+        assertTrue(Quality.BAD_DISABLED.isBad());
+        assertTrue(Quality.UNKNOWN.isBad());           // safe default
+    }
+
+    @Test
+    void specific_helpers() {
+        assertTrue(Quality.BAD_DISABLED.isDisabled());
+        assertFalse(Quality.BAD.isDisabled());
+        assertTrue(Quality.BAD_NOT_FOUND.isNotFound());
+        assertTrue(Quality.BAD_NOT_CONNECTED.isNotConnected());
+    }
+
+    @Test
+    void base_label_compatible_with_opcda_values() {
+        // Идентично OpcDaValues.baseQuality (ТЗ: MQTT-контракт не меняется)
+        assertEquals("Good", Quality.of("Good").baseLabel());
+        assertEquals("Good", Quality.of("Good_LocalOverride").baseLabel());
+        assertEquals("Uncertain", Quality.of("Uncertain_Substituted").baseLabel());
+        assertEquals("Bad", Quality.of("Bad_NotConnected").baseLabel());
+        assertEquals("Bad", Quality.of("Bad_Disabled").baseLabel());
+        assertEquals("Bad", Quality.of("Unknown").baseLabel());
+        assertEquals("Bad", Quality.of(null).baseLabel());
+    }
+
+    @Test
+    void codes_roundtrip() {
+        for (Quality q : Quality.values()) {
+            assertEquals(q, Quality.of(q.code()), "roundtrip for " + q);
+        }
+    }
+}
+=========={End src/test/java/com/opcproxy/core/QualityTest.java}
+
+=========={Begin src/test/java/com/opcproxy/core/SubscriptionStateTest.java}
+package com.opcproxy.core;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class SubscriptionStateTest {
+
+    @Test
+    void values_count() {
+        assertEquals(4, SubscriptionState.values().length);
+    }
+
+    @Test
+    void from_quality_null_is_not_registered() {
+        assertEquals(SubscriptionState.NOT_REGISTERED, SubscriptionState.fromQuality(null));
+    }
+
+    @Test
+    void from_quality_good_and_uncertain_are_connected() {
+        assertEquals(SubscriptionState.CONNECTED, SubscriptionState.fromQuality("Good"));
+        assertEquals(SubscriptionState.CONNECTED, SubscriptionState.fromQuality("Good_LocalOverride"));
+        assertEquals(SubscriptionState.CONNECTED, SubscriptionState.fromQuality("Uncertain_Substituted"));
+        assertEquals(SubscriptionState.CONNECTED, SubscriptionState.fromQuality("Uncertain_DependencyUncertain"));
+    }
+
+    @Test
+    void from_quality_bad_disabled_stays_connected() {
+        // Конфигурационное состояние, не транспортное.
+        assertEquals(SubscriptionState.CONNECTED, SubscriptionState.fromQuality("Bad_Disabled"));
+    }
+
+    @Test
+    void from_quality_not_connected_and_dep_unavailable_are_disconnected() {
+        assertEquals(SubscriptionState.DISCONNECTED, SubscriptionState.fromQuality("Bad_NotConnected"));
+        assertEquals(SubscriptionState.DISCONNECTED, SubscriptionState.fromQuality("Bad_DependencyUnavailable"));
+    }
+
+    @Test
+    void from_quality_other_bad_are_error() {
+        assertEquals(SubscriptionState.ERROR, SubscriptionState.fromQuality("Bad_NotFound"));
+        assertEquals(SubscriptionState.ERROR, SubscriptionState.fromQuality("Bad_CommunicationFailure"));
+        assertEquals(SubscriptionState.ERROR, SubscriptionState.fromQuality("Bad_DataLost"));
+        assertEquals(SubscriptionState.ERROR, SubscriptionState.fromQuality("Bad_DependencyBad"));
+        assertEquals(SubscriptionState.ERROR, SubscriptionState.fromQuality("Bad_Configuration"));
+        assertEquals(SubscriptionState.ERROR, SubscriptionState.fromQuality("Bad_CalculationError"));
+        assertEquals(SubscriptionState.ERROR, SubscriptionState.fromQuality("Bad_TypeMismatch"));
+    }
+}
+=========={End src/test/java/com/opcproxy/core/SubscriptionStateTest.java}
+
+=========={Begin src/test/java/com/opcproxy/core/VariantSmokeTest.java}
+package com.opcproxy.core;
+
+import org.junit.jupiter.api.Test;
+
+import java.time.Instant;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class VariantSmokeTest {
+
+    @Test
+    void null_handling() throws Exception {
+        assertTrue(Variant.NULL.isNull());
+        assertFalse(Variant.valueOf(0).isNull());
+        assertThrows(NullValueException.class, () -> Variant.NULL.asDouble());
+        assertNull(Variant.NULL.asDouble(null));
+    }
+
+    @Test
+    void cross_type_equality() {
+        assertEquals(Variant.valueOf(1), Variant.valueOf(1.0));
+        assertEquals(Variant.valueOf(1), Variant.valueOf(1L));
+        assertEquals(Variant.valueOf(1), Variant.valueOf("1"));
+        assertEquals(Variant.valueOf(1.5f), Variant.valueOf(1.5));
+        assertEquals(Variant.TRUE, Variant.valueOf(1));
+        assertEquals(Variant.FALSE, Variant.valueOf(0));
+        assertNotEquals(Variant.valueOf(1), Variant.valueOf(2));
+        assertNotEquals(Variant.TRUE, Variant.valueOf("no"));
+    }
+
+    @Test
+    void conversions() throws Exception {
+        assertEquals(3.14, Variant.valueOf("3.14").asDouble(), 1e-9);
+        assertEquals(42, Variant.valueOf(42.9).asInteger());
+        assertTrue(Variant.valueOf("yes").asBoolean() == false); // не число и не "true"
+        assertTrue(Variant.valueOf("true").asBoolean());
+        assertTrue(Variant.valueOf(1).asBoolean());
+        assertFalse(Variant.valueOf(0).asBoolean());
+    }
+
+    @Test
+    void datetime_as_instant() throws Exception {
+        final Instant ts = Instant.ofEpochMilli(1_700_000_000_000L);
+        assertEquals(ts, Variant.valueOf(ts).asInstant());
+        assertEquals(ts, Variant.valueOf(java.util.Date.from(ts)).asInstant());
+        assertEquals(VariantType.INT64, Variant.valueOf(ts).getType());
+    }
+
+    @Test
+    void comparator_and_sort() {
+        final java.util.List<Variant> list = new java.util.ArrayList<>(java.util.List.of(
+                Variant.valueOf(3), Variant.valueOf(1), Variant.NULL,
+                Variant.valueOf(2.5), Variant.valueOf("0.5")));
+        java.util.Collections.sort(list);
+        assertEquals(Variant.NULL, list.get(0));
+        assertEquals(Variant.valueOf("0.5"), list.get(1));
+        assertEquals(Variant.valueOf(1),    list.get(2));
+        assertEquals(Variant.valueOf(2.5),  list.get(3));
+        assertEquals(Variant.valueOf(3),    list.get(4));
+    }
+
+    @Test
+    void byte_short_float_are_numeric() throws Exception {
+        assertEquals(10, Variant.valueOf((byte) 10).asInteger());
+        assertEquals(300, Variant.valueOf((short) 300).asInteger());
+        assertEquals(1.5, Variant.valueOf(1.5f).asDouble(), 1e-9);
+        assertEquals(VariantType.INT32, Variant.valueOf((byte) 10).getType());
+        assertEquals(VariantType.DOUBLE, Variant.valueOf(1.5f).getType());
+    }
+}
+=========={End src/test/java/com/opcproxy/core/VariantSmokeTest.java}
+
+=========={Begin src/test/java/com/opcproxy/core/utils/AttributesHelperTest.java}
+package com.opcproxy.core.utils;
+
+import com.opcproxy.core.Variant;
+import org.junit.jupiter.api.Test;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class AttributesHelperTest {
+
+    private Map<String, Variant> mapOf(Object... kv) {
+        Map<String, Variant> m = new HashMap<>();
+        for (int i = 0; i < kv.length; i += 2) m.put((String) kv[i], Variant.valueOf(kv[i + 1]));
+        return m;
+    }
+
+    @Test
+    void merge_adds_new_keys() {
+        Map<String, Variant> target = mapOf("a", 1);
+        Map<String, Variant> change = mapOf("b", 2);
+        Map<String, Variant> diff = new HashMap<>();
+        AttributesHelper.mergeAttributes(target, change, diff);
+        assertEquals(Variant.valueOf(1), target.get("a"));
+        assertEquals(Variant.valueOf(2), target.get("b"));
+        assertEquals(Variant.valueOf(2), diff.get("b"));
+        assertFalse(diff.containsKey("a"));
+    }
+
+    @Test
+    void merge_null_value_removes_key() {
+        Map<String, Variant> target = mapOf("a", 1);
+        Map<String, Variant> change = new HashMap<>();
+        change.put("a", null);
+        Map<String, Variant> diff = new HashMap<>();
+        AttributesHelper.mergeAttributes(target, change, diff);
+        assertFalse(target.containsKey("a"));
+        assertTrue(diff.containsKey("a"));
+        assertNull(diff.get("a"));
+    }
+
+    @Test
+    void merge_variant_null_removes_key() {
+        Map<String, Variant> target = mapOf("a", 1);
+        Map<String, Variant> change = new HashMap<>();
+        change.put("a", Variant.NULL);
+        Map<String, Variant> diff = new HashMap<>();
+        AttributesHelper.mergeAttributes(target, change, diff);
+        assertFalse(target.containsKey("a"));
+        assertTrue(diff.containsKey("a"));
+    }
+
+    @Test
+    void merge_unchanged_value_no_diff() {
+        Map<String, Variant> target = mapOf("a", 1);
+        Map<String, Variant> change = mapOf("a", 1);
+        Map<String, Variant> diff = new HashMap<>();
+        AttributesHelper.mergeAttributes(target, change, diff);
+        assertTrue(diff.isEmpty());
+    }
+
+    @Test
+    void merge_initial_clears_target() {
+        Map<String, Variant> target = mapOf("a", 1, "b", 2);
+        Map<String, Variant> change = mapOf("c", 3);
+        AttributesHelper.mergeAttributes(target, change, true);
+        assertEquals(1, target.size());
+        assertEquals(Variant.valueOf(3), target.get("c"));
+    }
+
+    @Test
+    void set_replaces_exactly() {
+        Map<String, Variant> target = mapOf("a", 1, "b", 2);
+        Map<String, Variant> values = mapOf("b", 20, "c", 3);
+        Map<String, Variant> diff = new HashMap<>();
+        AttributesHelper.set(target, values, diff);
+        assertFalse(target.containsKey("a"));
+        assertEquals(Variant.valueOf(20), target.get("b"));
+        assertEquals(Variant.valueOf(3), target.get("c"));
+        assertTrue(diff.containsKey("a"));
+        assertNull(diff.get("a"));
+        assertEquals(Variant.valueOf(20), diff.get("b"));
+        assertEquals(Variant.valueOf(3), diff.get("c"));
+    }
+
+    @Test
+    void diff_reports_changes() {
+        // Семантика оригинала: diff(source, target) — «как из source получить target».
+        //  - ключ в source, нет в target        → значение = null (удалить)
+        //  - ключ в target, нет в source        → значение = target[key] (добавить)
+        //  - ключ в обоих с одинаковым значением → не попадает в diff
+        Map<String, Variant> source = mapOf("a", 1, "b", 2);
+        Map<String, Variant> target = mapOf("a", 1, "c", 3);
+        Map<String, Variant> diff = AttributesHelper.diff(source, target);
+
+        // "a" — одинаковое значение в обоих → не в diff
+        assertFalse(diff.containsKey("a"));
+
+        // "b" — есть в source, нет в target → удалить
+        assertTrue(diff.containsKey("b"));
+        assertNull(diff.get("b"));
+
+        // "c" — нет в source, есть в target → добавить со значением target
+        assertTrue(diff.containsKey("c"));
+        assertEquals(Variant.valueOf(3), diff.get("c"));
+    }
+}
+=========={End src/test/java/com/opcproxy/core/utils/AttributesHelperTest.java}
+
+=========={Begin src/test/java/com/opcproxy/history/HistoryPartitionManagerTest.java}
+package com.opcproxy.history;
+
+import org.junit.jupiter.api.Test;
+
+import java.time.Instant;
+import java.time.YearMonth;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** H-3: имена/границы партиций и правило retention. */
+class HistoryPartitionManagerTest {
+
+    @Test
+    void partition_name_is_zero_padded() {
+        assertEquals("tag_history_y2026m01", HistoryPartitionManager.partitionName(YearMonth.of(2026, 1)));
+        assertEquals("tag_history_y2026m11", HistoryPartitionManager.partitionName(YearMonth.of(2026, 11)));
+    }
+
+    @Test
+    void bounds_are_utc_half_open_month() {
+        String[] b = HistoryPartitionManager.boundsUtc(YearMonth.of(2026, 2));
+        assertEquals("2026-02-01T00:00:00Z", b[0]);
+        assertEquals("2026-03-01T00:00:00Z", b[1]);
+    }
+
+    @Test
+    void december_rolls_over_to_next_year() {
+        String[] b = HistoryPartitionManager.boundsUtc(YearMonth.of(2026, 12));
+        assertEquals("2026-12-01T00:00:00Z", b[0]);
+        assertEquals("2027-01-01T00:00:00Z", b[1]);
+    }
+
+    @Test
+    void parse_name_roundtrip_and_rejects_default() {
+        assertEquals(Optional.of(YearMonth.of(2026, 11)),
+                HistoryPartitionManager.parseName("tag_history_y2026m11"));
+        assertTrue(HistoryPartitionManager.parseName("tag_history_default").isEmpty());
+        assertTrue(HistoryPartitionManager.parseName("tag_history_y2026m13").isEmpty());
+        assertTrue(HistoryPartitionManager.parseName(null).isEmpty());
+    }
+
+    @Test
+    void drop_only_when_whole_partition_older_than_cutoff() {
+        Instant cutoff = Instant.parse("2026-11-19T00:00:00Z");
+        // октябрь целиком до cutoff → удаляем
+        assertTrue(HistoryPartitionManager.olderThan(YearMonth.of(2026, 10), cutoff));
+        // ноябрь заканчивается 1 декабря, после cutoff → оставляем
+        assertFalse(HistoryPartitionManager.olderThan(YearMonth.of(2026, 11), cutoff));
+        assertFalse(HistoryPartitionManager.olderThan(YearMonth.of(2026, 12), cutoff));
+    }
+}
+=========={End src/test/java/com/opcproxy/history/HistoryPartitionManagerTest.java}
+
+=========={Begin src/test/java/com/opcproxy/history/HistoryQuerySqlTest.java}
+package com.opcproxy.history;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** H-1/H-2a: защита от регресса к OFFSET и от неверного keyset-предиката. */
+class HistoryQuerySqlTest {
+
+    @Test
+    void first_page_asc_has_no_keyset_predicate() {
+        String sql = HistoryQueryService.pageSql(false, false, true);
+        assertTrue(sql.contains("ORDER BY ts ASC, id ASC"));
+        assertTrue(sql.endsWith("LIMIT ?"));
+        assertFalse(sql.contains("OFFSET"));
+        assertFalse(sql.contains("id >"));
+    }
+
+    @Test
+    void keyset_asc_uses_strict_gt_with_id_tiebreak() {
+        String sql = HistoryQueryService.pageSql(false, true, true);
+        assertTrue(sql.contains("(ts > ? OR (ts = ? AND id > ?))"));
+        assertTrue(sql.contains("ORDER BY ts ASC, id ASC"));
+        assertFalse(sql.contains("OFFSET"));
+    }
+
+    @Test
+    void keyset_desc_uses_strict_lt_with_id_tiebreak() {
+        String sql = HistoryQueryService.pageSql(true, true, true);
+        assertTrue(sql.contains("(ts < ? OR (ts = ? AND id < ?))"));
+        assertTrue(sql.contains("ORDER BY ts DESC, id DESC"));
+        assertFalse(sql.contains("OFFSET"));
+    }
+
+    @Test
+    void no_limit_variant_has_no_limit_clause() {
+        assertFalse(HistoryQueryService.pageSql(false, true, false).contains("LIMIT"));
+    }
+
+    @Test
+    void aggregate_functions_mapped_to_sql() {
+        assertEquals("min", HistoryQueryService.aggregateFn("Minimum"));
+        assertEquals("max", HistoryQueryService.aggregateFn("Maximum"));
+        assertEquals("count", HistoryQueryService.aggregateFn("Count"));
+        assertEquals("avg", HistoryQueryService.aggregateFn("Average"));
+        assertEquals("avg", HistoryQueryService.aggregateFn(null));
+    }
+}
+=========={End src/test/java/com/opcproxy/history/HistoryQuerySqlTest.java}
+
+=========={Begin src/test/java/com/opcproxy/mqtt/EmbeddedMqttBrokerServiceTest.java}
+package com.opcproxy.mqtt;
+
+import org.eclipse.paho.client.mqttv3.MqttClient;
+import org.eclipse.paho.client.mqttv3.MqttMessage;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Приёмка встроенного брокера: старт → подписка → публикация → доставка → стоп.
+ * Spring-контекст не нужен: сервис собирается вручную (applier не используется
+ * при прямом вызове start(), передаём null).
+ */
+class EmbeddedMqttBrokerServiceTest {
+
+    private EmbeddedMqttBrokerService broker;
+    private int port;
+
+    private void setUpBroker() throws Exception {
+        // Свободный порт — не конфликтуем со стендовыми 1883/8080
+        try (var s = new java.net.ServerSocket(0)) {
+            port = s.getLocalPort();
+        }
+        MqttProperties props = new MqttProperties();
+        props.getEmbedded().setEnabled(true);
+        props.getEmbedded().setPort(port);
+        broker = new EmbeddedMqttBrokerService(props, null, null);
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (broker != null) broker.stop();
+    }
+
+    /** Фича B: аноним — отказ, креды публикатора — успех. */
+    @Test
+    void authenticationRequiredRejectsAnonymousAndAcceptsCredentials() throws Exception {
+        try (var s = new java.net.ServerSocket(0)) { port = s.getLocalPort(); }
+        MqttProperties props = new MqttProperties();
+        props.getEmbedded().setEnabled(true);
+        props.getEmbedded().setPort(port);
+        props.getEmbedded().setRequireAuth(true);
+        props.setUsername("gateway");
+        props.setPassword("secret");
+        broker = new EmbeddedMqttBrokerService(props, null, null);
+        broker.start();
+        assertTrue(broker.isRunning());
+
+        // 1) Аноним — CONNACK-отказ, Paho бросает MqttException
+        var anon = new MqttClient("tcp://127.0.0.1:" + port, "anon-client",
+                new org.eclipse.paho.client.mqttv3.persist.MemoryPersistence());
+        assertThrows(org.eclipse.paho.client.mqttv3.MqttException.class, anon::connect);
+        anon.close();
+
+        // 2) Креды публикатора — успех + попадание в listClients (фича C)
+        var ok = new MqttClient("tcp://127.0.0.1:" + port, "auth-client",
+                new org.eclipse.paho.client.mqttv3.persist.MemoryPersistence());
+        var opts = new org.eclipse.paho.client.mqttv3.MqttConnectOptions();
+        opts.setUserName("gateway");
+        opts.setPassword("secret".toCharArray());
+        ok.connect(opts);
+        assertTrue(ok.isConnected());
+        assertEquals(1, broker.listClients().size());
+        ok.disconnect();
+        ok.close();
+    }
+
+    /** Фича B: requireAuth без кредов — fail-closed, брокер не стартует. */
+    @Test
+    void requireAuthWithoutCredentialsFailsClosed() throws Exception {
+        try (var s = new java.net.ServerSocket(0)) { port = s.getLocalPort(); }
+        MqttProperties props = new MqttProperties();
+        props.getEmbedded().setEnabled(true);
+        props.getEmbedded().setPort(port);
+        props.getEmbedded().setRequireAuth(true);   // креды публикатора НЕ задаём
+        broker = new EmbeddedMqttBrokerService(props, null, null);
+        broker.start();
+        assertFalse(broker.isRunning(), "fail-closed: без кредов брокер не стартует");
+        assertTrue(broker.listClients().isEmpty());
+    }
+    @Test
+    void startPublishSubscribeStop() throws Exception {
+        setUpBroker();
+
+        broker.start();
+        assertTrue(broker.isRunning(), "брокер должен подняться");
+
+        MqttClient client = new MqttClient("tcp://127.0.0.1:" + port, "test-client");
+        client.connect();
+        assertTrue(broker.getClientCount() >= 1, "клиент должен быть в listConnectedClients");
+
+        AtomicInteger received = new AtomicInteger();
+        client.subscribe("gateway/#", (t, m) -> received.incrementAndGet());
+
+        client.publish("gateway/test/t1", new MqttMessage("hello".getBytes()));
+
+        // Poll-await без awaitility: до 5 с на доставку
+        for (int i = 0; i < 50 && received.get() == 0; i++) {
+            Thread.sleep(100);
+        }
+        assertEquals(1, received.get(), "подписчик должен получить сообщение");
+        assertTrue(broker.getPublishedCount() >= 1, "счётчик перехватчика должен расти");
+
+        client.disconnect();
+        client.close();
+
+        broker.stop();
+        assertFalse(broker.isRunning(), "брокер должен остановиться");
+    }
+
+    @Test
+    void doubleStartAndStopAreIdempotent() throws Exception {
+        setUpBroker();
+        broker.start();
+        broker.start();               // повтор — no-op
+        assertTrue(broker.isRunning());
+        broker.stop();
+        broker.stop();                // повтор — no-op
+        assertFalse(broker.isRunning());
+    }
+}
+=========={End src/test/java/com/opcproxy/mqtt/EmbeddedMqttBrokerServiceTest.java}
+
+=========={Begin src/test/java/com/opcproxy/mqtt/outbox/MqttOutboxStoreTest.java}
+package com.opcproxy.mqtt.outbox;
+
+import com.opcproxy.mqtt.outbox.MqttOutboxStore.Kind;
+import com.opcproxy.mqtt.outbox.MqttOutboxStore.Record;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class MqttOutboxStoreTest {
+
+    @TempDir
+    Path tmp;
+
+    private MqttOutboxStore store(long maxBytes, long maxSeg, boolean coalesce) {
+        return new MqttOutboxStore(true, tmp.toString(), maxBytes, maxSeg, 1, coalesce);
+    }
+
+    private static byte[] body(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void append_peek_ack() {
+        var s = store(1 << 20, 1 << 16, false);
+        assertTrue(s.append("plant/a", 1, false, body("1"), Kind.VALUE, "a"));
+        assertTrue(s.append("plant/b", 1, false, body("2"), Kind.VALUE, "b"));
+
+        List<Record> got = s.peek(10);
+        assertEquals(2, got.size());
+        assertEquals("plant/a", got.get(0).topic());
+        assertEquals("1", new String(got.get(0).payload(), StandardCharsets.UTF_8));
+
+        // peek не двигает курсор
+        assertEquals(2, s.peek(10).size());
+
+        s.ack(got.get(1).seq());
+        assertTrue(s.peek(10).isEmpty());
+        s.close();
+    }
+
+    @Test
+    void survives_restart() {
+        var s1 = store(1 << 20, 1 << 16, false);
+        s1.append("plant/a", 1, false, body("v1"), Kind.VALUE, "a");
+        s1.append("plant/a", 1, false, body("v2"), Kind.VALUE, "a");
+        s1.close();
+
+        var s2 = store(1 << 20, 1 << 16, false);
+        List<Record> got = s2.peek(10);
+        assertEquals(2, got.size());
+        assertEquals("v2", new String(got.get(1).payload(), StandardCharsets.UTF_8));
+        s2.close();
+    }
+
+    @Test
+    void ack_survives_restart_and_removes_segments() {
+        var s1 = store(1 << 20, 64, false);
+        for (int i = 0; i < 5; i++) {
+            s1.append("plant/t" + i, 1, false, body("payload-" + i), Kind.VALUE, "k" + i);
+        }
+        long last = s1.peek(10).get(4).seq();
+        s1.ack(last);
+        s1.close();
+
+        var s2 = store(1 << 20, 64, false);
+        assertTrue(s2.peek(10).isEmpty(), "подтверждённое не должно вернуться после рестарта");
+        s2.append("plant/new", 1, false, body("n"), Kind.VALUE, "n");
+        List<Record> got = s2.peek(10);
+        assertEquals(1, got.size());
+        assertTrue(got.get(0).seq() > last, "seq не должен откатываться ниже курсора");
+        s2.close();
+    }
+
+    @Test
+    void bounds_drop_oldest() throws Exception {
+        // Лимиты не ниже жёсткого минимума хранилища (maxBytes ≥ 64К, сегмент ≥ 4К).
+        // Записей делаем заведомо больше лимита, чтобы гарантировать вытеснение.
+        var s = store(64 * 1024, 4 * 1024, false);
+        byte[] payload = body("x".repeat(200));   // ~200+ байт на запись
+        for (int i = 0; i < 2000; i++) {
+            s.append("plant/x", 0, false, payload, Kind.VALUE, "x");
+        }
+        var st = s.stats();
+        assertTrue(st.dropped() > 0, "старейшие записи должны быть вытеснены");
+        assertTrue(st.totalBytes() <= 64 * 1024 + 4 * 1024,
+                "объём должен держаться у лимита (плюс активный сегмент)");
+        try (var list = Files.list(tmp)) {
+            assertTrue(list.count() > 0);
+        }
+        s.close();
+    }
+
+    @Test
+    void coalesce_values_keeps_last_and_all_events() {
+        var s = store(1 << 20, 1 << 16, true);
+        s.append("plant/a", 0, false, body("old"), Kind.VALUE, "a");
+        s.append("plant/ev", 1, false, body("e1"), Kind.EVENT, "e1");
+        s.append("plant/a", 0, false, body("new"), Kind.VALUE, "a");
+        s.append("plant/ev", 1, false, body("e2"), Kind.EVENT, "e2");
+
+        List<Record> got = s.peek(10);
+        assertEquals(3, got.size(), "VALUE свёрнут до последнего, EVENT сохранены все");
+        assertEquals("plant/ev", got.get(0).topic());
+        assertEquals("e1", new String(got.get(0).payload(), StandardCharsets.UTF_8));
+        assertEquals("new", new String(got.get(1).payload(), StandardCharsets.UTF_8));
+        assertEquals("e2", new String(got.get(2).payload(), StandardCharsets.UTF_8));
+        s.close();
+    }
+
+    @Test
+    void truncated_tail_is_recovered() throws Exception {
+        var s1 = store(1 << 20, 1 << 16, false);
+        s1.append("plant/a", 0, false, body("ok1"), Kind.VALUE, "a");
+        s1.append("plant/b", 0, false, body("ok2"), Kind.VALUE, "b");
+        s1.close();
+
+        Path seg;
+        try (var list = Files.list(tmp)) {
+            seg = list.filter(p -> p.getFileName().toString().startsWith("seg-"))
+                    .findFirst().orElseThrow();
+        }
+        // имитация аварийного обрыва посреди записи
+        Files.writeString(seg, "999\t123\tVALUE\t0\t0\tk\tplant/c\tQUJD",
+                StandardCharsets.UTF_8, StandardOpenOption.APPEND);
+
+        var s2 = store(1 << 20, 1 << 16, false);
+        List<Record> got = s2.peek(10);
+        assertEquals(2, got.size(), "незавершённый хвост отсекается, целые записи сохранены");
+        s2.close();
+    }
+
+    @Test
+    void disabled_store_is_noop() {
+        var s = new MqttOutboxStore(false, tmp.toString(), 1 << 20, 1 << 16, 1, true);
+        assertFalse(s.append("plant/a", 0, false, body("x"), Kind.VALUE, "a"));
+        assertTrue(s.peek(10).isEmpty());
+        assertEquals(0, s.stats().segments());
+        s.close();
+    }
+
+    @Test
+    void bad_topic_rejected() {
+        var s = store(1 << 20, 1 << 16, false);
+        assertFalse(s.append("", 0, false, body("x"), Kind.VALUE, "a"));
+        assertFalse(s.append("a\tb", 0, false, body("x"), Kind.VALUE, "a"));
+        assertFalse(s.append("a\nb", 0, false, body("x"), Kind.VALUE, "a"));
+        assertTrue(s.peek(10).isEmpty());
+        s.close();
+    }
+}
+=========={End src/test/java/com/opcproxy/mqtt/outbox/MqttOutboxStoreTest.java}
+
+=========={Begin src/test/java/com/opcproxy/opcda/OpcItemMetadataMapperTest.java}
+package com.opcproxy.opcda;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class OpcItemMetadataMapperTest {
+
+    @Test
+    void apply_description_string() {
+        var b = new OpcItemMetadataMapper.Builder()
+                .apply(OpcItemMetadataMapper.PROP_DESCRIPTION, "Уровень топлива, %");
+        assertEquals("Уровень топлива, %", b.build().description());
+    }
+
+    @Test
+    void apply_blank_description_ignored() {
+        var b = new OpcItemMetadataMapper.Builder()
+                .apply(OpcItemMetadataMapper.PROP_DESCRIPTION, "   ");
+        assertNull(b.build().description());
+    }
+
+    @Test
+    void apply_canonical_type_from_number() {
+        var b = new OpcItemMetadataMapper.Builder()
+                .apply(OpcItemMetadataMapper.PROP_DATATYPE, 5);   // VT_R8
+        assertEquals(Short.valueOf((short) 5), b.build().canonicalVariantType());
+    }
+
+    @Test
+    void apply_eu_range_string_coercion() {
+        // Некоторые серверы отдают EU как BSTR — маппер должен распарсить
+        var b = new OpcItemMetadataMapper.Builder()
+                .apply(OpcItemMetadataMapper.PROP_HIGH_EU, "100.0")
+                .apply(OpcItemMetadataMapper.PROP_LOW_EU, "0");
+        ItemMetadata m = b.build();
+        assertEquals(100.0, m.highEU());
+        assertEquals(0.0, m.lowEU());
+        assertTrue(m.hasEURange());
+    }
+
+    @Test
+    void apply_access_rights_mask() {
+        var b = new OpcItemMetadataMapper.Builder()
+                .apply(OpcItemMetadataMapper.PROP_ACCESS_RIGHTS, 3);   // readable+writable
+        ItemMetadata m = b.build();
+        assertTrue(m.isReadable());
+        assertTrue(m.isWritable());
+    }
+
+    @Test
+    void apply_scan_rate_long() {
+        var b = new OpcItemMetadataMapper.Builder()
+                .apply(OpcItemMetadataMapper.PROP_SCAN_RATE, 1000L);
+        assertEquals(Long.valueOf(1000L), b.build().scanRateMs());
+    }
+
+    @Test
+    void unknown_property_ignored() {
+        var b = new OpcItemMetadataMapper.Builder()
+                .apply(999, "whatever");
+        assertEquals(ItemMetadata.EMPTY, b.build());
+    }
+
+    @Test
+    void all_empty_returns_EMPTY() {
+        var b = new OpcItemMetadataMapper.Builder();
+        assertSame(ItemMetadata.EMPTY, b.build());
+    }
+
+    @Test
+    void broken_number_is_null_not_throw() {
+        var b = new OpcItemMetadataMapper.Builder()
+                .apply(OpcItemMetadataMapper.PROP_HIGH_EU, "not-a-number");
+        assertNull(b.build().highEU());
+    }
+}
+=========={End src/test/java/com/opcproxy/opcda/OpcItemMetadataMapperTest.java}
+
+=========={Begin src/test/java/com/opcproxy/opcua/AddressSpaceBuilderTest.java}
+package com.opcproxy.opcua;
+
+import com.opcproxy.config.OpcUaConfig;
+import com.opcproxy.persistence.entity.OpcDaConnection;
+import com.opcproxy.persistence.repository.HierarchyNodeRepository;
+import com.opcproxy.persistence.repository.OpcDaConnectionRepository;
+import com.opcproxy.persistence.repository.TagRepository;
+import org.eclipse.milo.opcua.sdk.server.OpcUaServer;
+import org.eclipse.milo.opcua.stack.core.types.builtin.unsigned.UShort;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.lang.reflect.Constructor;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.mockito.Mockito.*;
+
+/**
+ * Проверка построения адресного пространства без Spring-контекста.
+ *
+ * <p>Конструктор {@code AddressSpaceBuilder} генерируется Lombok'ом
+ * ({@code @RequiredArgsConstructor}) из всех {@code private final} полей без
+ * инициализатора. Чтобы тест не ломался при добавлении новых зависимостей
+ * (HistoryIndex, UaHistoryProvider, …), аргументы подбираются по ТИПАМ
+ * параметров реального конструктора, а не по зашитой позиции.
+ *
+ * <p>Моки создаются с RETURNS_DEEP_STUBS: findAll() коллекций возвращает пустой
+ * список, а вложенные DTO (NodeStatsDto и пр.) — безопасные заглушки, поэтому
+ * тест не требует импортов внутренних сервисов и не зависит от их API.
+ */
+class AddressSpaceBuilderTest {
+
+    private AddressSpaceBuilder builder;
+    private CustomNamespace namespace;
+
+    private TagRepository tagRepository;
+    private HierarchyNodeRepository hierarchyRepository;
+    private OpcDaConnectionRepository opcDaConnectionRepository;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        OpcUaConfig config = new OpcUaConfig();
+        config.setNamespaceUri("urn:test:ua");
+
+        Constructor<?> ctor = Arrays.stream(AddressSpaceBuilder.class.getDeclaredConstructors())
+                .max(Comparator.comparingInt(Constructor::getParameterCount))
+                .orElseThrow(() -> new IllegalStateException("Конструктор AddressSpaceBuilder не найден"));
+        ctor.setAccessible(true);
+
+        Class<?>[] types = ctor.getParameterTypes();
+        Object[] args = new Object[types.length];
+        for (int i = 0; i < types.length; i++) {
+            Class<?> t = types[i];
+            if (t == OpcUaConfig.class) {
+                args[i] = config;                       // реальный конфиг с namespaceUri
+            } else if (t.isPrimitive()) {
+                args[i] = primitiveDefault(t);
+            } else {
+                args[i] = mock(t, RETURNS_DEEP_STUBS);
+            }
+        }
+
+        builder = (AddressSpaceBuilder) ctor.newInstance(args);
+
+        tagRepository = findArg(args, TagRepository.class);
+        hierarchyRepository = findArg(args, HierarchyNodeRepository.class);
+        opcDaConnectionRepository = findArg(args, OpcDaConnectionRepository.class);
+
+        when(tagRepository.findAll()).thenReturn(List.of());
+        when(hierarchyRepository.findAll()).thenReturn(List.of());
+        when(opcDaConnectionRepository.findAll()).thenReturn(List.of());
+
+        namespace = mock(CustomNamespace.class, RETURNS_DEEP_STUBS);
+        when(namespace.getNamespaceIndex()).thenReturn(UShort.valueOf(2));
+
+        ReflectionTestUtils.setField(builder, "namespace", namespace);
+        ReflectionTestUtils.setField(builder, "server", mock(OpcUaServer.class, RETURNS_DEEP_STUBS));
+        ReflectionTestUtils.setField(builder, "built", true);
+    }
+
+    @Test
+    void buildAddressSpace_creates_root_folders() {
+        // пустая иерархия и пустой список тегов: должны создаться Tags / Sources / Unassigned
+        assertDoesNotThrow(() -> ReflectionTestUtils.invokeMethod(builder, "buildAddressSpace"));
+
+        verify(namespace, atLeastOnce()).getNodeManager();
+        assertNotNull(ReflectionTestUtils.getField(builder, "tagsFolder"), "Tags folder не создан");
+        assertNotNull(ReflectionTestUtils.getField(builder, "sourcesFolder"), "Sources folder не создан");
+    }
+
+    @Test
+    void buildAddressSpace_creates_source_folder_for_connection() {
+        OpcDaConnection c = new OpcDaConnection();
+        c.setId(10L);
+        c.setName("Server1");
+        c.setHost("192.168.56.10");
+        c.setProgIdOrClsid("ProgID.1");
+
+        when(opcDaConnectionRepository.findAll()).thenReturn(List.of(c));
+        when(hierarchyRepository.findAll()).thenReturn(List.of());
+        when(tagRepository.findAll()).thenReturn(List.of());
+
+        assertDoesNotThrow(() -> ReflectionTestUtils.invokeMethod(builder, "buildAddressSpace"));
+
+        verify(namespace, atLeastOnce()).getNodeManager();
+    }
+
+    // ------------------------------------------------------------------
+
+    @SuppressWarnings("unchecked")
+    private static <T> T findArg(Object[] args, Class<T> type) {
+        for (Object a : args) {
+            if (type.isInstance(a)) return (T) a;
+        }
+        throw new IllegalStateException(
+                "В конструкторе AddressSpaceBuilder нет параметра типа " + type.getName()
+                        + " — тест нужно дополнить под новую сигнатуру");
+    }
+
+    private static Object primitiveDefault(Class<?> t) {
+        if (t == boolean.class) return false;
+        if (t == int.class) return 0;
+        if (t == long.class) return 0L;
+        if (t == double.class) return 0d;
+        if (t == float.class) return 0f;
+        if (t == short.class) return (short) 0;
+        if (t == byte.class) return (byte) 0;
+        if (t == char.class) return (char) 0;
+        throw new IllegalStateException("Неподдерживаемый примитив: " + t);
+    }
+}
+=========={End src/test/java/com/opcproxy/opcua/AddressSpaceBuilderTest.java}
+
+=========={Begin src/test/java/com/opcproxy/opcua/OpcUaServerManagerEndpointsTest.java}
+package com.opcproxy.opcua;
+
+import com.opcproxy.config.OpcUaConfig;
+import com.opcproxy.config.UaCertificateManager;
+import org.eclipse.milo.opcua.sdk.server.EndpointConfig;
+import org.eclipse.milo.opcua.stack.core.security.SecurityPolicy;
+import org.eclipse.milo.opcua.stack.core.types.enumerated.MessageSecurityMode;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.security.cert.X509Certificate;
+import java.util.List;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * Endpoint'ы OPC UA: для каждой защищённой политики должны создаваться
+ * endpoint'ы обоих режимов — Sign и SignAndEncrypt (клиенты со старыми
+ * стеками умеют только подпись). None-endpoint присутствует всегда.
+ */
+class OpcUaServerManagerEndpointsTest {
+
+    private OpcUaServerManager manager;
+    private OpcUaConfig config;
+    private UaCertificateManager certificateManager;
+
+    @BeforeEach
+    void setUp() {
+        config = new OpcUaConfig();
+        config.setHostname("localhost");
+        certificateManager = mock(UaCertificateManager.class);
+        when(certificateManager.getCertificate()).thenReturn(mock(X509Certificate.class));
+
+        manager = new OpcUaServerManager(
+                mock(UaSettingsApplier.class), config,
+                mock(AddressSpaceBuilder.class), certificateManager,
+                mock(com.opcproxy.opcua.history.UaHistoryProvider.class));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Set<EndpointConfig> createEndpoints() {
+        return (Set<EndpointConfig>) ReflectionTestUtils.invokeMethod(
+                manager, "createEndpointConfigs",
+                mock(org.eclipse.milo.opcua.stack.core.security.CertificateManager.class));
+    }
+
+    @Test
+    void basic256Sha256GetsBothSignAndSignAndEncrypt() {
+        config.setEnabledPolicies(List.of("None", "Basic256Sha256"));
+
+        Set<EndpointConfig> endpoints = createEndpoints();
+
+        // None + Basic256Sha256/Sign + Basic256Sha256/SignAndEncrypt
+        assertEquals(3, endpoints.size());
+        assertTrue(has(endpoints, SecurityPolicy.None, MessageSecurityMode.None));
+        assertTrue(has(endpoints, SecurityPolicy.Basic256Sha256, MessageSecurityMode.Sign));
+        assertTrue(has(endpoints, SecurityPolicy.Basic256Sha256, MessageSecurityMode.SignAndEncrypt));
+    }
+
+    @Test
+    void modesCanBeRestrictedViaConfig() {
+        config.setEnabledPolicies(List.of("Basic256Sha256"));
+        config.setSecurityModes(List.of("Sign"));
+
+        Set<EndpointConfig> endpoints = createEndpoints();
+
+        assertEquals(2, endpoints.size());
+        assertTrue(has(endpoints, SecurityPolicy.Basic256Sha256, MessageSecurityMode.Sign));
+        assertFalse(has(endpoints, SecurityPolicy.Basic256Sha256, MessageSecurityMode.SignAndEncrypt));
+    }
+
+    @Test
+    void unknownPolicyIsSkippedWithoutFailure() {
+        config.setEnabledPolicies(List.of("BogusPolicy", "Basic256Sha256"));
+
+        Set<EndpointConfig> endpoints = createEndpoints();
+
+        assertEquals(3, endpoints.size());
+        assertTrue(has(endpoints, SecurityPolicy.Basic256Sha256, MessageSecurityMode.Sign));
+    }
+
+    @Test
+    void resolveSecurityModesParsesNormalizesAndFallsBack() {
+        assertEquals(List.of(MessageSecurityMode.Sign, MessageSecurityMode.SignAndEncrypt),
+                OpcUaServerManager.resolveSecurityModes(List.of("Sign", "SignAndEncrypt")));
+        assertEquals(List.of(MessageSecurityMode.SignAndEncrypt),
+                OpcUaServerManager.resolveSecurityModes(List.of(" sign_and_encrypt ")));
+        // дубликаты и мусор
+        assertEquals(List.of(MessageSecurityMode.Sign),
+                OpcUaServerManager.resolveSecurityModes(List.of("Sign", "sign", "None", "junk")));
+        // пустое/мусорное → оба режима
+        assertEquals(List.of(MessageSecurityMode.Sign, MessageSecurityMode.SignAndEncrypt),
+                OpcUaServerManager.resolveSecurityModes(List.of()));
+        assertEquals(List.of(MessageSecurityMode.Sign, MessageSecurityMode.SignAndEncrypt),
+                OpcUaServerManager.resolveSecurityModes(null));
+    }
+
+    private static boolean has(Set<EndpointConfig> endpoints,
+                               SecurityPolicy policy, MessageSecurityMode mode) {
+        return endpoints.stream().anyMatch(e ->
+                e.getSecurityPolicy() == policy && e.getSecurityMode() == mode);
+    }
+}
+=========={End src/test/java/com/opcproxy/opcua/OpcUaServerManagerEndpointsTest.java}
+
+=========={Begin src/test/java/com/opcproxy/persistence/entity/HierarchyNodeTest.java}
+package com.opcproxy.persistence.entity;
+
+import com.opcproxy.persistence.enums.HierarchyNodeType;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class HierarchyNodeTest {
+
+    @Test
+    void default_node_type_is_unit_and_sort_zero() {
+        HierarchyNode n = new HierarchyNode();
+        n.setName("U1");
+        n.onCreate();       // симулируем @PrePersist
+        assertEquals(HierarchyNodeType.UNIT, n.getNodeType());
+        assertEquals(0, n.getSortOrder());
+        assertNotNull(n.getCreatedAt());
+        assertNotNull(n.getUpdatedAt());
+    }
+
+    @Test
+    void parent_child_relation() {
+        HierarchyNode plant = new HierarchyNode();
+        plant.setName("Plant 1");
+        plant.setNodeType(HierarchyNodeType.PLANT);
+
+        HierarchyNode unit = new HierarchyNode();
+        unit.setName("Unit A");
+        unit.setNodeType(HierarchyNodeType.UNIT);
+        unit.setParent(plant);
+
+        assertNull(plant.getParent());
+        assertEquals(plant, unit.getParent());
+        assertEquals(HierarchyNodeType.PLANT, plant.getNodeType());
+        assertEquals(HierarchyNodeType.UNIT, unit.getNodeType());
+    }
+
+    @Test
+    void category_node_type() {
+        HierarchyNode category = new HierarchyNode();
+        category.setName("Пожар");
+        category.setNodeType(HierarchyNodeType.CATEGORY);
+        assertEquals(HierarchyNodeType.CATEGORY, category.getNodeType());
+    }
+
+    @Test
+    void equals_by_id_only() {
+        HierarchyNode a = new HierarchyNode();
+        a.setId(1L);
+        a.setName("A");
+        HierarchyNode b = new HierarchyNode();
+        b.setId(1L);
+        b.setName("B");
+        // @EqualsAndHashCode(onlyExplicitlyIncluded=true) → только id
+        assertEquals(a, b);
+        assertEquals(a.hashCode(), b.hashCode());
+    }
+}
+=========={End src/test/java/com/opcproxy/persistence/entity/HierarchyNodeTest.java}
+
+=========={Begin src/test/java/com/opcproxy/stand/StandAcceptanceReportTest.java}
+package com.opcproxy.stand;
+
+import com.opcproxy.stand.StandData.Csv;
+import com.opcproxy.stand.StandData.Row;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+/**
+ * Генерирует артефакт приёмки (ТЗ §9: «критерий → факт → артефакт»):
+ * target/stand-report.md — инвентарь стенда и кандидаты для проверок
+ * historian (H-1/H-2), MQTT, симуляции, default value, CALC.
+ */
+class StandAcceptanceReportTest {
+
+    private static final Set<String> NUMERIC =
+            Set.of("INT16", "UINT16", "INT32", "UINT32", "BYTE", "SBYTE", "FLOAT", "DOUBLE");
+
+    @Test
+    @DisplayName("Отчёт по данным стенда сформирован")
+    void generate_report() throws Exception {
+        List<Csv> tagFiles = StandData.loadTagFiles();
+        Csv servers = StandData.load(StandData.SERVERS).orElse(null);
+        assumeTrue(servers != null || !tagFiles.isEmpty(),
+                "Нет данных стенда в " + StandData.DIR.toAbsolutePath());
+
+        List<Row> all = new ArrayList<>();
+        for (Csv c : tagFiles) all.addAll(c.rows());
+
+        Map<String, Integer> byType = new TreeMap<>();
+        Map<String, Integer> bySource = new TreeMap<>();
+        List<String> historyCandidates = new ArrayList<>();
+        List<String> mqttCandidates = new ArrayList<>();
+        List<String> simCandidates = new ArrayList<>();
+        List<String> defaultCandidates = new ArrayList<>();
+        List<String> calcRows = new ArrayList<>();
+        List<String> booleanRows = new ArrayList<>();
+
+        for (Row r : all) {
+            String dt = r.s("dataType").toUpperCase(Locale.ROOT);
+            String st = r.s("sourceType").toUpperCase(Locale.ROOT);
+            byType.merge(dt, 1, Integer::sum);
+            bySource.merge(st, 1, Integer::sum);
+
+            boolean enabled = !Boolean.FALSE.equals(r.bool("enabled"));
+            Integer refresh = r.i("refreshPeriodMs");
+
+            if ("DA".equals(st) && NUMERIC.contains(dt) && enabled) {
+                historyCandidates.add(r.s("tagName") + " (" + dt + ", refresh="
+                        + (refresh == null ? "default" : refresh) + " ms)");
+            }
+            if (Boolean.TRUE.equals(r.bool("publishMqtt"))) {
+                mqttCandidates.add(r.s("tagName") + " → "
+                        + (r.has("mqttTopicOverride") && !r.s("mqttTopicOverride").isEmpty()
+                        ? r.s("mqttTopicOverride") : "<baseTopic>/…")
+                        + ", deadband=" + (r.s("mqttDeadband").isEmpty() ? "—" : r.s("mqttDeadband")));
+            }
+            if (Boolean.TRUE.equals(r.bool("simulated"))) {
+                simCandidates.add(r.s("tagName") + " " + r.s("simulationConfig"));
+            }
+            if (Boolean.TRUE.equals(r.bool("useDefaultValue"))) {
+                defaultCandidates.add(r.s("tagName") + " = " + r.s("defaultValue")
+                        + " [" + r.s("defaultQualityMode") + "]");
+            }
+            if ("CALC".equals(st)) {
+                calcRows.add(r.s("tagName") + " = " + r.s("expression"));
+            }
+            if ("BOOLEAN".equals(dt)) booleanRows.add(r.s("tagName") + " (" + st + ")");
+        }
+
+        StringBuilder md = new StringBuilder();
+        md.append("# Отчёт по данным стенда\n\n");
+        md.append("Файлы: `servers.csv`")
+                .append(servers == null ? " (отсутствует)" : " (" + servers.rows().size() + " подключений)")
+                .append(", tags-файлов: ").append(tagFiles.size())
+                .append(", тегов: ").append(all.size()).append("\n\n");
+
+        md.append("## Подключения\n\n");
+        if (servers != null) {
+            md.append("| Имя | Host | ProgID/CLSID | ReadMode | Refresh | Reconnect | Enabled |\n");
+            md.append("|---|---|---|---|---|---|---|\n");
+            for (Row r : servers.rows()) {
+                md.append("| ").append(r.s("connectionName"))
+                        .append(" | ").append(r.s("host"))
+                        .append(" | `").append(r.s("progIdOrClsid")).append("`")
+                        .append(" | ").append(r.s("defaultReadMode"))
+                        .append(" | ").append(r.s("defaultRefreshPeriodMs"))
+                        .append(" | ").append(r.s("reconnectIntervalMs"))
+                        .append(" | ").append(r.s("enabled")).append(" |\n");
+            }
+        }
+
+        md.append("\n## Теги по типу данных\n\n");
+        byType.forEach((k, v) -> md.append("- ").append(k).append(": ").append(v).append('\n'));
+        md.append("\n## Теги по источнику\n\n");
+        bySource.forEach((k, v) -> md.append("- ").append(k).append(": ").append(v).append('\n'));
+
+        section(md, "Кандидаты для historian / HistoryRead (H-1, H-2)", historyCandidates);
+        section(md, "Кандидаты для MQTT-публикации", mqttCandidates);
+        section(md, "Кандидаты для симуляции", simCandidates);
+        section(md, "Кандидаты для default value (T-38)", defaultCandidates);
+        section(md, "BOOLEAN-теги (проверка RANDOM/CONSTANT + probability)", booleanRows);
+        section(md, "CALC-формулы (проверка ссылок и агрегатов)", calcRows);
+
+        md.append("\n## Файлы\n\n");
+        for (Csv c : tagFiles) {
+            md.append("- `").append(c.fileName()).append("`: ").append(c.rows().size())
+                    .append(" записей, разделитель `").append(c.delimiter() == '\t' ? "TAB" : c.delimiter())
+                    .append("`, колонок ").append(c.header().size()).append('\n');
+        }
+
+        Path out = Path.of("target", "stand-report.md");
+        Files.createDirectories(out.getParent());
+        Files.writeString(out, md.toString(), StandardCharsets.UTF_8);
+
+        assertTrue(Files.size(out) > 0, "Отчёт пуст: " + out.toAbsolutePath());
+    }
+
+    private static void section(StringBuilder md, String title, List<String> items) {
+        md.append("\n## ").append(title).append(" (").append(items.size()).append(")\n\n");
+        if (items.isEmpty()) {
+            md.append("_нет подходящих тегов на стенде_\n");
+            return;
+        }
+        for (String s : items) md.append("- ").append(s).append('\n');
+    }
+}
+=========={End src/test/java/com/opcproxy/stand/StandAcceptanceReportTest.java}
+
+=========={Begin src/test/java/com/opcproxy/stand/StandCrossReferenceTest.java}
+package com.opcproxy.stand;
+
+import com.opcproxy.stand.StandData.Csv;
+import com.opcproxy.stand.StandData.Row;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.TestFactory;
+
+import java.util.*;
+import java.util.stream.Stream;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+/**
+ * Ссылочная целостность стенда: каждый DA-тег должен ссылаться на подключение
+ * из servers.csv. CsvTagService.parseRow ищет подключение ПО ИМЕНИ
+ * (connByName.get(connectionName)) — ProgID в этой колонке импорт не примет.
+ */
+class StandCrossReferenceTest {
+
+    private List<Csv> tagFiles;
+    private Set<String> connectionNames;
+    private Set<String> progIds;
+
+    @BeforeEach
+    void load() {
+        Csv servers = StandData.load(StandData.SERVERS).orElse(null);
+        tagFiles = StandData.loadTagFiles();
+        assumeTrue(servers != null && !tagFiles.isEmpty(),
+                "Нужны servers.csv и tags-*.csv в " + StandData.DIR.toAbsolutePath());
+
+        connectionNames = new LinkedHashSet<>();
+        progIds = new LinkedHashSet<>();
+        for (Row r : servers.rows()) {
+            connectionNames.add(r.s("connectionName"));
+            String id = r.s("progIdOrClsid");
+            progIds.add(id);
+            int slash = id.indexOf('\\');
+            if (slash > 0) progIds.add(id.substring(0, slash));
+        }
+    }
+
+    @TestFactory
+    @DisplayName("DA-теги ссылаются на существующие подключения")
+    Stream<DynamicTest> da_tags_resolve_to_connections() {
+        List<DynamicTest> tests = new ArrayList<>();
+        for (Csv c : tagFiles) {
+            for (Row r : c.rows()) {
+                if (!"DA".equalsIgnoreCase(r.s("sourceType"))) continue;
+                tests.add(DynamicTest.dynamicTest(c.fileName() + " :: " + r.label(), () -> {
+                    String ref = r.s("connectionName");
+                    if (connectionNames.contains(ref)) return;
+                    String hint = progIds.contains(ref)
+                            ? " Это ProgID/CLSID: колонка connectionName должна содержать ИМЯ подключения"
+                            + " из servers.csv (parseRow ищет по name), а не ProgID."
+                            : " В servers.csv нет подключения с таким именем.";
+                    assertTrue(false, "Не разрешается подключение '" + ref + "'." + hint
+                            + " Доступные имена: " + connectionNames);
+                }));
+            }
+        }
+        return tests.stream();
+    }
+}
+=========={End src/test/java/com/opcproxy/stand/StandCrossReferenceTest.java}
+
+=========={Begin src/test/java/com/opcproxy/stand/StandData.java}
+package com.opcproxy.stand;
+
+import org.apache.commons.csv.CSVFormat;
+import org.apache.commons.csv.CSVParser;
+import org.apache.commons.csv.CSVRecord;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.io.StringReader;
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.stream.Stream;
+
+/**
+ * Загрузка данных стенда (servers.csv / tags-*.csv) для приёмочных тестов.
+ *
+ * <p>Ни одно значение стенда не хардкодится: тесты проверяют инварианты,
+ * а состав тегов/серверов берётся из файлов. Разделитель определяется по
+ * первой значимой строке (';' / ',' / TAB), BOM снимается, строки '#' — комментарии.
+ */
+public final class StandData {
+
+    public static final Path DIR = Path.of("src", "test", "resources", "stand");
+    public static final String SERVERS = "servers.csv";
+
+    public static final String TAG_SERVICE = "com.opcproxy.csv.CsvTagService";
+    public static final String CONNECTION_SERVICE = "com.opcproxy.csv.CsvConnectionService";
+
+    private StandData() {}
+
+    /** Одна запись CSV. index — номер записи данных (без заголовка/комментариев). */
+    public record Row(long index, Map<String, String> cells) {
+
+        public String s(String col) {
+            String v = cells.get(col);
+            return v == null ? "" : v.trim();
+        }
+
+        public boolean has(String col) {
+            return !s(col).isEmpty();
+        }
+
+        /** null = пусто; Boolean = распознано; IllegalArgumentException = мусор. */
+        public Boolean bool(String col) {
+            String v = s(col);
+            if (v.isEmpty()) return null;
+            if (v.equalsIgnoreCase("true") || v.equals("1") || v.equalsIgnoreCase("да")) return Boolean.TRUE;
+            if (v.equalsIgnoreCase("false") || v.equals("0") || v.equalsIgnoreCase("нет")) return Boolean.FALSE;
+            throw new IllegalArgumentException("Колонка '" + col + "' не boolean: '" + v + "'");
+        }
+
+        public Integer i(String col) {
+            String v = s(col);
+            return v.isEmpty() ? null : Integer.valueOf(v);
+        }
+
+        public Double d(String col) {
+            String v = s(col);
+            return v.isEmpty() ? null : Double.valueOf(v);
+        }
+
+        public String label() {
+            String n = s("tagName");
+            if (n.isEmpty()) n = s("connectionName");
+            return "запись " + index + (n.isEmpty() ? "" : " [" + n + "]");
+        }
+    }
+
+    public record Csv(String fileName, char delimiter, List<String> header, List<Row> rows) {
+        public boolean hasColumn(String col) {
+            return header.contains(col);
+        }
+    }
+
+    // ------------------------------------------------------------------
+
+    public static Optional<Csv> load(String fileName) {
+        Path p = DIR.resolve(fileName);
+        if (!Files.isRegularFile(p)) return Optional.empty();
+        return Optional.of(parse(fileName, readText(p)));
+    }
+
+    public static List<Csv> loadTagFiles() {
+        if (!Files.isDirectory(DIR)) return List.of();
+        try (Stream<Path> s = Files.list(DIR)) {
+            return s.filter(Files::isRegularFile)
+                    .map(p -> p.getFileName().toString())
+                    .filter(n -> {
+                        String l = n.toLowerCase(Locale.ROOT);
+                        return l.startsWith("tags-") && l.endsWith(".csv");
+                    })
+                    .sorted()
+                    .map(StandData::load)
+                    .flatMap(Optional::stream)
+                    .toList();
+        } catch (IOException e) {
+            throw new IllegalStateException("Не удалось прочитать каталог " + DIR.toAbsolutePath(), e);
+        }
+    }
+
+    public static Csv parse(String fileName, String text) {
+        String clean = stripBom(text);
+        char delim = detectDelimiter(clean);
+        CSVFormat fmt = CSVFormat.DEFAULT.builder()
+                .setDelimiter(delim)
+                .setHeader()                 // заголовок — первая значимая строка
+                .setSkipHeaderRecord(true)
+                .setCommentMarker('#')
+                .setIgnoreEmptyLines(true)
+                .setTrim(true)
+                .build();
+        try (Reader r = new StringReader(clean); CSVParser parser = fmt.parse(r)) {
+            List<String> header = List.copyOf(parser.getHeaderNames());
+            List<Row> rows = new ArrayList<>();
+            for (CSVRecord rec : parser) {
+                Map<String, String> cells = new LinkedHashMap<>();
+                for (String h : header) {
+                    cells.put(h, rec.isMapped(h) ? rec.get(h) : "");
+                }
+                rows.add(new Row(rec.getRecordNumber(), cells));
+            }
+            return new Csv(fileName, delim, header, rows);
+        } catch (IOException e) {
+            throw new IllegalStateException("Не разобран CSV " + fileName + ": " + e.getMessage(), e);
+        }
+    }
+
+    /** Эталонный порядок колонок — из самого проекта, а не из головы. */
+    public static List<String> projectHeaders(String serviceFqcn) {
+        try {
+            Class<?> c = Class.forName(serviceFqcn);
+            Field f = c.getDeclaredField("HEADERS");
+            f.setAccessible(true);
+            return List.of((String[]) f.get(null));
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Не удалось прочитать HEADERS из " + serviceFqcn
+                    + " — проверьте имя класса/поля", e);
+        }
+    }
+
+    public static <E extends Enum<E>> Set<String> names(Class<E> type) {
+        Set<String> out = new LinkedHashSet<>();
+        for (E e : type.getEnumConstants()) out.add(e.name());
+        return out;
+    }
+
+    public static String readText(Path p) {
+        try {
+            return Files.readString(p, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("Не прочитан " + p.toAbsolutePath(), e);
+        }
+    }
+
+    public static String stripBom(String s) {
+        return s != null && !s.isEmpty() && s.charAt(0) == '\uFEFF' ? s.substring(1) : s;
+    }
+
+    static char detectDelimiter(String text) {
+        for (String line : text.split("\r?\n")) {
+            String t = line.strip();
+            if (t.isEmpty() || t.startsWith("#")) continue;
+            int semi = count(t, ';');
+            int comma = count(t, ',');
+            int tab = count(t, '\t');
+            if (semi > 0 && semi >= comma && semi >= tab) return ';';
+            if (tab > 0 && tab >= comma) return '\t';
+            return ',';
+        }
+        return ';';
+    }
+
+    private static int count(String s, char c) {
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) if (s.charAt(i) == c) n++;
+        return n;
+    }
+}
+=========={End src/test/java/com/opcproxy/stand/StandData.java}
+
+=========={Begin src/test/java/com/opcproxy/stand/StandServersContractTest.java}
+package com.opcproxy.stand;
+
+import com.opcproxy.persistence.enums.ReadMode;
+import com.opcproxy.stand.StandData.Csv;
+import com.opcproxy.stand.StandData.Row;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
+
+import java.util.HashSet;
+import java.util.Set;
+import java.util.stream.Stream;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+/** Приёмка servers.csv стенда: контракт колонок + инварианты строк. */
+class StandServersContractTest {
+
+    private Csv csv;
+
+    @BeforeEach
+    void load() {
+        csv = StandData.load(StandData.SERVERS).orElse(null);
+        assumeTrue(csv != null, "Нет " + StandData.DIR.resolve(StandData.SERVERS)
+                + " — положите экспорт стенда, тест будет активирован");
+    }
+
+    @Test
+    @DisplayName("Заголовок servers.csv совпадает с CsvConnectionService.HEADERS")
+    void header_matches_project_contract() {
+        assertEquals(StandData.projectHeaders(StandData.CONNECTION_SERVICE), csv.header(),
+                "Экспорт стенда разошёлся с контрактом импорта (порядок/имена колонок)");
+    }
+
+    @Test
+    @DisplayName("Имена подключений уникальны")
+    void connection_names_unique() {
+        Set<String> seen = new HashSet<>();
+        for (Row r : csv.rows()) {
+            String n = r.s("connectionName");
+            assertFalse(n.isEmpty(), r.label() + ": пустое connectionName");
+            assertTrue(seen.add(n), "Дубликат connectionName: " + n);
+        }
+    }
+
+    @TestFactory
+    @DisplayName("Строки servers.csv валидны")
+    Stream<DynamicTest> rows_are_valid() {
+        Set<String> readModes = StandData.names(ReadMode.class);
+        return csv.rows().stream().map(r -> DynamicTest.dynamicTest(r.label(), () -> {
+            assertFalse(r.s("connectionName").isEmpty(), "connectionName обязателен");
+            assertFalse(r.s("host").isEmpty(), "host обязателен");
+            assertFalse(r.s("progIdOrClsid").isEmpty(), "progIdOrClsid обязателен");
+
+            if (r.has("serverType")) {
+                assertFalse(r.s("serverType").isEmpty(), "serverType пуст");
+            }
+            if (r.has("defaultReadMode")) {
+                String rm = r.s("defaultReadMode");
+                assertTrue(rm.isEmpty() || readModes.contains(rm.toUpperCase()),
+                        "defaultReadMode вне ReadMode: " + rm + " (допустимо " + readModes + ")");
+            }
+            if (r.has("defaultRefreshPeriodMs")) {
+                Integer v = r.i("defaultRefreshPeriodMs");
+                assertTrue(v == null || v >= 100, "defaultRefreshPeriodMs < 100: " + v);
+            }
+            if (r.has("reconnectIntervalMs")) {
+                Integer v = r.i("reconnectIntervalMs");
+                assertTrue(v == null || v >= 1000, "reconnectIntervalMs < 1000: " + v);
+            }
+            if (r.has("enabled")) {
+                assertDoesNotThrow(() -> r.bool("enabled"), "enabled не boolean");
+            }
+            String id = r.s("progIdOrClsid");
+            if (id.contains("\\")) {
+                String clsid = id.substring(id.indexOf('\\') + 1).replace("{", "").replace("}", "").trim();
+                assertTrue(clsid.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+                        "CLSID в progIdOrClsid не канонический GUID: " + clsid);
+            }
+        }));
+    }
+}
+=========={End src/test/java/com/opcproxy/stand/StandServersContractTest.java}
+
+=========={Begin src/test/java/com/opcproxy/stand/StandTagsContractTest.java}
+package com.opcproxy.stand;
+
+import com.opcproxy.persistence.enums.DataType;
+import com.opcproxy.persistence.enums.DefaultQualityMode;
+import com.opcproxy.persistence.enums.ReadMode;
+import com.opcproxy.persistence.enums.SourceType;
+import com.opcproxy.simulation.SimulationConfig;
+import com.opcproxy.simulation.SimulationMode;
+import com.opcproxy.stand.StandData.Csv;
+import com.opcproxy.stand.StandData.Row;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
+
+import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+/**
+ * Приёмка tags-*.csv стенда: контракт колонок и все семантические правила,
+ * которые шлюз применяет при импорте/редактировании (в т.ч. deadband по типу,
+ * default value + quality mode, симуляция, MQTT-топики, ссылки CALC).
+ */
+class StandTagsContractTest {
+
+    private static final Pattern REF = Pattern.compile("#([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()?");
+    private static final Set<String> INTEGRAL =
+            Set.of("INT16", "UINT16", "INT32", "UINT32", "BYTE", "SBYTE");
+    private static final Set<String> NON_NUMERIC = Set.of("BOOLEAN", "STRING", "DATETIME");
+
+    private List<Csv> files;
+    private Set<String> allTagNames;
+
+    @BeforeEach
+    void load() {
+        files = StandData.loadTagFiles();
+        assumeTrue(!files.isEmpty(), "Нет tags-*.csv в " + StandData.DIR.toAbsolutePath()
+                + " — положите экспорт стенда, тест будет активирован");
+        allTagNames = new LinkedHashSet<>();
+        for (Csv c : files) {
+            for (Row r : c.rows()) allTagNames.add(r.s("tagName"));
+        }
+    }
+
+    @Test
+    @DisplayName("Заголовок каждого tags-*.csv совпадает с CsvTagService.HEADERS")
+    void headers_match_project_contract() {
+        List<String> expected = StandData.projectHeaders(StandData.TAG_SERVICE);
+        for (Csv c : files) {
+            assertEquals(expected, c.header(),
+                    c.fileName() + ": экспорт стенда разошёлся с контрактом импорта");
+        }
+    }
+
+    @Test
+    @DisplayName("Имена тегов уникальны во всех файлах стенда")
+    void tag_names_unique_globally() {
+        Set<String> seen = new HashSet<>();
+        for (Csv c : files) {
+            for (Row r : c.rows()) {
+                String n = r.s("tagName");
+                assertFalse(n.isEmpty(), c.fileName() + " " + r.label() + ": пустое tagName");
+                assertTrue(n.length() <= 255, "tagName длиннее 255: " + n);
+                assertTrue(seen.add(n), "Дубликат tagName между файлами: " + n);
+            }
+        }
+    }
+
+    @TestFactory
+    @DisplayName("Строки tags-*.csv валидны")
+    Stream<DynamicTest> rows_are_valid() {
+        Set<String> sourceTypes = StandData.names(SourceType.class);
+        Set<String> dataTypes = StandData.names(DataType.class);
+        Set<String> readModes = StandData.names(ReadMode.class);
+        Set<String> qualityModes = StandData.names(DefaultQualityMode.class);
+        Set<String> simModes = StandData.names(SimulationMode.class);
+
+        List<DynamicTest> tests = new ArrayList<>();
+        for (Csv c : files) {
+            for (Row r : c.rows()) {
+                tests.add(DynamicTest.dynamicTest(c.fileName() + " :: " + r.label(), () -> {
+                    // --- источник ---
+                    String st = r.s("sourceType").toUpperCase(Locale.ROOT);
+                    assertTrue(sourceTypes.contains(st),
+                            "sourceType вне SourceType: '" + st + "' " + sourceTypes);
+                    if ("DA".equals(st)) {
+                        assertFalse(r.s("connectionName").isEmpty(), "DA: connectionName обязателен");
+                        assertFalse(r.s("sourceItemId").isEmpty(), "DA: sourceItemId обязателен");
+                    }
+                    if ("CALC".equals(st)) {
+                        assertFalse(r.s("expression").isEmpty(), "CALC: expression обязателен");
+                    }
+
+                    // --- тип и опрос ---
+                    String dt = r.s("dataType").toUpperCase(Locale.ROOT);
+                    assertTrue(dataTypes.contains(dt), "dataType вне DataType: '" + dt + "' " + dataTypes);
+                    String rm = r.s("readMode").toUpperCase(Locale.ROOT);
+                    assertTrue(rm.isEmpty() || readModes.contains(rm), "readMode вне ReadMode: " + rm);
+                    Integer refresh = r.i("refreshPeriodMs");
+                    assertTrue(refresh == null || refresh >= 100, "refreshPeriodMs < 100: " + refresh);
+                    Integer ua = r.i("uaSamplingIntervalMs");
+                    assertTrue(ua == null || ua > 0, "uaSamplingIntervalMs должен быть > 0: " + ua);
+
+                    // --- флаги ---
+                    Boolean publish = r.bool("publishMqtt");
+                    Boolean useDef = r.bool("useDefaultValue");
+                    Boolean sim = r.bool("simulated");
+                    r.bool("mqttTopicAutoGenerated");   // ← было r.bool("enabled"): такой колонки в tags-*.csv нет
+
+                    // --- default value ---
+                    if (Boolean.TRUE.equals(useDef)) {
+                        assertFalse(r.s("defaultValue").isEmpty(),
+                                "useDefaultValue=true, но defaultValue пуст");
+                        String qm = r.s("defaultQualityMode").toUpperCase(Locale.ROOT);
+                        assertTrue(qm.isEmpty() || qualityModes.contains(qm),
+                                "defaultQualityMode вне DefaultQualityMode: " + qm);
+                    }
+
+                    // --- симуляция ---
+                    if (Boolean.TRUE.equals(sim)) {
+                        assertEquals("DA", st, "Имитация доступна только для DA-тегов");
+                        String json = r.s("simulationConfig");
+                        assertFalse(json.isEmpty(), "simulated=true, но simulationConfig пуст");
+                        SimulationConfig cfg = SimulationConfig.parse(json);
+                        assertNotNull(cfg.mode(), "simulationConfig.mode не разобран: " + json);
+                        assertTrue(simModes.contains(cfg.mode().name()), "неизвестный режим: " + cfg.mode());
+                        Integer period = cfg.periodMs();
+                        assertTrue(period == null || period >= 100, "periodMs < 100: " + period);
+                        if (cfg.mode() == SimulationMode.RANDOM || cfg.mode() == SimulationMode.RAMP) {
+                            if (cfg.min() != null && cfg.max() != null) {
+                                assertTrue(cfg.min() < cfg.max(),
+                                        "RANDOM/RAMP: min должен быть < max (" + cfg.min() + ", " + cfg.max() + ")");
+                            }
+                        }
+                        if (cfg.mode() == SimulationMode.CONSTANT && "BOOLEAN".equals(dt)) {
+                            String v = cfg.value() == null ? "" : cfg.value().trim();
+                            assertTrue(v.equalsIgnoreCase("true") || v.equalsIgnoreCase("false"),
+                                    "BOOLEAN + CONSTANT: значение должно быть true/false, получено '" + v + "'");
+                        }
+                    }
+
+                    // --- MQTT deadband по типу данных ---
+                    Double deadband = r.d("mqttDeadband");
+                    if (deadband != null) {
+                        assertTrue(deadband >= 0, "mqttDeadband < 0: " + deadband);
+                        if (NON_NUMERIC.contains(dt)) {
+                            fail("mqttDeadband запрещён для " + dt + " (значение " + deadband + ")");
+                        }
+                        if (INTEGRAL.contains(dt)) {
+                            assertEquals(Math.floor(deadband), deadband,
+                                    "mqttDeadband для " + dt + " должен быть целым: " + deadband);
+                        }
+                    }
+
+                    // --- MQTT topic override ---
+                    String topic = r.s("mqttTopicOverride");
+                    if (!topic.isEmpty()) {
+                        assertTrue(Boolean.TRUE.equals(publish),
+                                "mqttTopicOverride задан, но publishMqtt != true");
+                        assertFalse(topic.startsWith("/") || topic.endsWith("/"),
+                                "Топик не должен начинаться/заканчиваться '/': " + topic);
+                        assertFalse(topic.contains(" ") || topic.contains("+") || topic.contains("#"),
+                                "Недопустимые символы в топике (пробел/+/#): " + topic);
+                    }
+
+                    // --- ссылки CALC ---
+                    if ("CALC".equals(st)) {
+                        Matcher m = REF.matcher(r.s("expression"));
+                        while (m.find()) {
+                            String name = m.group(1);
+                            boolean functionCall = m.group(2) != null;
+                            if (functionCall) continue;                 // #abs(...) — функция
+                            if (name.length() == 1 && name.charAt(0) >= 'A' && name.charAt(0) <= 'Z') continue;
+                            assertTrue(allTagNames.contains(name),
+                                    "Ссылка на несуществующий тег: #" + name);
+                        }
+                    }
+                }));
+            }
+        }
+        return tests.stream();
+    }
+}
+=========={End src/test/java/com/opcproxy/stand/StandTagsContractTest.java}
+
+=========={Begin src/test/java/com/opcproxy/stand/StandTypeMappingFindingsTest.java}
+package com.opcproxy.stand;
+
+import com.opcproxy.stand.StandData.Csv;
+import com.opcproxy.stand.StandData.Row;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+/**
+ * Проверка соответствия dataType стенда типу ItemID по суффиксу симулятора.
+ *
+ * <p>Не «валит» сборку: несоответствия — это находки к автоимпорту
+ * (mapVariantType / probe), а не нарушение контракта CSV. Результат —
+ * артефакт target/stand-type-findings.md.
+ *
+ * <p>Специальные item'ы симулятора (Read Error.*, Write Only.*, Write Error.*)
+ * исключены: они намеренно отдают ошибку/не читаются.
+ */
+class StandTypeMappingFindingsTest {
+
+    /** Пустое множество = категория REVIEW (массив/валюта/неизвестный шаблон). */
+    static Set<String> expected(String itemId) {
+        String s = itemId == null ? "" : itemId.toLowerCase(Locale.ROOT);
+        if (s.contains("arrayof") || s.endsWith(".qualities") || s.endsWith(".money")) return Set.of();
+        if (s.endsWith(".boolean") || s.equals("booleanvalue")) return Set.of("BOOLEAN");
+        if (s.endsWith(".string") || s.equals("stringvalue")) return Set.of("STRING");
+        if (s.endsWith(".time") || s.equals("timevalue")) return Set.of("DATETIME");
+        if (s.endsWith(".real4") || s.equals("floatvalue")) return Set.of("FLOAT", "DOUBLE");
+        if (s.endsWith(".real8") || s.equals("doublevalue")) return Set.of("DOUBLE");
+        if (s.endsWith(".int1")) return Set.of("SBYTE", "INT16");
+        if (s.endsWith(".int2")) return Set.of("INT16");
+        if (s.endsWith(".int4") || s.equals("integervalue")) return Set.of("INT32");
+        if (s.endsWith(".int8") || s.equals("int64value")) return Set.of("DOUBLE"); // 64-бит в DataType нет
+        if (s.endsWith(".uint1") || s.equals("bytevalue")) return Set.of("BYTE", "UINT16", "INT16");
+        if (s.endsWith(".uint2") || s.equals("wordvalue")) return Set.of("UINT16", "INT32");
+        if (s.endsWith(".uint4") || s.equals("longwordvalue")) return Set.of("UINT32", "DOUBLE");
+        if (s.endsWith(".uint8")) return Set.of("DOUBLE");
+        return Set.of();
+    }
+
+    static boolean special(String itemId) {
+        String s = itemId == null ? "" : itemId.toLowerCase(Locale.ROOT);
+        return s.startsWith("read error.") || s.startsWith("write only.") || s.startsWith("write error.");
+    }
+
+    @Test
+    @DisplayName("Отчёт по типам автоимпорта сформирован")
+    void report_type_findings() throws Exception {
+        List<Csv> files = StandData.loadTagFiles();
+        assumeTrue(!files.isEmpty(), "Нет tags-*.csv в " + StandData.DIR.toAbsolutePath());
+
+        List<String> mismatch = new ArrayList<>();
+        List<String> review = new ArrayList<>();
+        List<String> spaced = new ArrayList<>();
+        int checked = 0;
+        int skipped = 0;
+
+        for (Csv c : files) {
+            for (Row r : c.rows()) {
+                if (!"DA".equalsIgnoreCase(r.s("sourceType"))) continue;
+                String itemId = r.s("sourceItemId");
+                String actual = r.s("dataType").toUpperCase(Locale.ROOT);
+                String name = r.s("tagName");
+
+                if (name.contains(" ")) spaced.add(name + "  ← " + itemId);
+
+                if (special(itemId)) {
+                    skipped++;
+                    continue;
+                }
+                Set<String> exp = expected(itemId);
+                if (exp.isEmpty()) {
+                    review.add("| " + name + " | `" + itemId + "` | " + actual
+                            + " | массив / VT_CY / неизвестный шаблон |");
+                    continue;
+                }
+                checked++;
+                if (!exp.contains(actual)) {
+                    mismatch.add("| " + name + " | `" + itemId + "` | **" + actual
+                            + "** | " + String.join(" / ", new TreeSet<>(exp)) + " |");
+                }
+            }
+        }
+
+        StringBuilder md = new StringBuilder();
+        md.append("# Находки: типы автоимпорта (стенд)\n\n");
+        md.append("Проверено по шаблону: ").append(checked)
+                .append(", исключено (Read Error/Write Only/Write Error): ").append(skipped)
+                .append(", на ревью: ").append(review.size())
+                .append(", несоответствий: ").append(mismatch.size()).append("\n\n");
+
+        md.append("## Несоответствия типа (к исправлению в автоимпорте)\n\n");
+        if (mismatch.isEmpty()) {
+            md.append("_нет_\n");
+        } else {
+            md.append("| Тег | ItemID | Факт | Ожидалось |\n|---|---|---|---|\n");
+            mismatch.forEach(s -> md.append(s).append('\n'));
+        }
+
+        md.append("\n## На ревью (массивы / валюта / прочее)\n\n");
+        if (review.isEmpty()) {
+            md.append("_нет_\n");
+        } else {
+            md.append("| Тег | ItemID | Факт | Причина |\n|---|---|---|---|\n");
+            review.forEach(s -> md.append(s).append('\n'));
+        }
+
+        md.append("\n## Имена с пробелами (нельзя ссылаться из CALC как #Name)\n\n");
+        if (spaced.isEmpty()) {
+            md.append("_нет_\n");
+        } else {
+            spaced.forEach(s -> md.append("- ").append(s).append('\n'));
+        }
+
+        Path out = Path.of("target", "stand-type-findings.md");
+        Files.createDirectories(out.getParent());
+        Files.writeString(out, md.toString(), StandardCharsets.UTF_8);
+
+        System.out.println("[stand] типов проверено=" + checked
+                + ", несоответствий=" + mismatch.size()
+                + ", на ревью=" + review.size()
+                + " → " + out.toAbsolutePath());
+
+        assertTrue(Files.size(out) > 0, "Отчёт пуст");
+    }
+}
+=========={End src/test/java/com/opcproxy/stand/StandTypeMappingFindingsTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/AssetStatsServiceTest.java}
+package com.opcproxy.tags;
+
+import com.opcproxy.core.SubscriptionState;
+import com.opcproxy.core.Variant;
+import com.opcproxy.persistence.entity.HierarchyNode;
+import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.repository.HierarchyNodeRepository;
+import com.opcproxy.persistence.repository.TagRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEventPublisher;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+class AssetStatsServiceTest {
+
+    private TagRepository tagRepository;
+    private HierarchyNodeRepository hierarchyRepository;
+    private TagRegistry tagRegistry;
+    private ApplicationEventPublisher eventPublisher;
+    private AssetStatsService statsService;
+
+    @BeforeEach
+    void setUp() {
+        tagRepository = mock(TagRepository.class);
+        hierarchyRepository = mock(HierarchyNodeRepository.class);
+        tagRegistry = mock(TagRegistry.class);
+        eventPublisher = mock(ApplicationEventPublisher.class);
+        statsService = new AssetStatsService(tagRepository, hierarchyRepository, tagRegistry, eventPublisher);
+    }
+
+    @Test
+    void rebuildCache_calculates_stats_correctly() {
+        // Arrange: Дерево: Корень (id=1) -> Ребенок (id=2)
+        HierarchyNode root = new HierarchyNode();
+        root.setId(1L);
+        root.setName("Завод");
+
+        HierarchyNode child = new HierarchyNode();
+        child.setId(2L);
+        child.setName("Установка");
+        child.setParent(root);
+
+        when(hierarchyRepository.findAll()).thenReturn(List.of(root, child));
+
+        Tag tag1 = new Tag();
+        tag1.setId(10L);
+        tag1.setHierarchyNode(child); // Тег привязан к Установке
+
+        Tag tag2 = new Tag();
+        tag2.setId(11L);
+        tag2.setHierarchyNode(null);  // Без привязки
+
+        when(tagRepository.findAll()).thenReturn(List.of(tag1, tag2));
+
+        // Мокаем текущее состояние тега: Good
+        TagValueSnapshot snap = new TagValueSnapshot("T1", Variant.valueOf(1), "Good", Instant.now(), SubscriptionState.CONNECTED, Map.of());
+        when(tagRegistry.getSnapshot(10L)).thenReturn(snap);
+
+        // Act
+        statsService.rebuildCache();
+
+        // Assert
+        NodeStatsDto rootStats = statsService.getStats(1L);
+        NodeStatsDto childStats = statsService.getStats(2L);
+
+        assertEquals(1, childStats.totalTags());
+        assertEquals(1, childStats.goodTags());
+        assertEquals(0, childStats.badTags());
+
+        // Проверяем агрегацию наверх: у завода тоже должен быть 1 тег
+        assertEquals(1, rootStats.totalTags());
+        assertEquals(1, rootStats.goodTags());
+
+        // Проверяем, что событие опубликовано
+        verify(eventPublisher, atLeastOnce()).publishEvent(any(AssetStatsUpdatedEvent.class));
+    }
+
+    @Test
+    void onTagValueUpdated_updates_delta_and_propagates() {
+        // Arrange: Дерево: Корень (id=1) -> Ребенок (id=2)
+        HierarchyNode root = new HierarchyNode();
+        root.setId(1L);
+        HierarchyNode child = new HierarchyNode();
+        child.setId(2L);
+        child.setParent(root);
+
+        when(hierarchyRepository.findAll()).thenReturn(List.of(root, child));
+
+        Tag tag = new Tag();
+        tag.setId(10L);
+        tag.setHierarchyNode(child);
+        when(tagRepository.findAll()).thenReturn(List.of(tag));
+
+        statsService.rebuildCache(); // Инициализируем кэш
+
+        // Act: Тег стал Bad
+        TagValueUpdatedEvent event = new TagValueUpdatedEvent(
+                this, 10L, null, "Bad_NotConnected", Instant.now(), null, SubscriptionState.DISCONNECTED, Map.of());
+
+        statsService.onTagValueUpdated(event);
+
+        // Assert
+        NodeStatsDto childStats = statsService.getStats(2L);
+        assertEquals(1, childStats.totalTags());
+        assertEquals(0, childStats.goodTags());
+        assertEquals(1, childStats.badTags());
+
+        NodeStatsDto rootStats = statsService.getStats(1L);
+        assertEquals(1, rootStats.badTags());
+    }
+
+    @Test
+    void alarm_attribute_triggers_activeAlarms() {
+        // Arrange
+        HierarchyNode root = new HierarchyNode();
+        root.setId(1L);
+        when(hierarchyRepository.findAll()).thenReturn(List.of(root));
+
+        Tag tag = new Tag();
+        tag.setId(10L);
+        tag.setHierarchyNode(root);
+        when(tagRepository.findAll()).thenReturn(List.of(tag));
+
+        statsService.rebuildCache();
+
+        // Act: Приходит событие с атрибутом аларма
+        Map<String, Variant> attrs = Map.of("org.openscada.da.level.high.alarm", Variant.TRUE);
+        TagValueUpdatedEvent event = new TagValueUpdatedEvent(
+                this, 10L, 150.0, "Good", Instant.now(), null, SubscriptionState.CONNECTED, attrs);
+
+        statsService.onTagValueUpdated(event);
+
+        // Assert
+        NodeStatsDto stats = statsService.getStats(1L);
+        assertEquals(1, stats.activeAlarms());
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/AssetStatsServiceTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/TagAttributesConfigTest.java}
+package com.opcproxy.tags;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class TagAttributesConfigTest {
+
+    @Test
+    void parse_null_or_blank_returns_empty() {
+        assertTrue(TagAttributesConfig.parse(null).isEmpty());
+        assertTrue(TagAttributesConfig.parse("").isEmpty());
+        assertTrue(TagAttributesConfig.parse("   ").isEmpty());
+    }
+
+    @Test
+    void parse_full_config() {
+        var c = TagAttributesConfig.parse(
+                "{\"highPreset\":100,\"highActive\":true,\"lowPreset\":0,\"lowActive\":true,\"scaleFactor\":2.5}");
+        assertEquals(100.0, c.highPreset());
+        assertEquals(Boolean.TRUE, c.highActive());
+        assertEquals(0.0, c.lowPreset());
+        assertEquals(Boolean.TRUE, c.lowActive());
+        assertEquals(2.5, c.scaleFactor());
+        assertTrue(c.hasLevelAlarm());
+        assertTrue(c.hasScale());
+    }
+
+    @Test
+    void parse_broken_json_returns_empty() {
+        assertTrue(TagAttributesConfig.parse("{broken").isEmpty());
+        assertTrue(TagAttributesConfig.parse("not-json").isEmpty());
+    }
+
+    @Test
+    void to_json_roundtrip() {
+        var orig = new TagAttributesConfig(100.0,
+                true, 0.0, true,
+                null, null,
+                null, null,
+                2.5, Boolean.FALSE);
+        String json = orig.toJson();
+        var parsed = TagAttributesConfig.parse(json);
+        assertEquals(orig.highPreset(), parsed.highPreset());
+        assertEquals(orig.highActive(), parsed.highActive());
+        assertEquals(orig.scaleFactor(), parsed.scaleFactor());
+    }
+
+    @Test
+    void empty_to_json_is_null() {
+        assertNull(TagAttributesConfig.EMPTY.toJson());
+    }
+    @Test
+    void alarm_on_scaled_value_roundtrip() {
+        var c = new TagAttributesConfig(
+                100.0, true, 0.0, true, null, null, null, null, 2.5, Boolean.FALSE);
+        var parsed = TagAttributesConfig.parse(c.toJson());
+        assertEquals(Boolean.FALSE, parsed.alarmOnScaledValue());
+        assertFalse(parsed.effectiveAlarmOnScaledValue());
+
+        // Дефолт (null) → true
+        var dflt = TagAttributesConfig.parse("{\"highPreset\":100,\"scaleFactor\":2.5}");
+        assertNull(dflt.alarmOnScaledValue());
+        assertTrue(dflt.effectiveAlarmOnScaledValue());
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/TagAttributesConfigTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/TagChainPipelineTest.java}
+package com.opcproxy.tags;
+
+import com.opcproxy.core.SubscriptionState;
+import com.opcproxy.core.Variant;
+import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.DataType;
+import com.opcproxy.persistence.enums.SourceType;
+import com.opcproxy.persistence.repository.TagRepository;
+import com.opcproxy.tags.chain.item.LevelAlarmChainItem;
+import com.opcproxy.tags.chain.item.ScaleInputItem;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
+
+import java.time.Instant;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class TagChainPipelineTest {
+
+    private TagRepository repo;
+    private ApplicationEventPublisher publisher;
+    private TagRegistry registry;
+
+    @BeforeEach
+    void setUp() {
+        repo = mock(TagRepository.class);
+        publisher = mock(ApplicationEventPublisher.class);
+        registry = new TagRegistry(publisher, repo);
+        setField(registry, "ignoreTimestampOnlyChange", true);
+    }
+
+    private static void setField(Object target, String name, Object value) {
+        try {
+            var f = target.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        } catch (Exception e) { throw new RuntimeException(e); }
+    }
+
+    private Tag daTag(long id, String name, String attributesJson) {
+        Tag t = new Tag();
+        t.setId(id);
+        t.setName(name);
+        t.setSourceType(SourceType.DA);
+        t.setDataType(DataType.DOUBLE);
+        t.setAttributes(attributesJson);
+        return t;
+    }
+
+    @Test
+    void no_attributes_no_chain() {
+        registry.registerTag(daTag(1L, "T1", null));
+        registry.updateTagValue(1L, 150.0, "Good", Instant.now());
+
+        var snap = registry.getTagValue(1L).orElseThrow().snapshot();
+        assertTrue(snap.attributes().isEmpty());
+        assertEquals(150.0, ((Number) snap.value().getValue()).doubleValue());
+    }
+
+    @Test
+    void level_alarm_high_fires() {
+        registry.registerTag(daTag(1L, "T1",
+                "{\"highPreset\":100,\"highActive\":true}"));
+        registry.updateTagValue(1L, 150.0, "Good", Instant.now());
+
+        var snap = registry.getTagValue(1L).orElseThrow().snapshot();
+        assertEquals(Variant.TRUE, snap.attributes().get(LevelAlarmChainItem.HIGH_ALARM));
+        // значение не меняется — 150
+        assertEquals(150.0, ((Number) snap.value().getValue()).doubleValue());
+    }
+
+    @Test
+    void level_alarm_high_no_alarm_below_preset() {
+        registry.registerTag(daTag(1L, "T1",
+                "{\"highPreset\":100,\"highActive\":true}"));
+        registry.updateTagValue(1L, 50.0, "Good", Instant.now());
+
+        var snap = registry.getTagValue(1L).orElseThrow().snapshot();
+        assertEquals(Variant.FALSE, snap.attributes().get(LevelAlarmChainItem.HIGH_ALARM));
+    }
+
+    @Test
+    void level_alarm_high_inactive() {
+        registry.registerTag(daTag(1L, "T1",
+                "{\"highPreset\":100,\"highActive\":false}"));
+        registry.updateTagValue(1L, 150.0, "Good", Instant.now());
+
+        var snap = registry.getTagValue(1L).orElseThrow().snapshot();
+        assertNull(snap.attributes().get(LevelAlarmChainItem.HIGH_ALARM));
+    }
+
+    @Test
+    void scale_multiplies_value() {
+        registry.registerTag(daTag(1L, "T1", "{\"scaleFactor\":2.5}"));
+        registry.updateTagValue(1L, 10.0, "Good", Instant.now());
+
+        var snap = registry.getTagValue(1L).orElseThrow().snapshot();
+        assertEquals(25.0, ((Number) snap.value().getValue()).doubleValue(), 1e-9);
+        // raw — исходное значение
+        assertEquals(Variant.valueOf(10.0),
+                snap.attributes().get("org.openscada.da.scale.input.raw"));
+    }
+
+    @Test
+    void level_alarm_and_scale_combined() {
+        registry.registerTag(daTag(1L, "T1",
+                "{\"highPreset\":30,\"highActive\":true,\"scaleFactor\":2.5}"));
+        registry.updateTagValue(1L, 20.0, "Good", Instant.now());
+
+        // 20 * 2.5 = 50 — попадает в alarm (>= 30)
+        var snap = registry.getTagValue(1L).orElseThrow().snapshot();
+        assertEquals(50.0, ((Number) snap.value().getValue()).doubleValue(), 1e-9);
+        assertEquals(Variant.TRUE, snap.attributes().get(LevelAlarmChainItem.HIGH_ALARM));
+    }
+
+    @Test
+    void event_carries_attributes_and_effective_value() {
+        registry.registerTag(daTag(1L, "T1", "{\"scaleFactor\":2.0}"));
+        registry.updateTagValue(1L, 10.0, "Good", Instant.now());
+
+        verify(publisher).publishEvent(argThat(ev ->
+                ev instanceof TagValueUpdatedEvent e
+                        && ((Number) e.getValue()).doubleValue() == 20.0
+                        && e.getAttributes().containsKey("org.openscada.da.scale.input.raw")));
+    }
+    // ==================== Порядок chain ====================
+
+    @Test
+    void chain_order_default_is_scale_first() {
+        // Без alarmOnScaledValue — дефолт: Scale → LevelAlarm.
+        // value=20, scale=2.5 → 50; preset=30 → HIGH_ALARM = (50 >= 30) = TRUE
+        registry.registerTag(daTag(1L, "T1",
+                "{\"highPreset\":30,\"highActive\":true,\"scaleFactor\":2.5}"));
+        registry.updateTagValue(1L, 20.0, "Good", Instant.now());
+
+        var snap = registry.getTagValue(1L).orElseThrow().snapshot();
+        assertEquals(50.0, ((Number) snap.value().getValue()).doubleValue(), 1e-9);
+        assertEquals(Variant.TRUE, snap.attributes().get(LevelAlarmChainItem.HIGH_ALARM));
+    }
+
+    @Test
+    void chain_order_alarm_on_raw_value() {
+        // alarmOnScaledValue=false → LevelAlarm → Scale.
+        // Аларм на «сыром»: (20 >= 30) = FALSE; затем scale: value=50.
+        registry.registerTag(daTag(1L, "T1",
+                "{\"highPreset\":30,\"highActive\":true,\"scaleFactor\":2.5,"
+                        + "\"alarmOnScaledValue\":false}"));
+        registry.updateTagValue(1L, 20.0, "Good", Instant.now());
+
+        var snap = registry.getTagValue(1L).orElseThrow().snapshot();
+        assertEquals(50.0, ((Number) snap.value().getValue()).doubleValue(), 1e-9);
+        assertEquals(Variant.FALSE, snap.attributes().get(LevelAlarmChainItem.HIGH_ALARM));
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/TagChainPipelineTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/TagRegistrySnapshotTest.java}
+package com.opcproxy.tags;
+
+import com.opcproxy.core.Variant;
+import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.DataType;
+import com.opcproxy.persistence.enums.DefaultQualityMode;
+import com.opcproxy.persistence.enums.SourceType;
+import com.opcproxy.persistence.repository.TagRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
+
+import java.time.Instant;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+/**
+ * P-A: проверка TagValueSnapshot-семантики в TagRegistry.
+ * Mockito — без Spring-контекста.
+ *
+ * <p>Контракт Q1/T-38: default-подмена применяется при сенсорных Bad/Uncertain,
+ * но НЕ применяется при обрыве сервера (Bad_NotConnected / Bad_DisconnectedByUser)
+ * и при Bad_Disabled — FORCE_GOOD не должен маскировать недоступность источника.
+ */
+class TagRegistrySnapshotTest {
+
+    private TagRepository repo;
+    private ApplicationEventPublisher publisher;
+    private TagRegistry registry;
+
+    @BeforeEach
+    void setUp() {
+        repo = mock(TagRepository.class);
+        publisher = mock(ApplicationEventPublisher.class);
+        registry = new TagRegistry(publisher, repo);
+        // @Value вручную не инжектится — ставим дефолт true (совместимо с прежним).
+        setField(registry, "ignoreTimestampOnlyChange", true);
+    }
+
+    private static void setField(Object target, String name, Object value) {
+        try {
+            var f = target.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private Tag daTag(long id, String name) {
+        Tag t = new Tag();
+        t.setId(id);
+        t.setName(name);
+        t.setSourceType(SourceType.DA);
+        t.setDataType(DataType.DOUBLE);
+        t.setUseDefaultValue(false);
+        t.setSimulated(false);
+        return t;
+    }
+
+    @Test
+    void getters_are_consistent_after_update() {
+        registry.registerTag(daTag(1L, "T1"));
+        Instant ts = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, 42.5, "Good", ts);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertEquals(42.5, tv.getValue());
+        assertEquals("Good", tv.getQuality());
+        assertEquals(ts, tv.getTimestamp());
+        assertEquals(Variant.valueOf(42.5), tv.snapshot().value());
+    }
+
+    @Test
+    void same_value_no_event_when_ignore_true() {
+        registry.registerTag(daTag(1L, "T1"));
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, 42.0, "Good", t0);
+        clearInvocations(publisher);
+
+        registry.updateTagValue(1L, 42.0, "Good", t0.plusSeconds(1));
+        verify(publisher, never()).publishEvent(any());
+    }
+
+    @Test
+    void timestamp_only_event_when_ignore_false() {
+        setField(registry, "ignoreTimestampOnlyChange", false);
+        registry.registerTag(daTag(1L, "T1"));
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, 42.0, "Good", t0);
+        clearInvocations(publisher);
+
+        registry.updateTagValue(1L, 42.0, "Good", t0.plusSeconds(1));
+        verify(publisher, atLeastOnce()).publishEvent(any());
+    }
+
+    @Test
+    void cross_type_variant_equality_suppresses_event() {
+        registry.registerTag(daTag(1L, "T1"));
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, 1, "Good", t0);          // Integer 1
+        clearInvocations(publisher);
+
+        // 1.0 и "1" — Variant.equals считает равными 1
+        registry.updateTagValue(1L, 1.0, "Good", t0.plusSeconds(1));
+        registry.updateTagValue(1L, "1", "Good", t0.plusSeconds(2));
+        verify(publisher, never()).publishEvent(any());
+    }
+
+    @Test
+    void quality_change_publishes_event() {
+        registry.registerTag(daTag(1L, "T1"));
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, 42.0, "Good", t0);
+        clearInvocations(publisher);
+
+        registry.updateTagValue(1L, 42.0, "Bad_NotConnected", t0.plusSeconds(1));
+        verify(publisher, atLeastOnce()).publishEvent(any());
+        assertEquals("Bad_NotConnected", registry.getTagValue(1L).orElseThrow().getQuality());
+    }
+
+    @Test
+    void null_value_transitions() {
+        registry.registerTag(daTag(1L, "T1"));
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Good", t0);
+        assertNull(registry.getTagValue(1L).orElseThrow().getValue());
+
+        clearInvocations(publisher);
+        registry.updateTagValue(1L, null, "Good", t0.plusSeconds(1));
+        verify(publisher, never()).publishEvent(any());      // NULL == NULL
+    }
+
+    @Test
+    void status_tag_only_for_use_default_value() {
+        Tag t = daTag(1L, "T1");
+        registry.registerTag(t);
+        assertTrue(registry.getTagValueByName("T1_status").isEmpty());
+
+        t.setUseDefaultValue(true);
+        registry.registerTag(t);
+        assertTrue(registry.getTagValueByName("T1_status").isPresent());
+    }
+
+    @Test
+    void status_tag_reflects_quality() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, 42.0, "Good", t0);
+        var status = registry.getTagValueByName("T1_status").orElseThrow();
+        assertEquals(Boolean.TRUE, status.getValue());
+        assertEquals("Good", status.getQuality());
+
+        clearInvocations(publisher);
+        registry.updateTagValue(1L, null, "Bad_NotConnected", t0.plusSeconds(1));
+        assertEquals(Boolean.FALSE, status.getValue());
+        assertEquals("Good", status.getQuality());
+    }
+
+    /**
+     * T-38: подмена применяется при СЕНСОРНОМ Bad (не обрыв сервера).
+     * Было: триггер Bad_NotConnected — после Q1 он намеренно исключён,
+     * поэтому改用 Bad_SensorFailure (данные плохие, канал есть).
+     */
+    @Test
+    void default_value_applied_for_da_tag() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("0");
+        t.setDefaultQualityMode(DefaultQualityMode.FORCE_GOOD);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Bad_SensorFailure", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertNotNull(tv.getValue(), "Default value must be substituted for sensor-level Bad");
+        assertEquals(0.0, ((Number) tv.getValue()).doubleValue());
+        assertEquals("Good", tv.getQuality());
+    }
+
+    /** Q1: обрыв сервера НЕ маскируется подменой — FORCE_GOOD не делает Good. */
+    @Test
+    void default_value_not_applied_when_server_down() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("0");
+        t.setDefaultQualityMode(DefaultQualityMode.FORCE_GOOD);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Bad_NotConnected", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertNull(tv.getValue(), "Server-down must NOT be masked by default value");
+        assertEquals("Bad_NotConnected", tv.getQuality());
+        // _status при этом = false (кружок в UI красный)
+        assertEquals(Boolean.FALSE, registry.getTagValueByName("T1_status").orElseThrow().getValue());
+    }
+
+    /** Q1: принудительное отключение пользователем тоже не маскируется. */
+    @Test
+    void default_value_not_applied_when_disconnected_by_user() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("0");
+        t.setDefaultQualityMode(DefaultQualityMode.FORCE_GOOD);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Bad_DisconnectedByUser", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertNull(tv.getValue());
+        assertEquals("Bad_DisconnectedByUser", tv.getQuality());
+    }
+
+    /** Bad_Disabled (тег выключен) — подмена не применяется. */
+    @Test
+    void default_value_not_applied_when_disabled() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("0");
+        t.setDefaultQualityMode(DefaultQualityMode.FORCE_GOOD);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Bad_Disabled", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertNull(tv.getValue());
+        assertEquals("Bad_Disabled", tv.getQuality());
+    }
+
+    /** KEEP_ORIGINAL: значение подменено, качество остаётся исходным. */
+    @Test
+    void default_value_keep_original_mode() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("7.5");
+        t.setDefaultQualityMode(DefaultQualityMode.KEEP_ORIGINAL);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Uncertain_LastUsableValue", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertEquals(7.5, ((Number) tv.getValue()).doubleValue());
+        assertEquals("Uncertain_LastUsableValue", tv.getQuality());
+    }
+
+    @Test
+    void default_value_skipped_for_calc() {
+        Tag t = daTag(1L, "T1");
+        t.setSourceType(SourceType.CALC);
+        t.setUseDefaultValue(true);
+        t.setDefaultValue("0");
+        t.setDefaultQualityMode(DefaultQualityMode.FORCE_GOOD);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        Instant t0 = Instant.parse("2024-01-01T00:00:00Z");
+        registry.updateTagValue(1L, null, "Bad_NotConnected", t0);
+
+        var tv = registry.getTagValue(1L).orElseThrow();
+        assertNull(tv.getValue());
+        assertEquals("Bad_NotConnected", tv.getQuality());
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/TagRegistrySnapshotTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/TagRegistrySubscriptionTest.java}
+package com.opcproxy.tags;
+
+import com.opcproxy.core.SubscriptionState;
+import com.opcproxy.persistence.entity.Tag;
+import com.opcproxy.persistence.enums.DataType;
+import com.opcproxy.persistence.enums.SourceType;
+import com.opcproxy.persistence.repository.TagRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
+
+import java.time.Instant;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+class TagRegistrySubscriptionTest {
+
+    private TagRepository repo;
+    private ApplicationEventPublisher publisher;
+    private TagRegistry registry;
+
+    @BeforeEach
+    void setUp() {
+        repo = mock(TagRepository.class);
+        publisher = mock(ApplicationEventPublisher.class);
+        registry = new TagRegistry(publisher, repo);
+        setField(registry, "ignoreTimestampOnlyChange", true);
+    }
+
+    private static void setField(Object target, String name, Object value) {
+        try {
+            var f = target.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        } catch (Exception e) { throw new RuntimeException(e); }
+    }
+
+    private Tag daTag(long id, String name) {
+        Tag t = new Tag();
+        t.setId(id);
+        t.setName(name);
+        t.setSourceType(SourceType.DA);
+        t.setDataType(DataType.DOUBLE);
+        t.setUseDefaultValue(false);
+        return t;
+    }
+
+    @Test
+    void registered_tag_has_not_registered() {
+        registry.registerTag(daTag(1L, "T1"));
+        assertEquals(SubscriptionState.NOT_REGISTERED,
+                registry.getTagValue(1L).orElseThrow().snapshot().subscriptionState());
+    }
+
+    @Test
+    void good_becomes_connected() {
+        registry.registerTag(daTag(1L, "T1"));
+        registry.updateTagValue(1L, 42.0, "Good", Instant.now());
+        assertEquals(SubscriptionState.CONNECTED,
+                registry.getTagValue(1L).orElseThrow().snapshot().subscriptionState());
+    }
+
+    @Test
+    void bad_not_connected_becomes_disconnected() {
+        registry.registerTag(daTag(1L, "T1"));
+        registry.updateTagValue(1L, null, "Bad_NotConnected", Instant.now());
+        assertEquals(SubscriptionState.DISCONNECTED,
+                registry.getTagValue(1L).orElseThrow().snapshot().subscriptionState());
+    }
+
+    @Test
+    void bad_disabled_stays_connected() {
+        registry.registerTag(daTag(1L, "T1"));
+        registry.updateTagValue(1L, null, "Bad_Disabled", Instant.now());
+        assertEquals(SubscriptionState.CONNECTED,
+                registry.getTagValue(1L).orElseThrow().snapshot().subscriptionState());
+    }
+
+    @Test
+    void bad_not_found_becomes_error() {
+        registry.registerTag(daTag(1L, "T1"));
+        registry.updateTagValue(1L, null, "Bad_NotFound", Instant.now());
+        assertEquals(SubscriptionState.ERROR,
+                registry.getTagValue(1L).orElseThrow().snapshot().subscriptionState());
+    }
+
+    @Test
+    void event_carries_subscription_state() {
+        registry.registerTag(daTag(1L, "T1"));
+        registry.updateTagValue(1L, 42.0, "Good", Instant.now());
+        verify(publisher).publishEvent(argThat(ev ->
+                ev instanceof TagValueUpdatedEvent e
+                        && e.getSubscriptionState() == SubscriptionState.CONNECTED));
+    }
+
+    @Test
+    void sub_change_alone_triggers_event() {
+        registry.registerTag(daTag(1L, "T1"));
+        Instant t0 = Instant.now();
+        registry.updateTagValue(1L, 42.0, "Good", t0);   // NOT_REGISTERED → CONNECTED
+        clearInvocations(publisher);
+        // значение и качество не меняются, sub тоже не меняется (CONNECTED→CONNECTED)
+        registry.updateTagValue(1L, 42.0, "Good", t0.plusSeconds(1));
+        verify(publisher, never()).publishEvent(any());
+    }
+
+    @Test
+    void status_tag_always_connected() {
+        Tag t = daTag(1L, "T1");
+        t.setUseDefaultValue(true);
+        registry.registerTag(t);
+        when(repo.findById(1L)).thenReturn(Optional.of(t));
+
+        registry.updateTagValue(1L, 42.0, "Good", Instant.now());
+        var statusSnap = registry.getTagValueByName("T1_status").orElseThrow().snapshot();
+        assertEquals(SubscriptionState.CONNECTED, statusSnap.subscriptionState());
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/TagRegistrySubscriptionTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/TagValueSnapshotTest.java}
+package com.opcproxy.tags;
+
+import com.opcproxy.core.Variant;
+import org.junit.jupiter.api.Test;
+
+import java.time.Instant;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class TagValueSnapshotTest {
+
+    @Test
+    void initial_isNullBad() {
+        TagValueSnapshot s = TagValueSnapshot.initial("Tank1");
+        assertEquals("Tank1", s.name());
+        assertTrue(s.value().isNull());
+        assertEquals("Bad", s.quality());
+        assertNotNull(s.timestamp());
+    }
+
+    @Test
+    void with_returnsNewInstance() {
+        TagValueSnapshot a = TagValueSnapshot.initial("T1");
+        Instant later = Instant.now().plusSeconds(10);
+        TagValueSnapshot b = a.with(Variant.valueOf(42), "Good", later);
+
+        assertNotSame(a, b);
+        assertTrue(a.value().isNull());
+        assertEquals(Variant.valueOf(42), b.value());
+        assertEquals("Good", b.quality());
+        assertEquals(later, b.timestamp());
+        assertEquals("T1", a.name());
+        assertEquals("T1", b.name());
+    }
+
+    @Test
+    void null_fields_rejected() {
+        Instant now = Instant.now();
+        assertThrows(NullPointerException.class,
+                () -> new TagValueSnapshot(null, Variant.NULL, "Good", now));
+        assertThrows(NullPointerException.class,
+                () -> new TagValueSnapshot("T", null, "Good", now));
+        assertThrows(NullPointerException.class,
+                () -> new TagValueSnapshot("T", Variant.NULL, null, now));
+        assertThrows(NullPointerException.class,
+                () -> new TagValueSnapshot("T", Variant.NULL, "Good", null));
+    }
+
+    @Test
+    void quality_helpers() {
+        Instant now = Instant.now();
+        assertTrue(new TagValueSnapshot("T", Variant.NULL, "Good", now).isGood());
+        assertTrue(new TagValueSnapshot("T", Variant.NULL, "Good_LocalOverride", now).isGood());
+        assertTrue(new TagValueSnapshot("T", Variant.NULL, "Bad_NotConnected", now).isBad());
+        assertTrue(new TagValueSnapshot("T", Variant.NULL, "Uncertain_Substituted", now).isUncertain());
+        assertFalse(new TagValueSnapshot("T", Variant.NULL, "Bad", now).isGood());
+    }
+    // Добавить тесты к существующему файлу:
+    @Test
+    void initial_is_not_registered() {
+        TagValueSnapshot s = TagValueSnapshot.initial("T1");
+        assertEquals(com.opcproxy.core.SubscriptionState.NOT_REGISTERED, s.subscriptionState());
+    }
+
+    @Test
+    void with_auto_computes_sub_from_quality() {
+        TagValueSnapshot a = TagValueSnapshot.initial("T1");
+        TagValueSnapshot b = a.with(com.opcproxy.core.Variant.valueOf(42), "Good", java.time.Instant.now());
+        assertEquals(com.opcproxy.core.SubscriptionState.CONNECTED, b.subscriptionState());
+    }
+
+    @Test
+    void with_explicit_sub_overrides_auto() {
+        TagValueSnapshot a = TagValueSnapshot.initial("T1");
+        TagValueSnapshot b = a.with(com.opcproxy.core.Variant.valueOf(42), "Bad_NotConnected",
+                java.time.Instant.now(), com.opcproxy.core.SubscriptionState.ERROR);
+        assertEquals(com.opcproxy.core.SubscriptionState.ERROR, b.subscriptionState());
+    }
+
+    @Test
+    void has_usable_value_helpers() {
+        java.time.Instant now = java.time.Instant.now();
+
+        // Good + CONNECTED — usable
+        assertTrue(new TagValueSnapshot("T", com.opcproxy.core.Variant.valueOf(1),
+                "Good", now, com.opcproxy.core.SubscriptionState.CONNECTED)
+                .hasUsableValue());
+
+        // Bad_NotConnected + DISCONNECTED — не usable (нет данных)
+        assertFalse(new TagValueSnapshot("T", com.opcproxy.core.Variant.NULL,
+                "Bad_NotConnected", now, com.opcproxy.core.SubscriptionState.DISCONNECTED)
+                .hasUsableValue());
+
+        // Bad_Disabled + CONNECTED — не usable (тег выключен; показывать нечего)
+        assertFalse(new TagValueSnapshot("T", com.opcproxy.core.Variant.NULL,
+                "Bad_Disabled", now, com.opcproxy.core.SubscriptionState.CONNECTED)
+                .hasUsableValue());
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/TagValueSnapshotTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/chain/AttributeManagerTest.java}
+package com.opcproxy.tags.chain;
+
+import com.opcproxy.core.AttributeMode;
+import com.opcproxy.core.DataItem;
+import com.opcproxy.core.DataItemInformation;
+import com.opcproxy.core.DataItemInformationBase;
+import com.opcproxy.core.Variant;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class AttributeManagerTest {
+
+    /** Простейший DataItem — записывает notifyData-вызовы. */
+    private static class RecordingDataItem implements DataItem {
+        final List<Map<String, Variant>> notified = new ArrayList<>();
+        final List<Variant> notifiedValues = new ArrayList<>();
+        final Map<String, Variant> attrs = new HashMap<>();
+
+        @Override
+        public DataItemInformation getInformation() {
+            return new DataItemInformationBase("dummy");
+        }
+
+        @Override
+        public Map<String, Variant> getAttributes() {
+            return attrs;
+        }
+
+        @Override
+        public void notifyData(Variant value, Map<String, Variant> diff) {
+            notifiedValues.add(value);
+            notified.add(diff);
+        }
+    }
+
+    @Test
+    void update_notifies_on_change() {
+        RecordingDataItem item = new RecordingDataItem();
+        AttributeManager mgr = new AttributeManager(item);
+
+        Map<String, Variant> updates = new HashMap<>();
+        updates.put("a", Variant.valueOf(1));
+        mgr.update(Variant.valueOf(42), updates);
+
+        assertEquals(1, item.notified.size());
+        assertEquals(Variant.valueOf(42), item.notifiedValues.get(0));
+        assertEquals(Variant.valueOf(1), item.notified.get(0).get("a"));
+        assertEquals(Variant.valueOf(1), mgr.get().get("a"));
+    }
+
+    @Test
+    void update_no_notify_on_no_change() {
+        RecordingDataItem item = new RecordingDataItem();
+        AttributeManager mgr = new AttributeManager(item);
+
+        Map<String, Variant> updates = new HashMap<>();
+        updates.put("a", Variant.valueOf(1));
+        mgr.update(Variant.valueOf(42), updates);
+        int callsAfterFirst = item.notified.size();
+
+        // Повторное обновление с тем же атрибутом, без значения — не должно нотифицировать.
+        mgr.update(null, updates);
+        assertEquals(callsAfterFirst, item.notified.size());
+    }
+
+    @Test
+    void set_mode_removes_absent_keys() {
+        RecordingDataItem item = new RecordingDataItem();
+        AttributeManager mgr = new AttributeManager(item);
+
+        Map<String, Variant> initial = new HashMap<>();
+        initial.put("a", Variant.valueOf(1));
+        initial.put("b", Variant.valueOf(2));
+        mgr.set(Variant.NULL, initial);
+        assertEquals(2, mgr.get().size());
+
+        Map<String, Variant> replaced = new HashMap<>();
+        replaced.put("b", Variant.valueOf(20));
+        // SET-режим — через update(value, updates, mode); set(Variant, Map) — это SET без mode.
+        mgr.update(null, replaced, AttributeMode.SET);
+
+        assertFalse(mgr.get().containsKey("a"));
+        assertEquals(Variant.valueOf(20), mgr.get().get("b"));
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/chain/AttributeManagerTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/chain/BaseChainItemCommonTest.java}
+package com.opcproxy.tags.chain;
+
+import com.opcproxy.core.Variant;
+import com.opcproxy.core.WriteAttributeResult;
+import com.opcproxy.core.WriteAttributeResults;
+import org.junit.jupiter.api.Test;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class BaseChainItemCommonTest {
+
+    /** Минимальный chain-item для проверки addBinder/getAttributeValue. */
+    private static class DummyChainItem extends BaseChainItemCommon {
+        DummyChainItem() { super(null); }
+
+        @Override
+        public Variant process(Variant value, Map<String, Variant> attributes) {
+            addAttributes(attributes);
+            return null;
+        }
+    }
+
+    @Test
+    void binders_reflect_bound_values() {
+        DummyChainItem item = new DummyChainItem();
+        VariantBinder b = new VariantBinder();
+        item.addBinder("highEU", b);
+
+        Map<String, Variant> attrs = new HashMap<>();
+        item.process(Variant.NULL, attrs);
+
+        assertTrue(attrs.containsKey("highEU"));
+        assertEquals(Variant.NULL, attrs.get("highEU"));
+
+        b.bind(Variant.valueOf(150));
+        attrs.clear();
+        item.process(Variant.NULL, attrs);
+        assertEquals(Variant.valueOf(150), attrs.get("highEU"));
+    }
+
+    @Test
+    void setAttributes_returns_results() {
+        DummyChainItem item = new DummyChainItem();
+        VariantBinder b = new VariantBinder();
+        item.addBinder("highEU", b);
+        item.setReservedAttributes("readOnly");
+
+        Map<String, Variant> attrs = new HashMap<>();
+        attrs.put("highEU", Variant.valueOf(42));
+        attrs.put("readOnly", Variant.TRUE);
+        attrs.put("unknown", Variant.valueOf(99));
+
+        WriteAttributeResults results = item.setAttributes(attrs);
+
+        assertEquals(WriteAttributeResult.OK, results.get("highEU"));
+        assertTrue(results.get("readOnly").isError());
+        assertFalse(results.containsKey("unknown"));   // не наш — не трогаем
+        assertEquals(Variant.valueOf(42), b.getValue());
+    }
+
+    @Test
+    void isPersistent_always_false() {
+        assertFalse(new DummyChainItem().isPersistent());
+    }
+
+    @Test
+    void null_reserved_attributes_handled() {
+        DummyChainItem item = new DummyChainItem();
+        item.setAttributes(null);
+        assertTrue(item.setAttributes(null).isEmpty());
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/chain/BaseChainItemCommonTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/chain/BindersTest.java}
+package com.opcproxy.tags.chain;
+
+import com.opcproxy.core.Variant;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class BindersTest {
+
+    // ==================== BooleanBinder ====================
+
+    @Test
+    void boolean_binder_basic() {
+        final BooleanBinder b = new BooleanBinder();
+        assertNull(b.getValue());
+        assertEquals(false, b.getSafeValue(false));
+        assertEquals(true,  b.getSafeValue(true));
+
+        b.bind(Variant.TRUE);
+        assertEquals(Boolean.TRUE, b.getValue());
+        assertTrue(b.getSafeValue(false));
+        assertEquals(Variant.TRUE, b.getAttributeValue());
+
+        b.bind(Variant.FALSE);
+        assertEquals(Boolean.FALSE, b.getValue());
+        assertFalse(b.getSafeValue(true));
+        assertEquals(Variant.FALSE, b.getAttributeValue());
+    }
+
+    @Test
+    void boolean_binder_coercion() {
+        final BooleanBinder b = new BooleanBinder();
+
+        b.bind(Variant.valueOf("true"));
+        assertTrue(b.getSafeValue(false));
+
+        b.bind(Variant.valueOf(1));
+        assertTrue(b.getSafeValue(false));
+
+        b.bind(Variant.valueOf(0));
+        assertFalse(b.getSafeValue(true));
+
+        // Variant.NULL.asBoolean() = false — контракт Variant
+        b.bind(Variant.NULL);
+        assertEquals(Boolean.FALSE, b.getValue());
+        assertEquals(Variant.FALSE, b.getAttributeValue());
+    }
+
+    @Test
+    void boolean_binder_null_resets() {
+        final BooleanBinder b = new BooleanBinder();
+        b.bind(Variant.TRUE);
+        assertEquals(Boolean.TRUE, b.getValue());
+
+        b.bind(null);
+        assertNull(b.getValue());
+        assertEquals(true, b.getSafeValue(true));    // null → default
+        assertEquals(Variant.NULL, b.getAttributeValue());
+    }
+
+    // ==================== StringBinder ====================
+
+    @Test
+    void string_binder_basic() {
+        final StringBinder b = new StringBinder();
+        assertNull(b.getValue());
+        assertNull(b.getSafeValue(null));
+        assertEquals("n/a", b.getSafeValue("n/a"));
+
+        b.bind(Variant.valueOf("HIGH"));
+        assertEquals("HIGH", b.getValue());
+        assertEquals("HIGH", b.getSafeValue("n/a"));
+        assertEquals(Variant.valueOf("HIGH"), b.getAttributeValue());
+    }
+
+    @Test
+    void string_binder_variant_null_becomes_null_string() {
+        final StringBinder b = new StringBinder();
+        b.bind(Variant.NULL);
+        assertNull(b.getValue());               // Variant.NULL.asString(null) = null
+        assertEquals("default", b.getSafeValue("default"));
+        assertEquals(Variant.NULL, b.getAttributeValue());
+    }
+
+    @Test
+    void string_binder_coercion_from_number() {
+        // Variant.asString(null) не бросает на числах — toString
+        final StringBinder b = new StringBinder();
+        b.bind(Variant.valueOf(42));
+        assertEquals("42", b.getValue());
+    }
+
+    // ==================== VariantBinder ====================
+
+    @Test
+    void variant_binder_without_default() {
+        final VariantBinder b = new VariantBinder();
+        // Пустой default — getValue() возвращает Variant.NULL (не null)
+        assertEquals(Variant.NULL, b.getValue());
+        assertEquals(Variant.NULL, b.getAttributeValue());
+
+        b.bind(Variant.valueOf(150));
+        assertEquals(Variant.valueOf(150), b.getValue());
+        assertEquals(Variant.valueOf(150), b.getAttributeValue());
+
+        // getSafeValue: значение есть → оно; иначе safeDefault
+        assertEquals(Variant.valueOf(150), b.getSafeValue(Variant.valueOf(999)));
+    }
+
+    @Test
+    void variant_binder_with_default() {
+        final VariantBinder b = new VariantBinder(Variant.valueOf(7));
+        assertEquals(Variant.valueOf(7), b.getValue());
+        assertEquals(Variant.valueOf(7), b.getAttributeValue());
+
+        b.bind(Variant.valueOf(42));
+        assertEquals(Variant.valueOf(42), b.getValue());
+
+        // bind(null) → value = null → возвращаем default
+        b.bind(null);
+        assertEquals(Variant.valueOf(7), b.getValue());
+        assertEquals(Variant.valueOf(7), b.getAttributeValue());
+    }
+
+    @Test
+    void variant_binder_variant_null_preserved() {
+        // Явный bind(Variant.NULL) — это значение, а НЕ отсутствие.
+        // Возвращается Variant.NULL, а НЕ default.
+        final VariantBinder b = new VariantBinder(Variant.valueOf(7));
+        b.bind(Variant.NULL);
+        assertEquals(Variant.NULL, b.getValue());
+        assertEquals(Variant.NULL, b.getAttributeValue());
+    }
+
+    @Test
+    void variant_binder_get_safe_value_priority() {
+        final VariantBinder withDefault = new VariantBinder(Variant.valueOf(7));
+        // value не задан → default (7), а не safeDefault
+        assertEquals(Variant.valueOf(7), withDefault.getSafeValue(Variant.valueOf(999)));
+
+        final VariantBinder noDefault = new VariantBinder();
+        // value и default не заданы → safeDefault
+        assertEquals(Variant.valueOf(999), noDefault.getSafeValue(Variant.valueOf(999)));
+    }
+
+    // ==================== Полиморфизм через интерфейс ====================
+
+    @Test
+    void binder_contract_via_interface() throws Exception {
+        final AttributeBinder[] binders = {
+                new BooleanBinder(), new StringBinder(), new VariantBinder()
+        };
+        for (final AttributeBinder b : binders) {
+            // getAttributeValue никогда не null — контракт AttributeBinder
+            assertNotNull(b.getAttributeValue(), b.getClass().getSimpleName());
+            // bind не должен падать на типичных входах
+            b.bind(Variant.TRUE);
+            b.bind(Variant.NULL);
+            b.bind(null);
+        }
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/chain/BindersTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/chain/item/AutoTimestampChainItemTest.java}
+package com.opcproxy.tags.chain.item;
+
+import com.opcproxy.core.Variant;
+import org.junit.jupiter.api.Test;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class AutoTimestampChainItemTest {
+
+    @Test
+    void adds_timestamp_on_first_change() {
+        AutoTimestampChainItem item = new AutoTimestampChainItem();
+        Map<String, Variant> attrs = new HashMap<>();
+
+        Variant result = item.process(Variant.valueOf(42), attrs);
+
+        assertNull(result, "value не меняем");
+        assertTrue(attrs.containsKey("timestamp"));
+        assertNotNull(attrs.get("timestamp"));
+    }
+
+    @Test
+    void same_value_no_new_timestamp() {
+        AutoTimestampChainItem item = new AutoTimestampChainItem();
+        Map<String, Variant> attrs = new HashMap<>();
+
+        item.process(Variant.valueOf(42), attrs);
+        Variant firstTs = attrs.get("timestamp");
+
+        attrs.clear();
+        item.process(Variant.valueOf(42), attrs);
+        assertFalse(attrs.containsKey("timestamp"), "значение не изменилось — timestamp не ставим");
+        assertNotNull(firstTs);
+    }
+
+    @Test
+    void changed_value_new_timestamp() {
+        AutoTimestampChainItem item = new AutoTimestampChainItem();
+        Map<String, Variant> attrs = new HashMap<>();
+
+        item.process(Variant.valueOf(42), attrs);
+        Variant firstTs = attrs.get("timestamp");
+
+        try { Thread.sleep(2); } catch (InterruptedException ignore) {}
+        attrs.clear();
+        item.process(Variant.valueOf(43), attrs);
+
+        assertTrue(attrs.containsKey("timestamp"));
+        assertNotEquals(firstTs, attrs.get("timestamp"));
+    }
+
+    @Test
+    void existing_timestamp_not_overwritten() {
+        AutoTimestampChainItem item = new AutoTimestampChainItem();
+        Map<String, Variant> attrs = new HashMap<>();
+        Variant sourceTs = Variant.valueOf(1_000_000L);
+        attrs.put("timestamp", sourceTs);
+
+        item.process(Variant.valueOf(42), attrs);
+
+        assertEquals(sourceTs, attrs.get("timestamp"), "timestamp от источника приоритетнее");
+    }
+
+    @Test
+    void null_value_no_effect() {
+        AutoTimestampChainItem item = new AutoTimestampChainItem();
+        Map<String, Variant> attrs = new HashMap<>();
+        item.process(null, attrs);
+        assertTrue(attrs.isEmpty());
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/chain/item/AutoTimestampChainItemTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/chain/item/LevelAlarmChainItemTest.java}
+package com.opcproxy.tags.chain.item;
+
+import com.opcproxy.core.Variant;
+import com.opcproxy.core.WriteAttributeResults;
+import org.junit.jupiter.api.Test;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class LevelAlarmChainItemTest {
+
+    /** Конфигурирует high=100, highActive=true. */
+    private LevelAlarmChainItem withHigh(double highPreset) {
+        LevelAlarmChainItem item = new LevelAlarmChainItem(null);
+        Map<String, Variant> cfg = new HashMap<>();
+        cfg.put(LevelAlarmChainItem.HIGH_PRESET, Variant.valueOf(highPreset));
+        cfg.put(LevelAlarmChainItem.HIGH_ACTIVE, Variant.TRUE);
+        WriteAttributeResults res = item.setAttributes(cfg);
+        assertFalse(res.get(LevelAlarmChainItem.HIGH_PRESET).isError());
+        return item;
+    }
+
+    @Test
+    void high_alarm_fires_when_value_reaches_preset() {
+        LevelAlarmChainItem item = withHigh(100.0);
+        Map<String, Variant> attrs = new HashMap<>();
+
+        item.process(Variant.valueOf(100.0), attrs);
+
+        assertEquals(Variant.TRUE, attrs.get(LevelAlarmChainItem.HIGH_ALARM));
+    }
+
+    @Test
+    void high_alarm_fires_when_above_preset() {
+        LevelAlarmChainItem item = withHigh(100.0);
+        Map<String, Variant> attrs = new HashMap<>();
+
+        item.process(Variant.valueOf(150.0), attrs);
+
+        assertEquals(Variant.TRUE, attrs.get(LevelAlarmChainItem.HIGH_ALARM));
+    }
+
+    @Test
+    void high_alarm_no_alarm_below_preset() {
+        LevelAlarmChainItem item = withHigh(100.0);
+        Map<String, Variant> attrs = new HashMap<>();
+
+        item.process(Variant.valueOf(50.0), attrs);
+
+        assertEquals(Variant.FALSE, attrs.get(LevelAlarmChainItem.HIGH_ALARM));
+    }
+
+    @Test
+    void no_alarm_when_active_flag_false() {
+        LevelAlarmChainItem item = new LevelAlarmChainItem(null);
+        Map<String, Variant> cfg = new HashMap<>();
+        cfg.put(LevelAlarmChainItem.HIGH_PRESET, Variant.valueOf(100.0));
+        cfg.put(LevelAlarmChainItem.HIGH_ACTIVE, Variant.FALSE);   // выключен
+        item.setAttributes(cfg);
+
+        Map<String, Variant> attrs = new HashMap<>();
+        item.process(Variant.valueOf(150.0), attrs);
+
+        assertNull(attrs.get(LevelAlarmChainItem.HIGH_ALARM),
+                "HIGH_ALARM удалён — уставка не активна");
+    }
+
+    @Test
+    void no_alarm_when_preset_is_null() {
+        LevelAlarmChainItem item = new LevelAlarmChainItem(null);
+        Map<String, Variant> cfg = new HashMap<>();
+        cfg.put(LevelAlarmChainItem.HIGH_ACTIVE, Variant.TRUE);   // без пресета
+        item.setAttributes(cfg);
+
+        Map<String, Variant> attrs = new HashMap<>();
+        item.process(Variant.valueOf(150.0), attrs);
+
+        assertNull(attrs.get(LevelAlarmChainItem.HIGH_ALARM));
+    }
+
+    @Test
+    void low_alarm_fires_when_value_below_preset() {
+        LevelAlarmChainItem item = new LevelAlarmChainItem(null);
+        Map<String, Variant> cfg = new HashMap<>();
+        cfg.put(LevelAlarmChainItem.LOW_PRESET, Variant.valueOf(20.0));
+        cfg.put(LevelAlarmChainItem.LOW_ACTIVE, Variant.TRUE);
+        item.setAttributes(cfg);
+
+        Map<String, Variant> attrs = new HashMap<>();
+        item.process(Variant.valueOf(10.0), attrs);
+
+        assertEquals(Variant.TRUE, attrs.get(LevelAlarmChainItem.LOW_ALARM));
+    }
+
+    @Test
+    void null_value_no_alarm_eval() {
+        LevelAlarmChainItem item = withHigh(100.0);
+        Map<String, Variant> attrs = new HashMap<>();
+        item.process(Variant.NULL, attrs);
+        assertNull(attrs.get(LevelAlarmChainItem.HIGH_ALARM),
+                "нет значения — аларм не вычисляется");
+    }
+
+    @Test
+    void binders_published_as_attributes() {
+        LevelAlarmChainItem item = withHigh(100.0);
+        Map<String, Variant> attrs = new HashMap<>();
+        item.process(Variant.valueOf(50.0), attrs);
+
+        // addAttributes публикует все binder-значения
+        assertEquals(Variant.valueOf(100.0), attrs.get(LevelAlarmChainItem.HIGH_PRESET));
+        assertEquals(Variant.TRUE, attrs.get(LevelAlarmChainItem.HIGH_ACTIVE));
+    }
+
+    @Test
+    void value_not_changed_by_chain_item() {
+        LevelAlarmChainItem item = withHigh(100.0);
+        Map<String, Variant> attrs = new HashMap<>();
+        Variant result = item.process(Variant.valueOf(50.0), attrs);
+        assertNull(result);
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/chain/item/LevelAlarmChainItemTest.java}
+
+=========={Begin src/test/java/com/opcproxy/tags/chain/item/ScaleInputItemTest.java}
+package com.opcproxy.tags.chain.item;
+
+import com.opcproxy.core.Variant;
+import org.junit.jupiter.api.Test;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class ScaleInputItemTest {
+
+    private static final String FACTOR_KEY = "org.openscada.da.scale.input.factor";
+    private static final String RAW_KEY    = "org.openscada.da.scale.input.raw";
+    private static final String ERROR_KEY  = "org.openscada.da.scale.input.error";
+
+    @Test
+    void no_factor_value_unchanged() {
+        ScaleInputItem item = new ScaleInputItem(null);
+        Map<String, Variant> attrs = new HashMap<>();
+
+        Variant result = item.process(Variant.valueOf(10.0), attrs);
+
+        assertNull(result, "factor не задан — значение не меняем");
+        assertNull(attrs.get(RAW_KEY));
+        assertNull(attrs.get(ERROR_KEY));
+    }
+
+    @Test
+    void factor_multiplies_value() throws Exception {
+        ScaleInputItem item = new ScaleInputItem(null);
+        Map<String, Variant> cfg = new HashMap<>();
+        cfg.put(FACTOR_KEY, Variant.valueOf(2.5));
+        item.setAttributes(cfg);
+
+        Map<String, Variant> attrs = new HashMap<>();
+        Variant result = item.process(Variant.valueOf(10.0), attrs);
+
+        assertNotNull(result);
+        assertEquals(25.0, result.asDouble(), 1e-9);
+        assertEquals(Variant.valueOf(10.0), attrs.get(RAW_KEY));
+        assertNull(attrs.get(ERROR_KEY));
+    }
+
+    @Test
+    void null_value_with_factor_sets_error() {
+        ScaleInputItem item = new ScaleInputItem(null);
+        Map<String, Variant> cfg = new HashMap<>();
+        cfg.put(FACTOR_KEY, Variant.valueOf(2.0));
+        item.setAttributes(cfg);
+
+        Map<String, Variant> attrs = new HashMap<>();
+        Variant result = item.process(Variant.NULL, attrs);
+
+        assertNull(result, "нет значения — нет масштабирования");
+        assertNotNull(attrs.get(ERROR_KEY), "ошибка (NullValueException) — в ERROR");
+    }
+
+    @Test
+    void factor_published_as_attribute() throws Exception {
+        ScaleInputItem item = new ScaleInputItem(null);
+        Map<String, Variant> cfg = new HashMap<>();
+        cfg.put(FACTOR_KEY, Variant.valueOf(2.5));
+        item.setAttributes(cfg);
+
+        Map<String, Variant> attrs = new HashMap<>();
+        item.process(Variant.valueOf(10.0), attrs);
+
+        assertEquals(Variant.valueOf(2.5), attrs.get(FACTOR_KEY));
+    }
+}
+=========={End src/test/java/com/opcproxy/tags/chain/item/ScaleInputItemTest.java}
+

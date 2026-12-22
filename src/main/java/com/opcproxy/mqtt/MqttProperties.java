@@ -58,6 +58,14 @@ public class MqttProperties {
          * заданы — брокер НЕ стартует (fail-closed, как ACL Moquette).
          */
         private boolean requireAuth = false;
+
+        /**
+         * Каталог H2-хранилища Moquette (сессии/подписки/retained).
+         * Moquette по умолчанию берёт "data" относительно CWD — шлюз и тесты
+         * писали в один файл и ловили "The file is locked". Тест подставляет
+         * свой временный каталог, прод может указать отдельный var-путь.
+         */
+        private String dataPath = "data";
     }
 
 }

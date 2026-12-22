@@ -123,6 +123,8 @@ public class MasterDetailView extends VerticalLayout {
     private final TextField tagFilter = new TextField();
     private final Checkbox onlyActiveServers = new Checkbox("Только активные серверы");
     private final Checkbox onlyGoodTags = new Checkbox("Только Good");
+    /** Фильтр по маршруту публикации: UA / MQTT / никуда. */
+    private final ComboBox<String> pubFilter = new ComboBox<>();
     private final ComboBox<com.opcproxy.ui.dto.HierarchyNodeDto> plantFilter = new ComboBox<>();
     private final Button clearFindBtn = new Button("Сбросить поиск");
     /** п.3.6: в комбобоксе структуры показывать только объекты с привязанными тегами. */
@@ -294,8 +296,15 @@ public class MasterDetailView extends VerticalLayout {
         clearFindBtn.setVisible(false);
         clearFindBtn.addClickListener(e -> applyFindFilter(null));
 
+        pubFilter.setItems("Нет в OPC UA", "Нет в MQTT", "Нигде", "Везде");
+        pubFilter.setPlaceholder("Публикация");
+        pubFilter.setClearButtonVisible(true);
+        pubFilter.getStyle().set("width", "150px").set("flex", "none");
+        pubFilter.setTooltipText("Фильтр по маршруту: где тег НЕ публикуется");
+        pubFilter.addValueChangeListener(e -> refreshDetail());
+
         Div row = new Div(serverFilter, serverStatusFilter, tagFilter, plantFilter,
-                onlyActiveServers, onlyGoodTags, onlyWithTags, clearFindBtn);
+                onlyActiveServers, onlyGoodTags, onlyWithTags, pubFilter, clearFindBtn);
         row.getElement().getClassList().add("opc-filters");
         row.getStyle().set("display", "flex").set("align-items", "center").set("gap", "5px")
                 .set("flex-wrap", "nowrap").set("overflow-x", "auto").set("padding", "4px 6px")
@@ -576,6 +585,7 @@ public class MasterDetailView extends VerticalLayout {
             boolean on = t != null && Boolean.TRUE.equals(t.getEnabled());
             unfreeze.setEnabled(t != null && !on);
             freeze.setEnabled(t != null && on);
+            installPublicationColumns();
         });
     }
     /** Журнал аудита конфигурации доступен только ADMIN (ТЗ §5.10). */
@@ -643,8 +653,9 @@ public class MasterDetailView extends VerticalLayout {
     }
 
     private String statusText(OpcDaConnection c) {
+        // Административное выключение ≠ потеря связи: разные слова и цвета.
         if (!Boolean.TRUE.equals(c.getEnabled())) {
-            return "ВЫКЛ";
+            return "ВЫКЛЮЧЕН";
         }
         ConnectionState st = statusOf(c);
         if (st == ConnectionState.CONNECTED) {
@@ -657,25 +668,37 @@ public class MasterDetailView extends VerticalLayout {
             return "ПЕРЕПОДКЛЮЧ.";
         }
         if (st == ConnectionState.DISCONNECTED) {
-            return "ОТКЛЮЧЁН";
+            return "НЕТ СВЯЗИ";
         }
         return "ОШИБКА";
     }
 
     private String statusFg(OpcDaConnection c) {
         if (!Boolean.TRUE.equals(c.getEnabled())) {
-            return "var(--lumo-tertiary-text-color)";
+            return "var(--lumo-tertiary-text-color)";   // серый: решение оператора
         }
-        return statusOf(c) == ConnectionState.CONNECTED
-                ? "var(--lumo-success-text-color)" : "var(--lumo-error-text-color)";
+        ConnectionState st = statusOf(c);
+        if (st == ConnectionState.CONNECTED) {
+            return "var(--lumo-success-text-color)";
+        }
+        if (st == ConnectionState.CONNECTING || st == ConnectionState.RECONNECTING) {
+            return "var(--lumo-warning-text-color)";
+        }
+        return "var(--lumo-error-text-color)";
     }
 
     private String statusBg(OpcDaConnection c) {
         if (!Boolean.TRUE.equals(c.getEnabled())) {
             return "var(--lumo-contrast-10pct)";
         }
-        return statusOf(c) == ConnectionState.CONNECTED
-                ? "var(--lumo-success-color-10pct)" : "var(--lumo-error-color-10pct)";
+        ConnectionState st = statusOf(c);
+        if (st == ConnectionState.CONNECTED) {
+            return "var(--lumo-success-color-10pct)";
+        }
+        if (st == ConnectionState.CONNECTING || st == ConnectionState.RECONNECTING) {
+            return "var(--lumo-warning-color-10pct)";
+        }
+        return "var(--lumo-error-color-10pct)";
     }
 
     /** Никогда не возвращает null: и статус-менеджер, и сервис могут не ответить. */
@@ -703,7 +726,7 @@ public class MasterDetailView extends VerticalLayout {
 
     private String masterRowPart(OpcDaConnection c) {
         if (!Boolean.TRUE.equals(c.getEnabled())) {
-            return "row-off";
+            return "row-server-off";     // серый + зачёркнутое имя
         }
         ConnectionState st = statusOf(c);
         if (st == ConnectionState.CONNECTED) {
@@ -714,11 +737,86 @@ public class MasterDetailView extends VerticalLayout {
     }
 
     private String detailRowPart(Tag t) {
-        // п.2.2: замороженный тег — синяя строка, приоритетнее alarm/error
+        // Фон строки = состояние ДАННЫХ: заморожен / авария / качество.
+        // Маршрут публикации (UA/MQTT) фоном не показываем — это не дефект данных.
         if (!Boolean.TRUE.equals(t.getEnabled())) {
             return "row-frozen";
         }
         return UiKit.rowPart(live, t);
+    }
+    /** UA-публикация задаётся только на уровне сервера; CALC без сервера публикуется всегда. */
+    private static boolean uaPublished(Tag t) {
+        OpcDaConnection c = t.getConnection();
+        return c == null || !Boolean.FALSE.equals(c.getPublishUa());
+    }
+
+    /** MQTT: флаг тега И флаг его сервера. */
+    private static boolean mqttPublished(Tag t) {
+        if (Boolean.FALSE.equals(t.getPublishMqtt())) {
+            return false;
+        }
+        OpcDaConnection c = t.getConnection();
+        return c == null || !Boolean.FALSE.equals(c.getPublishMqtt());
+    }
+
+    private static String uaWhy(Tag t) {
+        if (t.getConnection() == null) {
+            return "CALC-тег без подключения — публикуется в OPC UA всегда";
+        }
+        return uaPublished(t)
+                ? "Публикуется в OPC UA"
+                : "Снят с публикации флагом сервера «" + t.getConnection().getName() + "»";
+    }
+
+    private static String mqttWhy(Tag t) {
+        if (Boolean.FALSE.equals(t.getPublishMqtt())) {
+            return "Выключено у тега (Publish to MQTT)";
+        }
+        OpcDaConnection c = t.getConnection();
+        if (c != null && Boolean.FALSE.equals(c.getPublishMqtt())) {
+            return "Снят с публикации флагом сервера «" + c.getName() + "»";
+        }
+        return "Публикуется в MQTT";
+    }
+
+    /** Ячейка-индикатор: зелёная галочка / серый крест. Не публикуется — не авария. */
+    private static Span pubCell(boolean on, String why) {
+        Span s = new Span(on ? "✓" : "✕");
+        s.getStyle().set("font-weight", "700")
+                .set("color", on ? "var(--lumo-success-text-color)"
+                        : "var(--lumo-tertiary-text-color)");
+        s.getElement().setAttribute("title", why);
+        return s;
+    }
+
+    private boolean matchesPubFilter(Tag t) {
+        String v = pubFilter.getValue();
+        if (v == null || v.isBlank()) {
+            return true;
+        }
+        return switch (v) {
+            case "Нет в OPC UA" -> !uaPublished(t);
+            case "Нет в MQTT" -> !mqttPublished(t);
+            case "Нигде" -> !uaPublished(t) && !mqttPublished(t);
+            case "Везде" -> uaPublished(t) && mqttPublished(t);
+            default -> true;
+        };
+    }
+
+    /** Две колонки-индикатора маршрута публикации. Вызывается в конце buildDetailGrid(). */
+    private void installPublicationColumns() {
+        detailGrid.addComponentColumn(t -> pubCell(uaPublished(t), uaWhy(t)))
+                .setHeader("UA").setWidth("56px").setFlexGrow(0).setResizable(false);
+        detailGrid.addComponentColumn(t -> pubCell(mqttPublished(t), mqttWhy(t)))
+                .setHeader("MQTT").setWidth("66px").setFlexGrow(0).setResizable(false);
+    }
+    /** Опубликован ли тег хоть куда-то: учитывает флаги тега И его сервера. */
+    private static boolean published(Tag t) {
+        OpcDaConnection c = t.getConnection();
+        boolean ua = c == null || !Boolean.FALSE.equals(c.getPublishUa());
+        boolean mqtt = !Boolean.FALSE.equals(t.getPublishMqtt())
+                && (c == null || !Boolean.FALSE.equals(c.getPublishMqtt()));
+        return ua || mqtt;
     }
 
     /** п.2.3: цветные чипы SIM/DEF/ALARM/ARM и ❄ для замороженных. */
@@ -864,7 +962,9 @@ public class MasterDetailView extends VerticalLayout {
         Set<Long> found = findFilterIds;
         List<Tag> base = tagSnapshot;
         if (found != null) {
-            return base.stream().filter(t -> t.getId() != null && found.contains(t.getId()))
+            return base.stream()
+                    .filter(t -> t.getId() != null && found.contains(t.getId()))
+                    .filter(this::matchesPubFilter)
                     .sorted(Comparator.comparing(Tag::getId,
                             Comparator.nullsLast(Comparator.naturalOrder())))
                     .toList();
@@ -893,6 +993,9 @@ public class MasterDetailView extends VerticalLayout {
         for (Tag t : base) {
             if (!f.isEmpty() && !(contains(t.getName(), f) || contains(t.getSourceItemId(), f)
                     || contains(t.getDescription(), f))) {
+                continue;
+            }
+            if (!matchesPubFilter(t)) {
                 continue;
             }
             if (onlyGood) {

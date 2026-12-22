@@ -173,17 +173,21 @@ public class EmbeddedMqttBrokerService {
                 p.setProperty(IConfig.HOST_PROPERTY_NAME, cfg.getBindAddress());
                 p.setProperty(IConfig.ALLOW_ANONYMOUS_PROPERTY_NAME, String.valueOf(!cfg.isRequireAuth()));
                 // Защита от коллизии: дефолт websocket-порта Moquette = 8080 (порт Tomcat).
-                // DISABLED_PORT_BIND ("disabled") — штатный механизм отключения бинда.
                 p.setProperty(IConfig.WEB_SOCKET_PORT_PROPERTY_NAME, BrokerConstants.DISABLED_PORT_BIND);
-                // Ключи персистентности (data_path / persistence_enabled) НЕ задаём
-                // => репозитории сессий/подписок/retained — в памяти. Рестарт шлюза
-                // очищает их: стенд-семантика, прод-сценарии — внешний брокер (§10).
+
+                // ФИКС: MemoryConfig(Properties) — это КОНФИГ в памяти, а не хранилище.
+                // Без data_path Moquette пишет H2 в "data" относительно CWD: шлюз и
+                // юнит-тесты делили один moquette_store.h2 → "The file is locked".
+                // Ключ задан литералом (документированное имя свойства Moquette):
+                // если сборка его не знает — он просто игнорируется, поведение
+                // не хуже прежнего; фактический путь виден в логе H2Builder.
+                String dataPath = isBlank(cfg.getDataPath()) ? "data" : cfg.getDataPath();
+                p.setProperty("data_path", dataPath);
+
                 IConfig config = new MemoryConfig(p);
-                // Перегрузка с IAuthenticator/IAuthorizatorPolicy (подтверждена
-                // исходником Server): sslCtxCreator=null — Moquette подставит
-                // дефолтный контекст-заглушку (ssl_port не задаём, он не используется).
-                // Авторизация — PermitAll: ACL появится вместе с прод-брокером;
-                // аутентификация уже отсекает посторонних.
+                // Перегрузка с IAuthenticator/IAuthorizatorPolicy: sslCtxCreator=null —
+                // Moquette подставит дефолтный контекст-заглушку (ssl_port не задаём).
+                // Авторизация — PermitAll: ACL появится вместе с прод-брокером.
                 IAuthenticator authenticator = cfg.isRequireAuth()
                         ? new PublisherCredentialsAuthenticator()
                         : new AcceptAllAuthenticator();
@@ -193,9 +197,10 @@ public class EmbeddedMqttBrokerService {
                 this.running = true;
                 publishedCount.set(0);   // UI-счётчик с нуля; Micrometer — накопительный
                 log.info("✅ Встроенный MQTT-брокер (Moquette) запущен: tcp://{}:{} "
-                                + "(аутентификация клиентов={}, память, WS отключён)",
+                                + "(аутентификация клиентов={}, хранилище={}, WS отключён)",
                         cfg.getBindAddress(), cfg.getPort(),
-                        cfg.isRequireAuth() ? "логин/пароль публикатора" : "выключена (аноним)");
+                        cfg.isRequireAuth() ? "логин/пароль публикатора" : "выключена (аноним)",
+                        dataPath);
                 log.info("MQTT-публикатор должен указывать broker=tcp://{}:{}",
                         cfg.getBindAddress(), cfg.getPort());
             } catch (Exception e) {

@@ -42,7 +42,8 @@ import com.vaadin.flow.component.grid.Grid;
 import com.vaadin.flow.component.grid.GridVariant;
 import com.vaadin.flow.component.grid.contextmenu.GridContextMenu;
 import com.vaadin.flow.component.grid.contextmenu.GridMenuItem;
-import com.vaadin.flow.component.html.*;
+import com.vaadin.flow.component.html.Hr;
+import com.vaadin.flow.component.html.Span;
 import com.vaadin.flow.component.icon.Icon;
 import com.vaadin.flow.component.icon.VaadinIcon;
 import com.vaadin.flow.component.notification.Notification;
@@ -50,8 +51,6 @@ import com.vaadin.flow.component.orderedlayout.FlexComponent;
 import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
 import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.splitlayout.SplitLayout;
-import com.vaadin.flow.component.tabs.Tab;
-import com.vaadin.flow.component.tabs.Tabs;
 import com.vaadin.flow.component.textfield.TextField;
 import com.vaadin.flow.component.treegrid.TreeGrid;
 import com.vaadin.flow.component.upload.Upload;
@@ -61,8 +60,6 @@ import com.vaadin.flow.data.provider.hierarchy.TreeDataProvider;
 import com.vaadin.flow.data.value.ValueChangeMode;
 import com.vaadin.flow.router.PageTitle;
 import com.vaadin.flow.router.Route;
-import com.vaadin.flow.router.RouterLink;
-import com.vaadin.flow.server.StreamResource;
 import com.vaadin.flow.server.streams.UploadHandler;
 import com.vaadin.flow.shared.Registration;
 import com.vaadin.flow.spring.security.VaadinAwareSecurityContextHolderStrategy;
@@ -70,17 +67,9 @@ import com.vaadin.flow.theme.lumo.LumoUtility;
 import jakarta.annotation.security.PermitAll;
 import lombok.extern.slf4j.Slf4j;
 
-import java.io.ByteArrayInputStream;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import java.util.*;
 
 /**
  * «По структуре завода»: дерево · теги ветви · карточка.
@@ -137,6 +126,9 @@ public class PlantStructureView extends VerticalLayout {
     private final ComboBox<DataType> typeFilter = new ComboBox<>();
     private final ComboBox<String> qualityFilter = new ComboBox<>();
     private final Checkbox includeSub = new Checkbox("Вложенные");
+    /** Фильтр по маршруту публикации: UA / MQTT / никуда / везде. */
+    private final ComboBox<String> pubFilter = new ComboBox<>();
+
     private final Grid<Tag> grid = new Grid<>();
 
     private final ComboBox<HierarchyNodeDto> moveTargetBox = new ComboBox<>();
@@ -286,94 +278,11 @@ public class PlantStructureView extends VerticalLayout {
         p.expand(tree);
         return p;
     }
+
+
     /**
-     * п.3.1.1: удаление тегов объекта. Диалог показывает путь и число тегов,
-     * чекбокс включает все вложенные объекты. Структура узлов не меняется.
-     */
-    private void confirmDeleteTagsOfNode(HierarchyNodeDto d) {
-        List<Tag> direct = tagsOfNode(d, false);
-        List<Tag> deep = tagsOfNode(d, true);
-
-        if (deep.isEmpty()) {
-            Notification.show("В объекте «" + d.path() + "» нет тегов",
-                    2500, Notification.Position.BOTTOM_END);
-            return;
-        }
-
-        Dialog dlg = new Dialog();
-        dlg.setHeaderTitle("Удалить теги объекта");
-        dlg.setWidth("520px");
-        dlg.setCloseOnOutsideClick(false);
-
-        Span path = new Span(d.path());
-        path.getStyle().set("font-weight", "700").set("font-size", "14px");
-
-        Checkbox recursive = new Checkbox("Рекурсивно — во всех дочерних объектах");
-        recursive.setValue(false);
-        recursive.setEnabled(deep.size() > direct.size());
-        recursive.setTooltipText("Включить теги всех вложенных объектов поддерева");
-
-        Span count = new Span();
-        count.getStyle().set("font-size", "13px")
-                .set("color", "var(--lumo-error-text-color)")
-                .set("font-weight", "600");
-
-        Span warn = new Span("Действие необратимо. История тегов и запись в аудите сохранятся, "
-                + "сами теги и их узлы OPC UA будут удалены.");
-        warn.getStyle().set("font-size", "12px")
-                .set("color", "var(--lumo-secondary-text-color)");
-
-        Runnable refreshCount = () -> {
-            int n = Boolean.TRUE.equals(recursive.getValue()) ? deep.size() : direct.size();
-            count.setText("Будет удалено тегов: " + n);
-        };
-        recursive.addValueChangeListener(e -> refreshCount.run());
-        refreshCount.run();
-
-        VerticalLayout body = new VerticalLayout(path, recursive, count, warn);
-        body.setPadding(false);
-        body.setSpacing(true);
-        dlg.add(body);
-
-        Button ok = new Button("Удалить", ev -> {
-            dlg.close();
-            deleteTagsOfNode(d, Boolean.TRUE.equals(recursive.getValue()));
-        });
-        ok.addThemeVariants(ButtonVariant.LUMO_PRIMARY, ButtonVariant.LUMO_ERROR);
-        dlg.getFooter().add(new Button("Отмена", ev -> dlg.close()), ok);
-        dlg.open();
-    }
-
-
-    /** Удаление с изоляцией ошибки на тег и итогом в логе и уведомлении. */
-    private void deleteTagsOfNode(HierarchyNodeDto d, boolean recursive) {
-        List<Tag> victims = tagsOfNode(d, recursive);
-        int removed = 0;
-        int failed = 0;
-        for (Tag t : victims) {
-            try {
-                tagService.delete(t.getId());
-                removed++;
-            } catch (Exception ex) {
-                failed++;
-                log.warn("Удаление тега '{}' объекта '{}': {}",
-                        t.getName(), d.path(), ex.toString());
-            }
-        }
-        selectedTag = null;
-        reloadAll();
-        log.info("Удаление тегов объекта '{}' (рекурсивно={}): удалено={}, ошибок={}",
-                d.path(), recursive, removed, failed);
-        Notification.show("Удалено тегов: " + removed
-                        + (failed > 0 ? ", ошибок: " + failed : ""),
-                failed > 0 ? 6000 : 3000,
-                failed > 0 ? Notification.Position.MIDDLE : Notification.Position.BOTTOM_END);
-    }
-    /**
-     * Меню узла. Экспорт доступен всегда (в т.ч. на виртуальных узлах и для
-     * наблюдателя); изменение структуры — только на реальных узлах и при правах.
-     * Раньше кнопка для «Все объекты»/«Непривязанные» была отключена целиком,
-     * и клик по ней не делал ничего.
+     * Меню узла. Экспорт и заморозка доступны на всех узлах (в т.ч. виртуальных);
+     * изменение структуры — только на реальных и при правах.
      */
     private Button nodeMenu(HierarchyNodeDto d) {
         Button b = new Button(VaadinIcon.ELLIPSIS_DOTS_V.create());
@@ -390,6 +299,12 @@ public class PlantStructureView extends VerticalLayout {
             m.addItem("Удалить", e -> confirmDeleteNode(d));
             m.addComponent(new Hr());
         }
+        if (canEdit() && cntOf(d).total() > 0) {
+            boolean frozen = nodeFrozen(d);
+            m.addItem(frozen ? "Разморозить теги" : "Заморозить теги",
+                    e -> freezeTagsOfNode(d, !frozen));
+            m.addComponent(new Hr());
+        }
         m.addItem("Экспорт тегов CSV", e -> exportNode(d));
         if (editable) {
             m.addComponent(new Hr());
@@ -397,7 +312,7 @@ public class PlantStructureView extends VerticalLayout {
             m.addItem("Автоимпорт с DA", e -> autoImportNode(d));
         }
         b.setTooltipText(virtual
-                ? "Системный узел: доступен экспорт тегов"
+                ? "Системный узел: экспорт и заморозка тегов"
                 : "Действия с объектом");
         return b;
     }
@@ -602,8 +517,15 @@ public class PlantStructureView extends VerticalLayout {
         typeFilter.addValueChangeListener(e -> reloadTags());
         includeSub.setValue(true);
         includeSub.addValueChangeListener(e -> reloadTags());
+        pubFilter.setItems("Нет в OPC UA", "Нет в MQTT", "Нигде", "Везде");
+        pubFilter.setPlaceholder("Публикация");
+        pubFilter.setClearButtonVisible(true);
+        pubFilter.setWidth("140px");
+        pubFilter.setTooltipText("Фильтр по маршруту: где тег НЕ публикуется");
+        pubFilter.addValueChangeListener(e -> reloadTags());
+
         HorizontalLayout tools = new HorizontalLayout(add, edit, del,
-                tagSearch, qualityFilter, serverFilter, typeFilter, includeSub);
+                tagSearch, qualityFilter, serverFilter, typeFilter, pubFilter, includeSub);
         tools.setWidthFull();
         tools.setPadding(false);
         tools.setAlignItems(FlexComponent.Alignment.CENTER);
@@ -756,7 +678,10 @@ public class PlantStructureView extends VerticalLayout {
             reloadTags();
         }));
         menu.addComponent(new Hr());
-        menu.addItem("Автоимпорт с DA…", e -> autoImportForSelection());
+        menu.addItem("Автоимпорт с DA…", e -> {
+            autoImportForSelection();
+            installPublicationColumns();
+        });
     }
     /**
      * Автоимпорт из меню таблицы тегов: целевой объект берётся у выбранного тега.
@@ -818,10 +743,16 @@ public class PlantStructureView extends VerticalLayout {
         if (!Boolean.TRUE.equals(t.getEnabled())) marks.add("FROZEN");
         if (Boolean.TRUE.equals(t.getSimulated())) marks.add("SIM");
         if (Boolean.TRUE.equals(t.getUseDefaultValue())) marks.add("DEF");
+        // Маршрут публикации — маркер, а не подсветка строки:
+        // фон означает состояние данных, а не куда тег отправляется.
+        if (!published(t)) marks.add("NOPUB");
         TagAttributesConfig cfg = TagAttributesConfig.parse(t.getAttributes());
         if (cfg.effectiveAlarmEnabled()) marks.add(hasAlarm(t) ? "ALARM" : "ARM");
         s.setText(marks.isEmpty() ? "—" : String.join(" ", marks));
         s.getStyle().set("color", hasAlarm(t) ? "#e53935" : "var(--lumo-secondary-text-color)");
+        s.getElement().setAttribute("title", published(t)
+                ? "Тег публикуется"
+                : "Тег не публикуется ни в OPC UA, ни в MQTT (флаг тега или его сервера)");
         return s;
     }
 
@@ -1082,11 +1013,10 @@ public class PlantStructureView extends VerticalLayout {
 
     /**
      * Контекстное меню дерева. Виртуальные узлы («Все объекты» id=-2,
-     * «Непривязанные» id=-1) не редактируются и не удаляются.
+     * «Непривязанные» id=-1) не редактируются и не удаляются, но заморозка
+     * и экспорт на них работают — это операции над тегами, не над структурой.
      *
-     * <p>В3/В4: физического удаления тегов здесь НЕТ — только отвязка
-     * (hierarchy_node_id = NULL → «Непривязанные»). Удаление — на экране
-     * «По серверам».
+     * <p>В3/В4: физического удаления тегов здесь НЕТ — только отвязка.
      */
     private void installTreeContextMenu() {
         GridContextMenu<HierarchyNodeDto> menu = tree.addContextMenu();
@@ -1107,6 +1037,14 @@ public class PlantStructureView extends VerticalLayout {
 
         menu.addComponent(new Hr());
 
+        // п.5.1: заморозка тегов ветви — один динамический пункт
+        GridMenuItem<HierarchyNodeDto> freeze = menu.addItem(
+                menuItem(VaadinIcon.PAUSE, "Заморозить теги",
+                        "Выключить все теги объекта и вложенных — значения перестанут обновляться"),
+                e -> e.getItem().ifPresent(d -> freezeTagsOfNode(d, !nodeFrozen(d))));
+
+        menu.addComponent(new Hr());
+
         GridMenuItem<HierarchyNodeDto> exp = menu.addItem(
                 menuItem(VaadinIcon.DOWNLOAD_ALT, "Экспорт тегов CSV…",
                         "Выгрузить теги выбранной ветви, включая вложенные"),
@@ -1124,7 +1062,6 @@ public class PlantStructureView extends VerticalLayout {
 
         menu.addComponent(new Hr());
 
-        // В3/В4: отвязка вместо удаления
         GridMenuItem<HierarchyNodeDto> unbind = menu.addItem(
                 menuItem(VaadinIcon.UNLINK, "Отвязать теги…",
                         "Перенести теги объекта в «Непривязанные (unsigned)». "
@@ -1147,11 +1084,20 @@ public class PlantStructureView extends VerticalLayout {
             imp.setEnabled(!virtual);
             auto.setEnabled(!virtual);
             delNode.setEnabled(!virtual);
-            unbind.setEnabled(cntOf(d).total() > 0);
+
+            int total = cntOf(d).total();
+            unbind.setEnabled(total > 0);
+
+            boolean frozen = nodeFrozen(d);
+            freeze.setEnabled(total > 0 && canEdit());
+            freeze.setText("");
+            freeze.add(menuItem(frozen ? VaadinIcon.PLAY : VaadinIcon.PAUSE,
+                    frozen ? "Разморозить теги" : "Заморозить теги",
+                    frozen ? "Включить все теги объекта и вложенных — обновление возобновится"
+                            : "Выключить все теги объекта и вложенных — значения перестанут обновляться"));
             return true;
         });
     }
-
     /**
      * В3/В4: отвязка тегов объекта. Диалог показывает путь и число тегов,
      * чекбокс включает все вложенные объекты. Теги НЕ удаляются.
@@ -1207,23 +1153,31 @@ public class PlantStructureView extends VerticalLayout {
         dlg.getFooter().add(new Button("Отмена", ev -> dlg.close()), ok);
         dlg.open();
     }
-    /** Теги объекта: только его собственные либо всё поддерево. */
+    /**
+     * Теги объекта: только его собственные либо всё поддерево.
+     *
+     * <p>Работает из snapshot, загруженного в reloadTree() — как и одноаргументная
+     * версия. Прежняя реализация звала tagService.findAll() на каждый вызов,
+     * а диалог отвязки вызывает метод дважды → две полные загрузки таблицы
+     * в UI-потоке на каждое открытие диалога.
+     *
+     * <p>Семантика виртуальных узлов сохранена: «Все объекты» → весь парк,
+     * «Непривязанные» → теги без привязки.
+     */
     private List<Tag> tagsOfNode(HierarchyNodeDto d, boolean recursive) {
         long id = d.id() == null ? 0L : d.id();
+        if (id == ALL_ID) {
+            return snapshot;
+        }
+        if (id == UNASSIGNED_ID) {
+            return snapshot.stream()
+                    .filter(t -> t.getHierarchyNode() == null)
+                    .toList();
+        }
         Set<Long> scope = recursive ? subtree(id) : Set.of(id);
-        boolean all = scope.contains(-2L);
-        boolean unassigned = scope.contains(-1L);
-        return tagService.findAll().stream()
-                .filter(t -> {
-                    Long nid = t.getHierarchyNode() != null ? t.getHierarchyNode().getId() : null;
-                    if (all) {
-                        return true;
-                    }
-                    if (nid == null) {
-                        return unassigned;
-                    }
-                    return scope.contains(nid);
-                })
+        return snapshot.stream()
+                .filter(t -> t.getHierarchyNode() != null
+                        && scope.contains(t.getHierarchyNode().getId()))
                 .toList();
     }
     /**
@@ -1251,6 +1205,111 @@ public class PlantStructureView extends VerticalLayout {
                     6000, Notification.Position.MIDDLE);
         }
         reloadAll();
+    }
+    /** Все теги ветви выключены → ветвь считается замороженной. */
+    private boolean nodeFrozen(HierarchyNodeDto d) {
+        List<Tag> tags = tagsOfNode(d);
+        return !tags.isEmpty() && tags.stream().noneMatch(t -> Boolean.TRUE.equals(t.getEnabled()));
+    }
+
+    /**
+     * п.5.1: заморозка/разморозка тегов объекта и всех вложенных.
+     * Одно агрегированное действие через setEnabledMany — без шторма
+     * per-tag событий и пересборок UA. Обратимо, поэтому без диалога.
+     */
+    private void freezeTagsOfNode(HierarchyNodeDto d, boolean freeze) {
+        List<Long> ids = tagsOfNode(d).stream()
+                .map(Tag::getId)
+                .filter(Objects::nonNull)
+                .toList();
+        if (ids.isEmpty()) {
+            Notification.show("В «" + d.name() + "» нет тегов",
+                    2500, Notification.Position.BOTTOM_END);
+            return;
+        }
+        try {
+            int n = tagService.setEnabledMany(ids, !freeze);
+            reloadAll();
+            log.info("{} тегов объекта '{}': изменено={}",
+                    freeze ? "Заморозка" : "Разморозка", d.path(), n);
+            Notification.show((freeze ? "Заморожено" : "Разморожено") + " тегов: " + n,
+                    3000, Notification.Position.BOTTOM_END);
+        } catch (Exception ex) {
+            log.error("Заморозка тегов объекта '{}' не выполнена: {}", d.path(), ex.toString());
+            Notification.show("Ошибка: " + ex.getMessage(),
+                    5000, Notification.Position.MIDDLE);
+        }
+    }
+
+    /** Опубликован ли тег хоть куда-то. Используется маркером NOPUB и подсветкой. */
+    private static boolean published(Tag t) {
+        return uaPublished(t) || mqttPublished(t);
+    }
+    /** UA-публикация задаётся только на уровне сервера; CALC без сервера публикуется всегда. */
+    private static boolean uaPublished(Tag t) {
+        OpcDaConnection c = t.getConnection();
+        return c == null || !Boolean.FALSE.equals(c.getPublishUa());
+    }
+
+    /** MQTT: флаг тега И флаг его сервера. */
+    private static boolean mqttPublished(Tag t) {
+        if (Boolean.FALSE.equals(t.getPublishMqtt())) {
+            return false;
+        }
+        OpcDaConnection c = t.getConnection();
+        return c == null || !Boolean.FALSE.equals(c.getPublishMqtt());
+    }
+
+    private static String uaWhy(Tag t) {
+        if (t.getConnection() == null) {
+            return "CALC-тег без подключения — публикуется в OPC UA всегда";
+        }
+        return uaPublished(t)
+                ? "Публикуется в OPC UA"
+                : "Снят с публикации флагом сервера «" + t.getConnection().getName() + "»";
+    }
+
+    private static String mqttWhy(Tag t) {
+        if (Boolean.FALSE.equals(t.getPublishMqtt())) {
+            return "Выключено у тега (Publish to MQTT)";
+        }
+        OpcDaConnection c = t.getConnection();
+        if (c != null && Boolean.FALSE.equals(c.getPublishMqtt())) {
+            return "Снят с публикации флагом сервера «" + c.getName() + "»";
+        }
+        return "Публикуется в MQTT";
+    }
+
+    /** Ячейка-индикатор: зелёная галочка / серый крест. Не публикуется — не авария. */
+    private static Span pubCell(boolean on, String why) {
+        Span s = new Span(on ? "✓" : "✕");
+        s.getStyle().set("font-weight", "700")
+                .set("color", on ? "var(--lumo-success-color)"
+                        : "var(--lumo-tertiary-text-color)");
+        s.getElement().setAttribute("title", why);
+        return s;
+    }
+
+    private boolean matchesPubFilter(Tag t) {
+        String v = pubFilter.getValue();
+        if (v == null || v.isBlank()) {
+            return true;
+        }
+        return switch (v) {
+            case "Нет в OPC UA" -> !uaPublished(t);
+            case "Нет в MQTT" -> !mqttPublished(t);
+            case "Нигде" -> !uaPublished(t) && !mqttPublished(t);
+            case "Везде" -> uaPublished(t) && mqttPublished(t);
+            default -> true;
+        };
+    }
+
+    /** Две колонки маршрута публикации. Вызывается в конце buildGrid(). */
+    private void installPublicationColumns() {
+        grid.addComponentColumn(t -> pubCell(uaPublished(t), uaWhy(t)))
+                .setHeader("UA").setWidth("52px").setFlexGrow(0);
+        grid.addComponentColumn(t -> pubCell(mqttPublished(t), mqttWhy(t)))
+                .setHeader("MQTT").setWidth("62px").setFlexGrow(0);
     }
     private HierarchyNodeDto nearestVisibleParent(HierarchyNodeDto d, Set<Long> visible, boolean cats) {
         Long p = parentOf.get(d.id());
@@ -1345,6 +1404,7 @@ public class PlantStructureView extends VerticalLayout {
                         && srv.getId().equals(t.getConnection().getId())))
                 .filter(t -> type == null || type == t.getDataType())
                 .filter(t -> q == null || q.equals(bucket(t)))
+                .filter(this::matchesPubFilter)
                 .sorted(java.util.Comparator.comparing(Tag::getId,
                         java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())))
                 .toList();

@@ -354,10 +354,12 @@ public class AutoImportDialog extends Dialog {
         folderTree.setEnabled(true);
         tagGrid.setEnabled(true);
     }
-
     // ------------------------------------------------------------------
     // Импорт
     // ------------------------------------------------------------------
+    /** Результат импорта: создано / обновлено / уже было. */
+    private record ImportOutcome(int created, int updated, int skipped, List<String> errors) {}
+
     private void doImport() {
         Collection<BrowseNodeDto> toImport = tagGrid.getSelectedItems();
         if (toImport.isEmpty()) {
@@ -377,18 +379,54 @@ public class AutoImportDialog extends Dialog {
         progressBar.setValue(0);
         progressLabel.setVisible(true);
         progressLabel.setText("Анализ типов 0/" + finalList.size());
+
+        // Дедупликация по (подключение, ItemID), а не по имени: повторный
+        // автоимпорт того же item обновляет существующий тег, а не плодит _1/_2.
+        Map<String, Tag> byItem = new HashMap<>();
         Set<String> used = new HashSet<>();
-        tagService.findAll().forEach(t -> used.add(t.getName()));
+        for (Tag ex : tagService.findAll()) {
+            used.add(ex.getName());
+            if (ex.getConnection() != null
+                    && Objects.equals(connection.getId(), ex.getConnection().getId())
+                    && ex.getSourceItemId() != null) {
+                byItem.putIfAbsent(ex.getSourceItemId().toLowerCase(Locale.ROOT), ex);
+            }
+        }
+
         executor.submitBackground(connection.getId(), "auto-import", () -> {
             OpcDaClient client = connectionManager.getClient(connection.getId()).orElse(null);
             Map<String, Object> samples = (client != null && client.isConnected())
                     ? readTypeSamples(client, finalList) : Map.of();
             Map<String, ItemMetadata> metadata = (client != null && client.isConnected())
                     ? readItemMetadata(client, finalList) : Map.of();
-            List<Tag> allTags = new ArrayList<>(finalList.size());
-            int descApplied = 0;
+
+            List<Tag> toSave = new ArrayList<>(finalList.size());
+            int created = 0, updated = 0, skipped = 0, descApplied = 0;
+
             for (BrowseNodeDto node : finalList) {
-                if (cancelled.get()) return Map.entry(-1, List.<String>of());
+                if (cancelled.get()) {
+                    return new ImportOutcome(-1, 0, 0, List.of());
+                }
+                String key = node.itemId() == null ? "" : node.itemId().toLowerCase(Locale.ROOT);
+                Tag existing = byItem.get(key);
+                ItemMetadata meta = metadata.getOrDefault(node.itemId(), ItemMetadata.EMPTY);
+
+                if (existing != null) {
+                    // Существующий тег: дозаполняем ТОЛЬКО пустое Description.
+                    // Имя, уставки, MQTT, enabled — пользовательские, не трогаем.
+                    boolean blankDesc = existing.getDescription() == null
+                            || existing.getDescription().isBlank();
+                    if (meta.hasDescription() && blankDesc) {
+                        existing.setDescription(meta.description());
+                        toSave.add(existing);
+                        updated++;
+                        descApplied++;
+                    } else {
+                        skipped++;
+                    }
+                    continue;
+                }
+
                 Tag t = new Tag();
                 t.setName(uniqueName(leafName(node), used));
                 t.setConnection(connection);
@@ -398,7 +436,6 @@ public class AutoImportDialog extends Dialog {
                     t.setHierarchyNode(bindNode);
                 }
                 Object sample = samples.get(node.itemId());
-                ItemMetadata meta = metadata.getOrDefault(node.itemId(), ItemMetadata.EMPTY);
                 DataType canonical = meta.canonicalVariantType() != null
                         ? mapVariantType(meta.canonicalVariantType()) : null;
                 DataType live = mapDataType(sample);
@@ -419,8 +456,7 @@ public class AutoImportDialog extends Dialog {
                     t.setDescription(meta.description());
                     descApplied++;
                 }
-                // D-EU-HINT: EURange — подсказка (предзаполнение + PERCENT-режим),
-                // но НЕ включает технологические аварии: active=false, мастер=false.
+                // D-EU-HINT: EURange — подсказка, но НЕ включает технологические аварии.
                 if (meta.hasEURange() && isNumeric(dt)) {
                     TagAttributesConfig cfg = new TagAttributesConfig(
                             meta.highEU(), Boolean.FALSE,
@@ -430,36 +466,42 @@ public class AutoImportDialog extends Dialog {
                             .withEuRange(meta.highEU(), meta.lowEU());
                     t.setAttributes(cfg.toJson());
                 }
-                allTags.add(t);
+                toSave.add(t);
+                byItem.put(key, t);   // защита от дублей внутри самой выборки
+                created++;
             }
-            log.info("AutoImport '{}': описаний применено {}/{}",
-                    connection.getName(), descApplied, allTags.size());
-            int created = 0;
+
+            log.info("AutoImport '{}': создано={}, обновлено={}, уже было={}, описаний применено={}",
+                    connection.getName(), created, updated, skipped, descApplied);
+
             List<String> errors = new ArrayList<>();
+            if (toSave.isEmpty()) {
+                return new ImportOutcome(0, 0, skipped, errors);
+            }
             if (atomic) {
-                tagService.saveAll(allTags);
-                created = allTags.size();
+                tagService.saveAll(toSave);
             } else {
-                for (int i = 0; i < allTags.size(); i += BATCH) {
+                int done = 0;
+                for (int i = 0; i < toSave.size(); i += BATCH) {
                     if (cancelled.get()) {
-                        errors.add("Отменено (закоммичено батчей: " + created + ")");
+                        errors.add("Отменено (закоммичено: " + done + ")");
                         break;
                     }
-                    List<Tag> batch = allTags.subList(i, Math.min(i + BATCH, allTags.size()));
+                    List<Tag> batch = toSave.subList(i, Math.min(i + BATCH, toSave.size()));
                     try {
                         tagService.saveAll(batch);
-                        created += batch.size();
+                        done += batch.size();
                     } catch (Exception e) {
                         errors.add("Батч " + (i / BATCH + 1) + ": " + e.getMessage());
                     }
-                    int done = Math.min(i + BATCH, allTags.size());
+                    int finalDone = done;
                     getUI().ifPresent(ui -> ui.access(() -> {
-                        progressBar.setValue((double) done / allTags.size());
-                        progressLabel.setText("Импорт " + done + "/" + allTags.size());
+                        progressBar.setValue((double) finalDone / toSave.size());
+                        progressLabel.setText("Импорт " + finalDone + "/" + toSave.size());
                     }));
                 }
             }
-            return Map.entry(created, errors);
+            return new ImportOutcome(created, updated, skipped, errors);
         }).whenComplete((res, ex) ->
                 getUI().ifPresent(ui -> ui.access(() -> {
                     progressBar.setVisible(false);
@@ -472,10 +514,15 @@ public class AutoImportDialog extends Dialog {
                         Notify.show("Ошибка импорта: " + ex.getMessage());
                         return;
                     }
-                    if (res.getKey() < 0) return;
-                    Notify.show("Импортировано: " + res.getKey() +
-                            (res.getValue().isEmpty() ? "" : ", ошибок: " + res.getValue().size()));
-                    res.getValue().stream().limit(3).forEach(Notify::show);
+                    if (res.created() < 0) return;
+                    StringBuilder msg = new StringBuilder("Создано: ").append(res.created())
+                            .append(", обновлено: ").append(res.updated())
+                            .append(", уже было: ").append(res.skipped());
+                    if (!res.errors().isEmpty()) {
+                        msg.append(", ошибок: ").append(res.errors().size());
+                    }
+                    Notify.show(msg.toString());
+                    res.errors().stream().limit(3).forEach(Notify::show);
                     if (!cancelled.get()) {
                         onDone.run();
                         close();
