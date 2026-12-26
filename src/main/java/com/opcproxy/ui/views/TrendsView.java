@@ -1,12 +1,14 @@
 package com.opcproxy.ui.views;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.opcproxy.csv.CsvCell;
 import com.opcproxy.history.HistoryQueryService;
 import com.opcproxy.history.HistoryQueryService.FlaggedSample;
 import com.opcproxy.history.HistoryQueryService.Processed;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
 import com.opcproxy.persistence.repository.TagRepository;
+import com.opcproxy.tags.TagAttributesConfig;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.TagValueFormatter;
 import com.vaadin.flow.component.AttachEvent;
@@ -61,12 +63,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import com.opcproxy.alarm.AlarmEventService;
+
 /**
  * Тренды — многоперьевой просмотр архива tag_history.
  *
  * <p>Панель перьев: цвет, ось, стиль, видимость, статистика. Общая ось времени,
  * шкалы Авто/Общая/Две оси/Нормализация, курсор кликом и слайдером со значениями
  * всех перьев, живая легенда, именованные виды, экспорт SVG/CSV, live-хвост.
+ *
+ * <p>Режимы данных: Raw (первые N точек), Агрегаты (один агрегат на интервал),
+ * Пики (M4: first/last/min/max на пиксельный столбец по всему периоду).
  */
 @PageTitle("Тренды")
 @Route(value = "trends", layout = MainLayout.class)
@@ -141,10 +147,12 @@ public class TrendsView extends VerticalLayout {
      */
     private record Axis(double lo, double hi, int dec, List<Double> ticks, boolean bool) {
         Axis(double lo, double hi, int dec, List<Double> ticks) {
-            this(lo, hi, dec, ticks, false); }
+            this(lo, hi, dec, ticks, false);
+        }
     }
 
-    private record Alarm(String label, double value, boolean high) {
+    /** Уставка: имя уровня, значение и цвет уровня (из TagAttributesConfig). */
+    private record Alarm(String label, double value, String color) {
     }
 
     /**
@@ -225,6 +233,9 @@ public class TrendsView extends VerticalLayout {
     private double cursor = 1.0;
     private boolean loading;
     private boolean aggregateMode;
+    /** Режим «Пики (MinMax)»: статистика avg/duty считается по прореженной выборке. */
+    private boolean minMaxMode;
+
     private String rangeLabel = "";
     private String svg = "";
     private ScheduledExecutorService tail;
@@ -308,7 +319,7 @@ public class TrendsView extends VerticalLayout {
         periodBox.setValue(Preset.ALL);
         FlexLayout f = new FlexLayout(periodBox, modeBox, aggBox, intervalField, maxField,
                 sep(), scaleBox, styleBox, widthField, themeBox,
-                sep(), gridCb, fillCb, alarmCb, simCb, qualityCb, legendCb,
+                sep(), gridCb, fillCb, alarmCb, simCb, qualityCb, legendCb, eventsCb,
                 sep(), tailCb, tailSec,
                 sep(), new Button("Сброс вида", VaadinIcon.ERASER.create(), e -> resetView()),
                 new Button("Случайный набор", VaadinIcon.RANDOM.create(), e -> randomize()),
@@ -471,12 +482,20 @@ public class TrendsView extends VerticalLayout {
         periodBox.setWidth("150px");
         periodBox.addValueChangeListener(e -> reload());
 
-        modeBox.setItems("Raw", "Агрегаты");
+        modeBox.setItems("Raw", "Агрегаты", "Пики (MinMax)");
         modeBox.setValue("Raw");
-        modeBox.setWidth("130px");
+        modeBox.setWidth("170px");
+        modeBox.setTooltipText("Raw — первые N точек от начала периода; "
+                + "Агрегаты — один агрегат на интервал; "
+                + "Пики — min/max на пиксельный столбец по ВСЕМУ периоду "
+                + "(BOOLEAN/STRING/DATETIME остаются в Raw)");
         modeBox.addValueChangeListener(e -> {
-            boolean a = "Агрегаты".equals(e.getValue());
-            aggBox.setVisible(a); intervalField.setVisible(a); maxField.setVisible(!a);
+            String v = e.getValue();
+            boolean a = "Агрегаты".equals(v);
+            boolean mm = "Пики (MinMax)".equals(v);
+            aggBox.setVisible(a);
+            intervalField.setVisible(a);
+            maxField.setVisible(!a && !mm);
             reload();
         });
 
@@ -502,8 +521,12 @@ public class TrendsView extends VerticalLayout {
         styleBox.setItems("Линия", "Ступени", "Точки");
         styleBox.setValue("Линия");
         styleBox.setWidth("120px");
-        styleBox.addValueChangeListener(e -> { pens.forEach(p -> p.style = styleBox.getValue()); refreshPens(); render(); });
-
+        styleBox.addValueChangeListener(e -> {
+            String v = styleBox.getValue();
+            pens.forEach(p -> p.style = p.type == DataType.BOOLEAN && "Линия".equals(v) ? "Ступени" : v);
+            refreshPens();
+            render();
+        });
 
         widthField.setMin(1); widthField.setMax(6); widthField.setValue(2); widthField.setStep(1);
         widthField.setWidth("110px");
@@ -518,11 +541,9 @@ public class TrendsView extends VerticalLayout {
         simCb.setValue(true); qualityCb.setValue(true); legendCb.setValue(true);
         eventsCb.setValue(true);
         eventsCb.setTooltipText("Вертикальные маркеры срабатываний аларма из журнала");
-        eventsCb.addValueChangeListener(e -> render());
         for (Checkbox c : List.of(gridCb, fillCb, alarmCb, simCb, qualityCb, eventsCb, legendCb)) {
             c.addValueChangeListener(e -> render());
         }
-
 
         tailCb.setValue(false);
         tailCb.setTooltipText("Автообновление относительного периода");
@@ -545,6 +566,7 @@ public class TrendsView extends VerticalLayout {
         cursor = 1.0; cursorRange.setProperty("value", "1000");
         refreshPens(); render();
     }
+
     private void randomize() {
         if (historized.isEmpty()) { Notification.show("Нет историзируемых тегов"); return; }
         pens.clear();
@@ -569,6 +591,7 @@ public class TrendsView extends VerticalLayout {
         if (t.getDataType() == DataType.BOOLEAN) p.style = "Ступени";
         pens.add(p);
     }
+
     private void refreshPens() {
         penList.removeAll();
         penCount.setText("Перья · " + pens.size() + " / 8");
@@ -592,7 +615,12 @@ public class TrendsView extends VerticalLayout {
         color.setRenderer(new ComponentRenderer<>(h -> dot(h, 14)));
         color.setPrefixComponent(dot(p.color, 12));
         color.addValueChangeListener(e -> {
-            if (e.getValue() != null) { p.color = e.getValue(); color.setPrefixComponent(dot(p.color, 12)); refreshPens(); render(); }
+            if (e.getValue() != null) {
+                p.color = e.getValue();
+                color.setPrefixComponent(dot(p.color, 12));
+                refreshPens();
+                render();
+            }
         });
 
         Span name = new Span(p.name);
@@ -651,21 +679,23 @@ public class TrendsView extends VerticalLayout {
         return card;
     }
 
-    private static String statsText(Pen p) {
+    private String statsText(Pen p) {
         if (p.pts.isEmpty()) return "нет данных в окне";
         StringBuilder b = new StringBuilder();
         b.append(p.pts.size()).append(" тчк · Good ").append(p.good * 100 / p.pts.size()).append('%');
+        // В режиме «Пики» min/max точны (взяты из БД), а avg/duty посчитаны
+        // по прореженной выборке — помечаем, чтобы не выдавать за факт.
+        boolean approx = minMaxMode && prunable(p.type);
         if (p.type == DataType.BOOLEAN && !Double.isNaN(p.dutyTrue)) {
-            // fmt(avg, BOOLEAN) давал «avg TRUE» для 0.48 — бессмыслица.
-            // Эталон HistoryChartDialog: доля времени + переключения.
             b.append(" · TRUE ").append(String.format(Locale.ROOT, "%.1f", p.dutyTrue * 100))
                     .append("% времени · переключений ").append(p.transitions);
         } else if (!Double.isNaN(p.min)) {
             b.append(" · min ").append(fmt(p.min, p.type))
                     .append(" · max ").append(fmt(p.max, p.type))
-                    .append(" · avg ").append(fmt(p.avg, p.type));
+                    .append(approx ? " · avg ≈ " : " · avg ").append(fmt(p.avg, p.type));
         }
         if (p.sim > 0) b.append(" · SIM ").append(p.sim);
+        if (approx) b.append(" · по пикам");
         return b.toString();
     }
 
@@ -680,6 +710,17 @@ public class TrendsView extends VerticalLayout {
     // Загрузка
     // ------------------------------------------------------------------
 
+    /** Подпись режима для статус-строки и шапки экспорта. */
+    private String modeLabel() {
+        if (minMaxMode) return "Пики (MinMax)";
+        if (aggregateMode) {
+            int sec = intervalField.getValue() == null ? 60 : intervalField.getValue();
+            String agg = aggBox.getValue() == null ? "Average" : aggBox.getValue();
+            return agg + " / " + sec + " с";
+        }
+        return "Raw";
+    }
+
     private void reload() {
         if (loading) return;
         List<Pen> active = pens.stream().filter(p -> p.visible).toList();
@@ -689,7 +730,9 @@ public class TrendsView extends VerticalLayout {
         Instant start = end.minus(pr.span);
         final Instant fStart = start;
         final Instant fEnd = end;
-        boolean agg = "Агрегаты".equals(modeBox.getValue());
+        String mode = modeBox.getValue() == null ? "Raw" : modeBox.getValue();
+        boolean agg = "Агрегаты".equals(mode);
+        boolean mm = "Пики (MinMax)".equals(mode);
         String aggName = aggBox.getValue() == null ? "Average" : aggBox.getValue();
         int iv = (intervalField.getValue() == null ? 60 : intervalField.getValue()) * 1000;
         int max = Math.max(100, Math.min(MAX_POINTS, maxField.getValue() == null ? 3000 : maxField.getValue()));
@@ -702,8 +745,13 @@ public class TrendsView extends VerticalLayout {
             String err = null;
             try {
                 for (Pen p : active) {
-                    data.put(p.tagId, agg ? processed(p.tagId, start, end, iv, aggName)
-                            : raw(p.tagId, start, end, max));
+                    if (mm && prunable(p.type)) {
+                        data.put(p.tagId, minMax(p.tagId, start, end));
+                    } else if (agg) {
+                        data.put(p.tagId, processed(p.tagId, start, end, iv, aggName));
+                    } else {
+                        data.put(p.tagId, raw(p.tagId, start, end, max));
+                    }
                 }
             } catch (Exception ex) {
                 err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
@@ -712,6 +760,7 @@ public class TrendsView extends VerticalLayout {
             ui.access(() -> {
                 loading = false;
                 aggregateMode = agg;
+                minMaxMode = mm;
                 rangeLabel = label;
                 for (Pen p : pens) {
                     List<Pt> pts = data.getOrDefault(p.tagId, List.of());
@@ -728,8 +777,7 @@ public class TrendsView extends VerticalLayout {
                     computeStats(p);
                 }
                 statusLine.setText(fErr != null ? "Ошибка: " + fErr
-                        : label + " · " + (agg ? aggName + " / " + (iv / 1000) + " с" : "Raw")
-                        + " · перьев: " + active.size());
+                        : label + " · " + modeLabel() + " · перьев: " + active.size());
                 refreshPens();
                 eventMarks = alarmEvents.forTags(
                         pens.stream().map(p -> p.tagId).toList(), fStart, fEnd, 500);
@@ -747,26 +795,73 @@ public class TrendsView extends VerticalLayout {
         return out;
     }
 
+    /**
+     * Агрегаты и M4.
+     *
+     * <p>SIM-флаг определяется по БAKЕTU, вычисленному из метки времени, а не по
+     * счётчику строк: у M4 число точек на бакет переменное (first/last/min/max),
+     * и индекс строки не совпадает с индексом бакета. Для обычных агрегатов
+     * (ts = start + i*iv) формула даёт тот же i — поведение не меняется.
+     */
     private List<Pt> processed(long id, Instant s, Instant e, int iv, String agg) {
         Processed pr = history.processed(id, s, e, iv, agg);
         if (pr.errorStatus() != null) {
             throw new IllegalStateException("агрегация отклонена (0x" + Long.toHexString(pr.errorStatus()) + ")");
         }
         Set<Integer> simB = history.simulatedBuckets(id, s, e, iv);
+        long base = s.toEpochMilli();
+        long step = Math.max(1L, iv);
         List<Pt> out = new ArrayList<>();
-        int i = 0;
         for (DataValue v : pr.values()) {
             DateTime dt = v.getSourceTime() != null ? v.getSourceTime() : v.getServerTime();
             Instant ts = dt == null ? Instant.now() : Instant.ofEpochMilli(dt.getJavaTime());
             Object r = v.getValue() == null ? null : v.getValue().getValue();
-            Double n = null; String t = null;
+            Double n = null;
+            String t = null;
             if (r instanceof Number nn) n = nn.doubleValue();
             else if (r instanceof Boolean b) n = b ? 1.0 : 0.0;
+                // D-DT: HistoryQueryService.cast для DATETIME возвращает Milo DateTime
+            else if (r instanceof DateTime d) n = d.isNull() ? null : (double) d.getJavaTime();
             else if (r != null) t = String.valueOf(r);
-            out.add(new Pt(ts, n, t, status(v.getStatusCode()), simB.contains(i)));
-            i++;
+            int bucket = (int) Math.max(0L, (ts.toEpochMilli() - base) / step);
+            out.add(new Pt(ts, n, t, status(v.getStatusCode()), simB.contains(bucket)));
         }
         return out;
+    }
+
+    /** Ширина области построения в пикселях — бюджет бакетов режима «Пики». */
+    private static int plotWidth() {
+        return W - ML - MR;
+    }
+
+    /**
+     * Прореживание допустимо только для непрерывных числовых сигналов.
+     * BOOLEAN — ступени: потерянная точка = потерянный фронт переключения.
+     * STRING/DATETIME — min/max по ним не имеет смысла.
+     */
+    private static boolean prunable(DataType t) {
+        return t != null && t != DataType.BOOLEAN
+                && t != DataType.STRING && t != DataType.DATETIME;
+    }
+
+    /**
+     * Режим «Пики»: M4 (first/last/min/max) на пиксельный столбец.
+     *
+     * <p>Бакетов = ширина/2 (M4 даёт до 4 точек на бакет → бюджет ≈ 2×ширина).
+     * Период покрывается ЦЕЛИКОМ — в отличие от Raw, который берёт первые N
+     * точек от начала. Точки приходят упорядоченными по (bucket, ts) с реальными
+     * метками времени: линия точна (first/last), пики сохранены (min/max).
+     *
+     * <p>Интервал выравнивается вверх до целых секунд — путь агрегации в UI
+     * всегда получает кратное 1000 мс; округление вверх сохраняет бюджет.
+     */
+    private List<Pt> minMax(long id, Instant s, Instant e) {
+        long spanMs = Math.max(1L, Duration.between(s, e).toMillis());
+        int buckets = Math.max(1, Math.min(plotWidth() / 2, MAX_POINTS / 4));
+        long rawMs = Math.max(1L, spanMs / buckets);
+        long aligned = ((rawMs + 999L) / 1000L) * 1000L;
+        int iv = (int) Math.max(1000L, Math.min(aligned, Integer.MAX_VALUE));
+        return processed(id, s, e, iv, "M4");
     }
 
     private static void computeStats(Pen p) {
@@ -778,8 +873,8 @@ public class TrendsView extends VerticalLayout {
         p.good = p.pts.stream().filter(x -> x.quality() != null && x.quality().startsWith("Good")).count();
         p.sim = p.pts.stream().filter(Pt::sim).count();
 
-        // D-43: перенос из HistoryChartDialog.rebuildStats — значение семпла
-        // действует до следующего; последний интервал нулевой (to == ts).
+        // D-43: значение семпла действует до следующего; последний интервал
+        // нулевой (to == ts) — иначе доля TRUE завышается на один период.
         p.dutyTrue = Double.NaN;
         p.transitions = 0;
         if (p.type == DataType.BOOLEAN && v.size() >= 2) {
@@ -932,11 +1027,14 @@ public class TrendsView extends VerticalLayout {
             }
             if (Boolean.TRUE.equals(alarmCb.getValue())) {
                 for (Alarm a : alarms(p)) {
+                    // Булева ось: уставки 0/1 совпадают с FALSE/TRUE — линии
+                    // поверх подписей не рисуем (как в HistoryChartDialog).
+                    if (ax.bool() && (a.value() == 0 || a.value() == 1)) continue;
                     double mv = map(p, a.value(), ax, norm);
                     if (mv < ax.lo() || mv > ax.hi()) continue;
                     int y = py(mv, ax, ph);
                     s.append("<line x1='").append(ML).append("' y1='").append(y).append("' x2='")
-                            .append(ML + pw).append("' y2='").append(y).append("' stroke='").append(p.color)
+                            .append(ML + pw).append("' y2='").append(y).append("' stroke='").append(a.color())
                             .append("' stroke-width='1.2' stroke-dasharray='7 5' opacity='.85'/>");
                     String lb = p.name + " " + a.label() + " " + fmt(a.value(), p.type);
                     int w = 6 * lb.length() + 10;
@@ -944,7 +1042,7 @@ public class TrendsView extends VerticalLayout {
                             .append("' width='").append(w).append("' height='13' rx='3' fill='").append(bg)
                             .append("' fill-opacity='.85'/>")
                             .append("<text x='").append(ML + pw - 4).append("' y='").append(Math.max(MT + 10, y - 3))
-                            .append("' font-size='10' font-family='sans-serif' fill='").append(p.color)
+                            .append("' font-size='10' font-family='sans-serif' fill='").append(a.color())
                             .append("' text-anchor='end'>").append(esc(lb)).append("</text>");
                 }
             }
@@ -1033,7 +1131,7 @@ public class TrendsView extends VerticalLayout {
 
     private Axis axisOf(List<Pen> group) {
         // D-43: как в HistoryChartDialog.renderSvg — для BOOLEAN ось строго 0..1,
-        // тики 0/1, подписи FALSE/TRUE. Уставки в(vals) не подмешиваем:
+        // тики 0/1, подписи FALSE/TRUE. Уставки в vals не подмешиваем:
         // диапазон фиксирован, линии уставок draw() нарисует сам, если попадут в 0..1.
         boolean allBool = !group.isEmpty()
                 && group.stream().allMatch(p -> p.type == DataType.BOOLEAN);
@@ -1055,7 +1153,10 @@ public class TrendsView extends VerticalLayout {
     private static Axis nice(List<Double> vals, boolean integral) {
         double lo = vals.stream().mapToDouble(Double::doubleValue).min().orElse(0);
         double hi = vals.stream().mapToDouble(Double::doubleValue).max().orElse(1);
-        if (hi - lo < 1e-12) { if (integral) { lo -= 1; hi += 1; } else { double d = Math.max(1e-6, Math.abs(hi) * .05); lo -= d; hi += d; } }
+        if (hi - lo < 1e-12) {
+            if (integral) { lo -= 1; hi += 1; }
+            else { double d = Math.max(1e-6, Math.abs(hi) * .05); lo -= d; hi += d; }
+        }
         double step = step((hi - lo) / 4.0, integral);
         double a = Math.floor(lo / step) * step, b = Math.ceil(hi / step) * step;
         int guard = 0;
@@ -1063,12 +1164,28 @@ public class TrendsView extends VerticalLayout {
             step = step(step * 2, integral);
             a = Math.floor(lo / step) * step; b = Math.ceil(hi / step) * step;
         }
+
+        // Предохранители цикла тиков: раньше for (v = a; v <= b; v += step)
+        // не был ограничен. При step меньше ULP значения a приращение v += step
+        // не меняет v — бесконечный цикл с ростом ArrayList<Double>.
+        // Тики нужны для отображения: больше 64 бессмысленно.
         List<Double> t = new ArrayList<>();
-        for (double v = a; v <= b + step * 1e-6; v += step) t.add(Math.abs(v) < step * 1e-6 ? 0 : Math.round(v / step) * step);
+        double v = a;
+        int tickGuard = 0;
+        while (v <= b + step * 1e-6 && tickGuard++ < 64) {
+            t.add(Math.abs(v) < step * 1e-6 ? 0 : Math.round(v / step) * step);
+            double next = v + step;
+            if (next <= v) {
+                break;   // шаг не представим в double при таком v — дальше не продвинемся
+            }
+            v = next;
+        }
+        if (t.isEmpty()) {
+            t.add(a);
+        }
         int dec = integral ? 0 : Math.max(0, (int) Math.ceil(-Math.log10(step) - 1e-9));
         return new Axis(a, b, dec, t);
     }
-
     private static double step(double raw, boolean integral) {
         if (raw <= 0 || !Double.isFinite(raw)) return 1;
         double base = Math.pow(10, Math.floor(Math.log10(raw)));
@@ -1085,7 +1202,9 @@ public class TrendsView extends VerticalLayout {
                 : String.format(Locale.ROOT, "%." + ax.dec() + "f", v);
     }
 
-    private static int px(long t, long t0, long t1, int pw) { return ML + (int) ((t - t0) * (long) pw / Math.max(1, t1 - t0)); }
+    private static int px(long t, long t0, long t1, int pw) {
+        return ML + (int) ((t - t0) * (long) pw / Math.max(1, t1 - t0));
+    }
 
     private static int py(double v, Axis ax, int ph) {
         double r = (v - ax.lo()) / Math.max(1e-12, ax.hi() - ax.lo());
@@ -1145,9 +1264,8 @@ public class TrendsView extends VerticalLayout {
 
     private void buildReadout(List<Pen> vis) {
         readout.removeAll();
-        List<Pen> all = vis;
-        long t0 = all.stream().mapToLong(p -> p.pts.get(0).ts().toEpochMilli()).min().orElse(0);
-        long t1 = all.stream().mapToLong(p -> p.pts.get(p.pts.size() - 1).ts().toEpochMilli()).max().orElse(1);
+        long t0 = vis.stream().mapToLong(p -> p.pts.get(0).ts().toEpochMilli()).min().orElse(0);
+        long t1 = vis.stream().mapToLong(p -> p.pts.get(p.pts.size() - 1).ts().toEpochMilli()).max().orElse(1);
         long ct = t0 + (long) ((t1 - t0) * cursor);
 
         Span head = new Span("Значения на курсоре · " + TS.format(Instant.ofEpochMilli(ct)));
@@ -1156,7 +1274,7 @@ public class TrendsView extends VerticalLayout {
         FlexLayout rows = new FlexLayout();
         rows.setFlexWrap(FlexLayout.FlexWrap.WRAP);
         rows.getStyle().set("gap", "10px").set("width", "100%");
-        for (Pen p : all) {
+        for (Pen p : vis) {
             Pt q = at(p, ct);
             Span dot = dot(p.color, 10);
             Span n = new Span(p.name);
@@ -1191,41 +1309,23 @@ public class TrendsView extends VerticalLayout {
     // Уставки
     // ------------------------------------------------------------------
 
+    /**
+     * Уставки пера из TagAttributesConfig — единой точки правды:
+     * per-level tuning.color + схема HH/H/LL/L. Плоские highColor/lowColor
+     * больше не читаются (TagDialog пишет их как null).
+     */
     private List<Alarm> alarms(Pen p) {
-        if (p.attrs == null || p.attrs.isBlank()) return List.of();
-        Map<String, Object> m;
-        try {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> r = JSON.readValue(p.attrs, Map.class);
-            m = r == null ? Map.of() : r;
-        } catch (Exception e) { return List.of(); }
-        if (Boolean.FALSE.equals(bool(m.get("alarmEnabled")))) return List.of();
-        Double k = dbl(m.get("scaleFactor"));
-        double f = Boolean.FALSE.equals(bool(m.get("alarmOnScaledValue"))) && k != null && k != 0 ? k : 1.0;
+        TagAttributesConfig cfg = TagAttributesConfig.parse(p.attrs);
+        if (!cfg.effectiveAlarmEnabled()) return List.of();
+        double k = cfg.scaleFactor() != null ? cfg.scaleFactor() : 1.0;
+        double f = cfg.effectiveAlarmOnScaledValue() || k == 0 ? 1.0 : k;
         List<Alarm> out = new ArrayList<>();
-        add(out, m, "highHighPreset", "highHighActive", "HH", true, f);
-        add(out, m, "highPreset", "highActive", "HIGH", true, f);
-        add(out, m, "lowPreset", "lowActive", "LOW", false, f);
-        add(out, m, "lowLowPreset", "lowLowActive", "LL", false, f);
+        for (String level : cfg.enabledLevels()) {
+            Double preset = cfg.presetOf(level);
+            if (preset == null) continue;
+            out.add(new Alarm(level, preset * f, cfg.effectiveLevelColor(level)));
+        }
         return out;
-    }
-
-    private static void add(List<Alarm> o, Map<String, Object> m, String pk, String ak,
-                            String label, boolean high, double f) {
-        Double v = dbl(m.get(pk));
-        if (v != null && Boolean.TRUE.equals(bool(m.get(ak)))) o.add(new Alarm(label, v * f, high));
-    }
-
-    private static Double dbl(Object o) {
-        if (o instanceof Number n) return n.doubleValue();
-        if (o instanceof String s) { try { return Double.parseDouble(s.trim()); } catch (Exception ignore) { } }
-        return null;
-    }
-
-    private static Boolean bool(Object o) {
-        if (o instanceof Boolean b) return b;
-        if (o instanceof String s) return Boolean.parseBoolean(s.trim());
-        return null;
     }
 
     // ------------------------------------------------------------------
@@ -1236,7 +1336,7 @@ public class TrendsView extends VerticalLayout {
         s.append("<text x='18' y='26' font-size='16' font-family='sans-serif' font-weight='700' fill='").append(title)
                 .append("'>Тренды · ").append(vis.size()).append(" перьев</text>");
         s.append("<text x='18' y='46' font-size='11' font-family='sans-serif' fill='").append(txt).append("'>")
-                .append(esc(rangeLabel)).append(" · ").append(aggregateMode ? "Агрегаты" : "Raw")
+                .append(esc(rangeLabel)).append(" · ").append(esc(modeLabel()))
                 .append(" · шкала: ").append(esc(resolveScale(vis))).append("</text>");
         s.append("<text x='").append(W - 18).append("' y='26' font-size='11' font-family='sans-serif' fill='")
                 .append(txt).append("' text-anchor='end'>Сформировано: ")
@@ -1247,6 +1347,7 @@ public class TrendsView extends VerticalLayout {
 
     private List<String> legendRows(List<Pen> vis) {
         List<String> r = new ArrayList<>();
+        boolean approx = minMaxMode;
         for (Pen p : vis) {
             StringBuilder b = new StringBuilder(p.name).append("  [").append(p.type).append("]");
             if (p.type == DataType.BOOLEAN && !Double.isNaN(p.dutyTrue)) {
@@ -1255,7 +1356,8 @@ public class TrendsView extends VerticalLayout {
             } else if (!Double.isNaN(p.min)) {
                 b.append("  min ").append(fmt(p.min, p.type))
                         .append("  max ").append(fmt(p.max, p.type))
-                        .append("  avg ").append(fmt(p.avg, p.type));
+                        .append(approx && prunable(p.type) ? "  avg≈ " : "  avg ")
+                        .append(fmt(p.avg, p.type));
             }
             for (Alarm a : alarms(p)) b.append("  · ").append(a.label()).append("=").append(fmt(a.value(), p.type));
             r.add(p.color + "|" + b);
@@ -1289,28 +1391,63 @@ public class TrendsView extends VerticalLayout {
     private void exportCsv() {
         List<Pen> vis = pens.stream().filter(p -> p.visible && !p.pts.isEmpty()).toList();
         if (vis.isEmpty()) { Notification.show("Нет данных для экспорта"); return; }
+
+        // Общая шкала времени. Лимит проверяется на каждом добавлении:
+        // прежний break выходил только из внутреннего цикла, и лимит превышался.
         TreeSet<Long> timeline = new TreeSet<>();
-        for (Pen p : vis) for (Pt q : p.pts) { timeline.add(q.ts().toEpochMilli()); if (timeline.size() > 20000) break; }
-        StringBuilder b = new StringBuilder("ts");
-        for (Pen p : vis) b.append(';').append(p.name);
+        outer:
+        for (Pen p : vis) {
+            for (Pt q : p.pts) {
+                timeline.add(q.ts().toEpochMilli());
+                if (timeline.size() >= 20_000) {
+                    break outer;
+                }
+            }
+        }
+
+        StringBuilder b = new StringBuilder("\uFEFF");   // BOM — кириллица в Excel
+        b.append("ts");
+        for (Pen p : vis) {
+            b.append(';').append(CsvCell.escape(p.name));
+        }
         b.append('\n');
         for (Long t : timeline) {
             b.append(Instant.ofEpochMilli(t));
             for (Pen p : vis) {
                 Pt q = at(p, t);
-                b.append(';').append(q == null ? "" : q.num() != null ? String.valueOf(q.num()) : nz(q.text()));
+                String cell = q == null ? ""
+                        : q.num() != null ? String.valueOf(q.num()) : nz(q.text());
+                b.append(';').append(CsvCell.escape(cell));
             }
             b.append('\n');
         }
         String name = "trends-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")) + ".csv";
-        download("data:text/csv;base64," + Base64.getEncoder()
-                .encodeToString(b.toString().getBytes(StandardCharsets.UTF_8)), name);
+        downloadBlob(b.toString().getBytes(StandardCharsets.UTF_8), name, "text/csv;charset=utf-8");
     }
 
     private void download(String href, String name) {
         UI.getCurrent().getPage().executeJs(
                 "const a=document.createElement('a');a.href=$0;a.download=$1;"
                         + "document.body.appendChild(a);a.click();a.remove();", href, name);
+    }
+
+    /**
+     * Выгрузка файлом через Blob, а не data-URI: у data-URI есть предел длины,
+     * и большой парк тегов в него не помещается. SVG остаётся на data-URI —
+     * он короткий и этот путь уже проверен.
+     */
+    private void downloadBlob(byte[] bytes, String name, String mime) {
+        String base64 = Base64.getEncoder().encodeToString(bytes);
+        UI.getCurrent().getPage().executeJs(
+                "const bin = atob($0);"
+                        + "const buf = new Uint8Array(bin.length);"
+                        + "for (let i = 0; i < bin.length; i++) { buf[i] = bin.charCodeAt(i); }"
+                        + "const url = URL.createObjectURL(new Blob([buf], { type: $2 }));"
+                        + "const a = document.createElement('a');"
+                        + "a.href = url; a.download = $1; a.style.display = 'none';"
+                        + "document.body.appendChild(a); a.click();"
+                        + "setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);",
+                base64, name, mime);
     }
 
     // ------------------------------------------------------------------

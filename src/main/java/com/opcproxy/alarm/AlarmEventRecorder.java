@@ -1,9 +1,9 @@
 package com.opcproxy.alarm;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.opcproxy.core.Variant;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.repository.TagRepository;
+import com.opcproxy.tags.TagAttributesConfig;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.tags.chain.item.LevelAlarmChainItem;
 import lombok.RequiredArgsConstructor;
@@ -24,15 +24,16 @@ import java.util.concurrent.ConcurrentHashMap;
  * ловит false→true и true→false и пишет события в alarm_event. Цвет и уставка
  * фиксируются на момент события — журнал остаётся достоверным при последующей
  * правке конфигурации тега.
+ *
+ * <p>Конфигурация читается через {@link TagAttributesConfig}: per-level цвета
+ * (tuning.color) и схема HH/H/LL/L. Прежний разбор плоских highColor/lowColor
+ * давал один цвет на пару уровней и игнорировал выбранный в диалоге цвет,
+ * а TagDialog пишет эти ключи как null.
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class AlarmEventRecorder {
-
-    private static final ObjectMapper JSON = new ObjectMapper();
-    private static final String DEFAULT_HIGH = "#e53935";
-    private static final String DEFAULT_LOW = "#1e88e5";
 
     private final TagRepository tags;
     private final TagRegistry registry;
@@ -78,6 +79,11 @@ public class AlarmEventRecorder {
         }
     }
 
+    /**
+     * Пересборка наблюдаемых уровней. Наблюдаем ВСЕ включённые уровни
+     * (enabledLevels без подавления): подавление старшим меняет атрибут на
+     * false, и этот переход тоже должен попасть в журнал (▽ HIGH при ▲ HH).
+     */
     private void refreshWatches() {
         long now = System.currentTimeMillis();
         if (now - watchesAt < props.getTagRefreshMs()) return;
@@ -85,33 +91,37 @@ public class AlarmEventRecorder {
         try {
             List<Watch> out = new ArrayList<>();
             for (Tag t : tags.findAll()) {
-                if (t.getId() == null || t.getAttributes() == null || t.getAttributes().isBlank()) continue;
-                Map<String, Object> m = parse(t.getAttributes());
-                if (m.isEmpty() || Boolean.FALSE.equals(bool(m.get("alarmEnabled")))) continue;
+                if (t.getId() == null) continue;
+                TagAttributesConfig cfg = TagAttributesConfig.parse(t.getAttributes());
+                if (!cfg.effectiveAlarmEnabled()) continue;
 
-                Double k = dbl(m.get("scaleFactor"));
-                double f = Boolean.FALSE.equals(bool(m.get("alarmOnScaledValue"))) && k != null && k != 0 ? k : 1.0;
-                String hi = str(m.get("highColor"), DEFAULT_HIGH);
-                String lo = str(m.get("lowColor"), DEFAULT_LOW);
+                // Масштаб: уставки в EU, если alarmOnScaledValue не выключен явно
+                double k = cfg.scaleFactor() != null ? cfg.scaleFactor() : 1.0;
+                double f = cfg.effectiveAlarmOnScaledValue() || k == 0 ? 1.0 : k;
 
-                add(out, t, m, "highHighPreset", "highHighActive", "HH", LevelAlarmChainItem.HIGHHIGH_ALARM, hi, f);
-                add(out, t, m, "highPreset", "highActive", "HIGH", LevelAlarmChainItem.HIGH_ALARM, hi, f);
-                add(out, t, m, "lowPreset", "lowActive", "LOW", LevelAlarmChainItem.LOW_ALARM, lo, f);
-                add(out, t, m, "lowLowPreset", "lowLowActive", "LL", LevelAlarmChainItem.LOWLOW_ALARM, lo, f);
+                for (String level : cfg.enabledLevels()) {
+                    Double preset = cfg.presetOf(level);
+                    if (preset == null) continue;
+                    out.add(new Watch(t.getId(), t.getName(), level, alarmKey(level),
+                            preset * f, cfg.effectiveLevelColor(level)));
+                }
             }
             watches = out;
-            last.keySet().retainAll(out.stream().map(w -> w.tagId() + ":" + w.level()).toList());
+            last.keySet().retainAll(out.stream()
+                    .map(w -> w.tagId() + ":" + w.level()).toList());
         } catch (Exception e) {
             log.debug("alarm watches refresh: {}", e.getMessage());
         }
     }
 
-    private static void add(List<Watch> out, Tag t, Map<String, Object> m,
-                            String presetKey, String activeKey, String level, String attrKey,
-                            String color, double f) {
-        Double p = dbl(m.get(presetKey));
-        if (p == null || !Boolean.TRUE.equals(bool(m.get(activeKey)))) return;
-        out.add(new Watch(t.getId(), t.getName(), level, attrKey, p * f, color));
+    /** Ключ chain-атрибута уровня (совпадает с LevelAlarmChainItem). */
+    private static String alarmKey(String level) {
+        return switch (level) {
+            case TagAttributesConfig.LEVEL_HH -> LevelAlarmChainItem.HIGHHIGH_ALARM;
+            case TagAttributesConfig.LEVEL_H  -> LevelAlarmChainItem.HIGH_ALARM;
+            case TagAttributesConfig.LEVEL_LL -> LevelAlarmChainItem.LOWLOW_ALARM;
+            default -> LevelAlarmChainItem.LOW_ALARM;
+        };
     }
 
     @Scheduled(fixedDelay = 3_600_000, initialDelay = 180_000)
@@ -119,31 +129,5 @@ public class AlarmEventRecorder {
         if (!props.isEnabled()) return;
         int n = service.purge(props.getRetentionDays());
         if (n > 0) log.info("alarm journal: удалено {} событий старше {} дн.", n, props.getRetentionDays());
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> parse(String json) {
-        try {
-            Map<String, Object> m = JSON.readValue(json, Map.class);
-            return m == null ? Map.of() : m;
-        } catch (Exception e) {
-            return Map.of();
-        }
-    }
-
-    private static Double dbl(Object o) {
-        if (o instanceof Number n) return n.doubleValue();
-        if (o instanceof String s) { try { return Double.parseDouble(s.trim()); } catch (Exception ignore) { } }
-        return null;
-    }
-
-    private static Boolean bool(Object o) {
-        if (o instanceof Boolean b) return b;
-        if (o instanceof String s) return Boolean.parseBoolean(s.trim());
-        return null;
-    }
-
-    private static String str(Object o, String def) {
-        return o instanceof String s && s.matches("#[0-9a-fA-F]{6}") ? s : def;
     }
 }

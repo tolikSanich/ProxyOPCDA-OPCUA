@@ -100,10 +100,12 @@ public class AcceptanceView extends VerticalLayout {
         setSpacing(false);
         getStyle().set("background", "linear-gradient(180deg,#f7f9fc,#eef2f7)");
 
-        add(header(), toolbar(), body());
-        expand(body());
+        // D-44: body() добавляет колонки в общий grid — вызывать РОВНО один раз.
+        // Два вызова давали 12 колонок и expand() на несуществующем контейнере.
+        Component content = body();
+        add(header(), toolbar(), content);
+        expand(content);
     }
-
     // ------------------------------------------------------------------
 
     private Component header() {
@@ -232,6 +234,7 @@ public class AcceptanceView extends VerticalLayout {
 
         // ---------- Подключения ----------
         List<OpcDaConnection> conns = connections.findAll();
+
         add(out, "B-01", "Подключения", "Есть хотя бы одно включённое подключение", () -> {
             long en = conns.stream().filter(c -> Boolean.TRUE.equals(c.getEnabled())).count();
             return en > 0 ? new Result("всего " + conns.size() + ", включено " + en, Status.OK, "")
@@ -264,6 +267,7 @@ public class AcceptanceView extends VerticalLayout {
                     : new Result("legacy username: " + n, Status.WARN,
                     "Выполнить /credentials-migration, затем V3");
         });
+
         add(out, "B-04", "Подключения", "Каждое включённое подключение имеет привязку к учётке", () -> {
             Integer n = jdbc.queryForObject(
                     "SELECT count(*) FROM opc_da_connection c WHERE c.enabled = true "
@@ -274,8 +278,10 @@ public class AcceptanceView extends VerticalLayout {
                     : new Result("без привязки: " + n, Status.FAIL,
                     "Users OPC → учётка + привязка, либо /credentials-migration");
         });
+
         // ---------- Теги ----------
         List<Tag> all = tags.findAll();
+
         add(out, "C-01", "Теги", "Теги загружены", () -> new Result(
                 "всего " + all.size(), all.isEmpty() ? Status.FAIL : Status.OK,
                 all.isEmpty() ? "Импорт CSV / автоимпорт" : ""));
@@ -311,7 +317,6 @@ public class AcceptanceView extends VerticalLayout {
                 var tv = registry.getTagValue(t.getId()).orElse(null);
                 if (tv == null) { unknown++; continue; }
                 if (knownUnreadable) { excluded++; continue; }
-
                 String q = tv.getQuality() == null ? "" : tv.getQuality();
                 if (q.startsWith("Good") || q.startsWith("Uncertain")) { live++; continue; }
 
@@ -374,6 +379,25 @@ public class AcceptanceView extends VerticalLayout {
                             + "Bad_NotFound → неверный ItemID; Bad_Disabled → теги выключены");
         });
 
+        add(out, "C-06", "Теги", "Нет дублей (сервер, ItemID)", () -> {
+            Integer n = jdbc.queryForObject("""
+                    SELECT count(*) FROM (
+                      SELECT t.connection_id, t.source_item_id
+                      FROM tag t
+                      WHERE t.source_item_id IS NOT NULL AND t.connection_id IS NOT NULL
+                      GROUP BY t.connection_id, t.source_item_id
+                      HAVING count(*) > 1
+                    ) d
+                    """, Integer.class);
+            int groups = n == null ? 0 : n;
+            return groups == 0
+                    ? new Result("дублей нет", Status.OK, "")
+                    : new Result("групп-дублей: " + groups, Status.WARN,
+                    "Один ItemID сервера используется несколькими тегами. "
+                            + "Если это намеренный fan-out — норма; иначе удалите лишние "
+                            + "(«По серверам» → ПКМ → «Удалить тег»)");
+        });
+
         // ---------- Иерархия ----------
         add(out, "D-01", "Иерархия", "Есть узлы предприятия", () -> {
             Integer n = jdbc.queryForObject("SELECT count(*) FROM hierarchy_node", Integer.class);
@@ -386,6 +410,31 @@ public class AcceptanceView extends VerticalLayout {
                     "SELECT count(*) FROM tag WHERE hierarchy_node_id IS NULL", Integer.class);
             return n == null || n == 0 ? new Result("все привязаны", Status.OK, "")
                     : new Result("без узла: " + n, Status.WARN, "Иерархия → массовая привязка");
+        });
+
+        add(out, "D-03", "Иерархия", "Маршруты публикации согласованы (UA/MQTT)", () -> {
+            Map<String, Object> r = jdbc.queryForMap("""
+                    SELECT count(*) AS total,
+                           count(*) FILTER (WHERE COALESCE(c.publish_ua, true) = false) AS ua_off,
+                           count(*) FILTER (WHERE COALESCE(t.publish_mqtt, true) = false
+                                               OR COALESCE(c.publish_mqtt, true) = false) AS mqtt_off,
+                           count(*) FILTER (WHERE COALESCE(c.publish_ua, true) = false
+                                              AND (COALESCE(t.publish_mqtt, true) = false
+                                                OR COALESCE(c.publish_mqtt, true) = false)) AS nowhere
+                    FROM tag t LEFT JOIN opc_da_connection c ON c.id = t.connection_id
+                    """);
+            long total = num(r.get("total"));
+            long uaOff = num(r.get("ua_off"));
+            long mqttOff = num(r.get("mqtt_off"));
+            long nowhere = num(r.get("nowhere"));
+            String f = "тегов " + total + " · UA выкл " + uaOff
+                    + " · MQTT выкл " + mqttOff + " · нигде " + nowhere;
+            if (total == 0) return new Result(f, Status.WARN, "Теги не загружены");
+            return nowhere == 0
+                    ? new Result(f, Status.OK, "")
+                    : new Result(f, Status.WARN,
+                    "Теги не публикуются ни в UA, ни в MQTT. "
+                            + "Число должно совпадать с фильтром «Публикация → Нигде»");
         });
 
         // ---------- Алармы ----------
@@ -403,6 +452,19 @@ public class AcceptanceView extends VerticalLayout {
                     ? new Result("событий: " + n + ", неквит.: " + alarms.unackedCount()
                     + ", активных: " + alarms.activeNow(), Status.OK, "")
                     : new Result("событий 0", Status.WARN, "Дождаться пересечения уставки");
+        });
+
+        add(out, "E-03", "Алармы", "Четырёхуровневая модель HH/H/LL/L используется", () -> {
+            Integer n = jdbc.queryForObject(
+                    "SELECT count(*) FROM tag "
+                            + "WHERE attributes LIKE '%\"highHighActive\":true%' "
+                            + "   OR attributes LIKE '%\"lowLowActive\":true%'", Integer.class);
+            int k = n == null ? 0 : n;
+            return k > 0
+                    ? new Result("тегов с HH/LL: " + k, Status.OK, "")
+                    : new Result("HH/LL не включены ни у одного тега", Status.WARN,
+                    "Приоритет HH>H / LL>L нечем проверить — включите уровни "
+                            + "в карточке тега → «Алармы»");
         });
 
         // ---------- Архив ----------
@@ -423,6 +485,44 @@ public class AcceptanceView extends VerticalLayout {
                         ? new Result("sim есть — имитация различима на тренде", Status.OK, "")
                         : new Result("sim нет", Status.FAIL, "Применить миграцию с колонкой sim"));
 
+        add(out, "F-04", "Архив", "M4-агрегация (first/last/min/max) выполняется", () -> {
+            Tag probe = all.stream()
+                    .filter(t -> Boolean.TRUE.equals(t.getHistorize()) && t.getId() != null)
+                    .findFirst().orElse(null);
+            if (probe == null) {
+                return new Result("нет историзируемых тегов", Status.WARN,
+                        "Включите «Историзация» — проверка M4 недоступна");
+            }
+            Instant to = Instant.now();
+            Instant from = to.minusSeconds(900);
+            int ivMs = 2000;
+            var p = history.processed(probe.getId(), from, to, ivMs, "M4");
+            if (p.errorStatus() != null) {
+                return new Result("M4 отклонена: 0x" + Long.toHexString(p.errorStatus()),
+                        Status.FAIL, "Проверить ветку M4 в HistoryQueryService.processed");
+            }
+            int points = p.values().size();
+            if (points == 0) {
+                return new Result("точек 0 за 15 мин (тег " + probe.getName() + ")",
+                        Status.WARN, "Дождаться записи в tag_history");
+            }
+            // M4 отдаёт РЕАЛЬНЫЕ метки экстремумов, а не сетку бакетов.
+            // Если все метки кратны интервалу — отрабатывает Average (ветка M4 не применена).
+            long t0 = from.toEpochMilli();
+            boolean offGrid = false;
+            for (var v : p.values()) {
+                var dt = v.getSourceTime() != null ? v.getSourceTime() : v.getServerTime();
+                if (dt != null && (dt.getJavaTime() - t0) % ivMs != 0) { offGrid = true; break; }
+            }
+            String f = "тег " + probe.getName() + " · точек " + points
+                    + " · метки " + (offGrid ? "реальные" : "на сетке бакетов");
+            return offGrid
+                    ? new Result(f, Status.OK, "")
+                    : new Result(f, Status.WARN,
+                    "Все метки кратны интервалу — вероятно, ветка M4 не применена "
+                            + "(отрабатывает Average). Проверить HistoryQueryService");
+        });
+
         // ---------- MQTT ----------
         add(out, "G-01", "MQTT", "Брокер доступен", () ->
                 mqtt.isConnected()
@@ -435,6 +535,17 @@ public class AcceptanceView extends VerticalLayout {
                     "SELECT count(*) FROM tag WHERE publish_mqtt AND enabled", Integer.class);
             return n != null && n > 0 ? new Result("тегов: " + n, Status.OK, "")
                     : new Result("0", Status.WARN, "Включить публикацию — группа G не проверяема");
+        });
+
+        add(out, "G-03", "MQTT", "Публикация включена более чем у одного тега", () -> {
+            Integer n = jdbc.queryForObject(
+                    "SELECT count(*) FROM tag WHERE publish_mqtt AND enabled", Integer.class);
+            int k = n == null ? 0 : n;
+            return k > 1
+                    ? new Result("публикуется тегов: " + k, Status.OK, "")
+                    : new Result("публикуется тегов: " + k, Status.WARN,
+                    "Для приёмки группы G включите «Publish to MQTT» у 5–10 тегов "
+                            + "и проверьте топики подписчиком");
         });
 
         // ---------- OPC UA ----------
@@ -486,7 +597,10 @@ public class AcceptanceView extends VerticalLayout {
         }
         out.add(new Check(id, group, criterion, r.fact(), r.status(), r.hint()));
     }
-
+    /** count(*) FILTER возвращает Long; null-safe приведение для сводок. */
+    private static long num(Object o) {
+        return o instanceof Number n ? n.longValue() : 0L;
+    }
     // ------------------------------------------------------------------
     // Отчёт
     // ------------------------------------------------------------------

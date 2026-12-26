@@ -36,7 +36,17 @@ public class AuditLog {
     private String newValue;
     @Column(columnDefinition = "TEXT")
     private String details;
+    /** MINI-ТЗ §4.4: имя объекта на момент операции (V8). */
+    @Column(name = "entity_name", length = 255)
+    private String entityName;
 
+    /** Origin действия: UI / REST / IMPORT / SYSTEM (V8). */
+    @Column(name = "source", length = 16)
+    private String source;
+
+    /** ID массовой операции — объединяет строки одного импорта/привязки (V8). */
+    @Column(name = "correlation_id", length = 64)
+    private String correlationId;
 
     @PrePersist
     protected void onCreate() {

@@ -79,7 +79,7 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         // настройки, приёмка, миграция. Дублируется аннотациями на views —
         // прямой ввод URL тоже отсекается NavigationAccessControl.
         if (UiRoles.isAdmin()) {
-            nav.addItem(new SideNavItem("Учётные записи OPC", UsersView.class));
+            nav.addItem(new SideNavItem("Пользователи", UsersView.class));
             nav.addItem(new SideNavItem("Учётные записи OPC", UsersOpcView.class));
             nav.addItem(new SideNavItem("Аудит", AuditView.class));
             nav.addItem(new SideNavItem("Настройки", SettingsView.class));

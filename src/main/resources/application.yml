@@ -62,6 +62,14 @@ springdoc:
     enabled: true
 
 app:
+  https:
+    enabled: true                       # true → TLS на app.https.port, HTTP-порт не слушается
+    port: 8443
+    keystore: pki/https/keystore.pfx
+    keystore-password: ${HTTPS_KEYSTORE_PASSWORD:changeit}   # ПРОД: только env
+    key-alias: https
+    validity-days: 825                   # лимит TLS-сертификатов в браузерах
+    key-size: 2048
   tags:
     auto-type-correct:
       enabled: true      # выключить, если типы правятся только вручную
@@ -125,8 +133,17 @@ app:
     certificate-path: ""          # Путь к сертификату (опционально)
     privateKey-path: ""           # Путь к приватному ключу (опционально)
     status-sampling-interval-ms: 1000
-
   mqtt:
+    tls:
+      protocol: TLS
+      trust-store: ${MQTT_TLS_TRUSTSTORE:}                 # pki/mqtt/ca.pfx; пусто = системные CA
+      trust-store-password: ${MQTT_TLS_TRUSTSTORE_PASSWORD:}
+      trust-store-type: PKCS12
+      key-store: ${MQTT_TLS_KEYSTORE:}                     # mTLS, опционально
+      key-store-password: ${MQTT_TLS_KEYSTORE_PASSWORD:}
+      key-store-type: PKCS12
+      verify-hostname: true
+      insecure-skip-verify: false                   # СТЕНД; прод = false
     watchdog-interval-ms: ${MQTT_WATCHDOG_INTERVAL_MS:2000}  # P0-1: ретрай первичного коннекта
     enabled: ${MQTT_ENABLED:true}
     broker: ${MQTT_BROKER:tcp://localhost:1883}

@@ -5,6 +5,10 @@ import com.opcproxy.config.OpcUaConfig;
 import com.opcproxy.config.UaCertificateManager;
 import com.opcproxy.csv.CsvFormatService;
 import com.opcproxy.mqtt.EmbeddedMqttBrokerService;
+import com.opcproxy.security.HttpsKeystoreService;
+import com.opcproxy.settings.SettingsService;
+import com.vaadin.flow.component.upload.Upload;
+import com.vaadin.flow.server.streams.UploadHandler;
 import org.springframework.boot.logging.LogLevel;
 import org.springframework.boot.logging.LoggerConfiguration;
 import com.opcproxy.mqtt.MqttPublisherService;
@@ -12,7 +16,6 @@ import com.opcproxy.mqtt.MqttSettingsApplier;
 import com.opcproxy.security.CertificateService;
 import com.opcproxy.security.PasswordCipher;
 import com.opcproxy.ui.MainLayout;
-import com.opcproxy.ui.services.SettingsService;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.checkbox.Checkbox;
@@ -92,6 +95,10 @@ public class SettingsView extends VerticalLayout {
     private final VerticalLayout restartContent   = new VerticalLayout();
 
     private final VerticalLayout csvContent = new VerticalLayout();
+
+    private final VerticalLayout httpsContent = new VerticalLayout();
+    private final HttpsKeystoreService httpsKeystoreService;
+
     private final ComboBox<String> csvDelimiterBox =
             new ComboBox<>("Разделитель колонок");
     private final ComboBox<String> csvCharsetWinBox =
@@ -106,7 +113,12 @@ public class SettingsView extends VerticalLayout {
                         OpcUaConfig opcUaConfig,
                         UaCertificateManager uaCertificateManager,
                         MqttPublisherService mqttPublisherService,
-                        CertificateService certificateService, PasswordCipher passwordCipher, MqttSettingsApplier mqttSettingsApplier, EmbeddedMqttBrokerService embeddedBrokerService, LoggingSystem loggingSystem, CsvFormatService csvFormatService, AppRestartService restartService) {
+                        CertificateService certificateService, PasswordCipher passwordCipher,
+                        MqttSettingsApplier mqttSettingsApplier,
+                        EmbeddedMqttBrokerService embeddedBrokerService,
+                        LoggingSystem loggingSystem, CsvFormatService csvFormatService,
+                        AppRestartService restartService,
+                        HttpsKeystoreService httpsKeystoreService) {
         this.settingsService = settingsService;
         this.opcUaConfig = opcUaConfig;
         this.uaCertificateManager = uaCertificateManager;
@@ -118,10 +130,10 @@ public class SettingsView extends VerticalLayout {
         this.loggingSystem = loggingSystem;
         this.csvFormatService = csvFormatService;
         this.restartService = restartService;
+        this.httpsKeystoreService = httpsKeystoreService;
 
         addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
         setSizeFull();
-
         createHeader();
         createTabs();
         loadSettings();
@@ -138,12 +150,14 @@ public class SettingsView extends VerticalLayout {
         Tab mqttTab        = new Tab("MQTT");
         Tab opcDaTab       = new Tab("OPC DA");
         Tab csvTab         = new Tab("CSV");
+        Tab httpsTab       = new Tab("HTTPS");
         Tab certificatesTab = new Tab("Сертификаты");
         Tab securityTab    = new Tab("Security");
         Tab logsTab        = new Tab("Logs");
         Tab restartTab     = new Tab("Restart");
-        // ФИКС: restart НЕ был в tabs.add — вкладка была невидима; + новая csv
-        tabs.add(opcUaTab, mqttTab, opcDaTab, csvTab, certificatesTab, securityTab, logsTab, restartTab);
+
+        tabs.add(opcUaTab, mqttTab, opcDaTab, csvTab, httpsTab, certificatesTab,
+                securityTab, logsTab, restartTab);
         tabs.addSelectedChangeListener(e -> {
             Tab selected = tabs.getSelectedTab();
             content.removeAll();
@@ -151,26 +165,142 @@ public class SettingsView extends VerticalLayout {
             else if (selected == mqttTab)         content.add(mqttContent);
             else if (selected == opcDaTab)        content.add(opcDaContent);
             else if (selected == csvTab)          content.add(csvContent);
+            else if (selected == httpsTab)        content.add(httpsContent);
             else if (selected == certificatesTab) content.add(certContent);
             else if (selected == securityTab)     content.add(securityContent);
             else if (selected == logsTab)         content.add(logsContent);
             else if (selected == restartTab)      content.add(restartContent);
         });
-
         add(tabs);
+
         content.setSizeFull();
         add(content);
 
         buildOpcUaContent();
         buildMqttContent();
         buildOpcDaContent();
-        buildCsvContent();          // НОВОЕ
+        buildCsvContent();
+        buildHttpsContent();
         buildCertificatesContent();
         buildSecurityContent();
         buildLogsContent();
         buildRestartContext();
 
-        content.add(opcUaContent);  // первая вкладка явно
+        content.add(opcUaContent);
+    }
+    /**
+     * TLS веб-интерфейса. Включение — переключателем app.https.enabled
+     * (yml или env APP_HTTPS_ENABLED=true) + перезапуск: Tomcat читает
+     * параметры хранилища до подъёма контекста, на горячую их не сменить.
+     */
+    private void buildHttpsContent() {
+        httpsContent.setPadding(false);
+        httpsContent.setSpacing(true);
+        httpsContent.setMaxWidth("820px");
+
+        H3 title = new H3("HTTPS — TLS веб-интерфейса");
+        Span state = new Span();
+        state.addClassNames(LumoUtility.FontWeight.BOLD);
+
+        Span howTo = new Span("Включение: app.https.enabled=true (application.yml) "
+                + "или переменная окружения APP_HTTPS_ENABLED=true, затем Settings → Restart. "
+                + "Порт по умолчанию 8443 (app.https.port). "
+                + "Пароль хранилища — только из env HTTPS_KEYSTORE_PASSWORD.");
+        howTo.addClassNames(LumoUtility.FontSize.SMALL, LumoUtility.TextColor.SECONDARY);
+
+        FormLayout info = new FormLayout();
+        info.setResponsiveSteps(new FormLayout.ResponsiveStep("0", 1));
+
+        Runnable refresh = () -> {
+            var cert = httpsKeystoreService.info();
+            state.setText(cert.isPresent()
+                    ? "Хранилище готово: " + httpsKeystoreService.path().toAbsolutePath()
+                    : "Хранилище НЕ создано: " + httpsKeystoreService.path().toAbsolutePath());
+            state.getStyle().set("color", cert.isPresent()
+                    ? "var(--lumo-success-color)" : "var(--lumo-warning-color)");
+            info.removeAll();
+            cert.ifPresentOrElse(c -> {
+                info.addFormItem(new Span(c.subject()), "Subject");
+                info.addFormItem(new Span(c.issuer()), "Issuer");
+                info.addFormItem(new Span(c.validFrom() + " … " + c.validTo()), "Срок действия");
+                info.addFormItem(new Span(c.selfSigned() ? "self-signed (браузер предупредит)"
+                        : "выдан внешним CA"), "Тип");
+                info.addFormItem(new Span(c.keyAlgorithm() + " " + c.keySize() + " бит"
+                        + (c.weakKey() ? " ⚠️ слабо" : "")), "Ключ");
+                info.addFormItem(new Span(c.sans().isEmpty() ? "—" : String.join(", ", c.sans())),
+                        "SAN (DNS/IP)");
+                info.addFormItem(new Span(c.expired() ? "❌ истёк"
+                        : c.expiresSoon() ? "⚠️ истекает < 30 дней" : "✅ действителен"), "Статус");
+            }, () -> info.addFormItem(new Span("—"), "Сертификат"));
+        };
+
+        TextField cnField = new TextField("Common Name (пусто = имя хоста)");
+        cnField.setWidthFull();
+        cnField.setPlaceholder("например, gateway.plant.local");
+
+        Button generate = new Button("Создать self-signed", new Icon(VaadinIcon.PLUS));
+        generate.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
+        generate.addClickListener(e -> {
+            ConfirmDialog d = new ConfirmDialog();
+            d.setHeader("Создать TLS-сертификат");
+            d.setText("Будет создан self-signed сертификат для веб-интерфейса в pki/https/. "
+                    + "Существующий файл будет перезаписан. Браузеры покажут предупреждение, "
+                    + "пока сертификат не добавлен в доверенные ОС. Продолжить?");
+            d.setCancelable(true);
+            d.setConfirmText("Создать");
+            d.addConfirmListener(ev -> {
+                try {
+                    httpsKeystoreService.generateSelfSigned(cnField.getValue());
+                    refresh.run();
+                    Notification.show("Сертификат создан. Включите app.https.enabled и перезапустите.",
+                            4000, Notification.Position.BOTTOM_END);
+                } catch (Exception ex) {
+                    Notification.show("Ошибка: " + ex.getMessage(), 5000, Notification.Position.MIDDLE);
+                }
+            });
+            d.open();
+        });
+
+        PasswordField importPassword = new PasswordField("Пароль импортируемого PKCS12");
+        importPassword.setWidthFull();
+        Upload upload = new Upload();
+        upload.setAcceptedFileExtensions(".pfx", ".p12");
+        upload.setMaxFileSize(1_048_576);
+        upload.setUploadHandler((UploadHandler) ctx -> {
+            try {
+                byte[] bytes = ctx.getInputStream().readAllBytes();
+                String pwd = importPassword.getValue();
+                getUI().ifPresent(ui -> ui.access(() -> {
+                    try {
+                        httpsKeystoreService.importPkcs12(bytes, pwd);
+                        refresh.run();
+                        Notification.show("PKCS12 импортирован. Перезапустите приложение.",
+                                4000, Notification.Position.BOTTOM_END);
+                    } catch (Exception ex) {
+                        Notification.show("Ошибка импорта: " + ex.getMessage(),
+                                5000, Notification.Position.MIDDLE);
+                    }
+                }));
+            } catch (Exception ex) {
+                getUI().ifPresent(ui -> ui.access(() -> Notification.show(
+                        "Ошибка чтения файла: " + ex.getMessage(),
+                        5000, Notification.Position.MIDDLE)));
+            }
+        });
+
+        Button refreshBtn = new Button("Обновить", new Icon(VaadinIcon.REFRESH), e -> refresh.run());
+        refreshBtn.addThemeVariants(ButtonVariant.LUMO_TERTIARY);
+
+        Span note = new Span("Сертификат OPC UA (pki/own) для HTTPS не используется: "
+                + "у него другое назначение (SAN URI вместо DNS-имён). "
+                + "MQTT TLS (mqtts://) настраивается отдельно в Settings → MQTT.");
+        note.addClassNames(LumoUtility.FontSize.SMALL, LumoUtility.TextColor.SECONDARY);
+
+        httpsContent.add(title, state, howTo, info, cnField,
+                new HorizontalLayout(generate, refreshBtn),
+                new H3("Импорт сертификата от корпоративного CA"),
+                importPassword, upload, note);
+        refresh.run();
     }
     private void buildCsvContent() {
         csvContent.setPadding(false);

@@ -1,6 +1,6 @@
 package com.opcproxy.rest;
 
-import com.opcproxy.ui.services.SettingsService;
+import com.opcproxy.settings.SettingsService;
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.annotation.security.RolesAllowed;
 import lombok.RequiredArgsConstructor;

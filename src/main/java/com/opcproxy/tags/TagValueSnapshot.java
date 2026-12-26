@@ -102,6 +102,24 @@ public record TagValueSnapshot(
     // -------- хелперы --------
 
     public Quality qualityLevel() { return Quality.of(quality); }
+    /**
+     * Единый предикат «тег считается Good в статистике узла».
+     *
+     * <p>Транспорт должен быть активен И качество Good. FORCE_GOOD маскирует
+     * качество для UA/MQTT/UI, но не для статистики: Bad_DeviceFailure +
+     * FORCE_GOOD → subscriptionState=ERROR → Bad (TG-02).
+     *
+     * <p>Единственная точка правды для AssetStatsService и HierarchyStatsVerifier:
+     * расхождение правил делало лог-эталон непригодным для сверки.
+     */
+    public static boolean statsGood(SubscriptionState sub, String quality) {
+        return sub == SubscriptionState.CONNECTED && Quality.of(quality).isGood();
+    }
+
+    /** То же для снимка. */
+    public boolean statsGood() {
+        return statsGood(subscriptionState, quality);
+    }
 
     public boolean isGood()      { return qualityLevel().isGood(); }
     public boolean isBad()       { return qualityLevel().isBad(); }

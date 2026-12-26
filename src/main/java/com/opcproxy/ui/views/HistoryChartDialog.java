@@ -1,11 +1,12 @@
 package com.opcproxy.ui.views;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.opcproxy.csv.CsvCell;
 import com.opcproxy.history.HistoryQueryService;
 import com.opcproxy.history.HistoryQueryService.FlaggedSample;
 import com.opcproxy.history.HistoryQueryService.Processed;
 import com.opcproxy.persistence.entity.Tag;
 import com.opcproxy.persistence.enums.DataType;
+import com.opcproxy.tags.TagAttributesConfig;
 import com.opcproxy.ui.TagValueFormatter;
 import com.vaadin.flow.component.Component;
 import com.vaadin.flow.component.UI;
@@ -41,7 +42,6 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 
 /**
@@ -60,19 +60,18 @@ import java.util.Set;
  * поэтому график виден при правке настроек. Заголовки панелей живые —
  * свёрнутая секция всё равно показывает текущее состояние.
  * «Обновить»/«Закрыть» вынесены в постоянную панель действий.
+ *
+ * <p>Режимы данных: Raw (первые N точек от начала), Агрегаты (один агрегат
+ * на интервал), Пики (M4: first/last/min/max на пиксельный столбец по всему
+ * диапазону). При отказе агрегации «Пики» деградируют в Raw — причина
+ * фиксируется в статике панели «Таблица и выгрузка».
  */
 public class HistoryChartDialog extends Dialog {
-
-    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private static final String REAL_COLOR = "#1e88e5";
     private static final String SIM_COLOR = "#8e24aa";
     private static final String UNCERTAIN_COLOR = "#fb8c00";
     private static final String BAD_COLOR = "#e53935";
-    private static final String DEFAULT_HIGH = "#e53935";
-    private static final String DEFAULT_LOW = "#1e88e5";
-
-
 
     private static final DateTimeFormatter TS =
             DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss").withZone(ZoneId.systemDefault());
@@ -84,6 +83,19 @@ public class HistoryChartDialog extends Dialog {
     private static final int CHART_W = 980;
     private static final int CHART_H = 340;
     private static final int MAX_POINTS_HARD_CAP = 50_000;
+    /**
+     * Бюджет точек ДЛЯ ОТРИСОВКИ (≈2× ширина области построения 826 px).
+     * Raw тянет до 50 000 строк: без прореживания SVG получает ~100 000
+     * DOM-элементов (path + маркер качества на каждую точку) и браузер встаёт.
+     * Таблица/CSV/статистика считаются по ПОЛНОМУ набору.
+     */
+    private static final int MAX_DRAW_POINTS = 2_000;
+    /**
+     * Верхняя оценка ширины области построения: CHART_W − minLeft(58) − right(96).
+     * Точный left зависит от длины подписей оси и известен только после загрузки,
+     * поэтому бюджет бакетов берётся по максимуму — 826 столбцов.
+     */
+    private static final int PLOT_W_MAX = CHART_W - 58 - 96;
 
     private static final int EXPORT_HEADER_H = 58;
     private static final int LEGEND_ROW_H = 20;
@@ -99,10 +111,16 @@ public class HistoryChartDialog extends Dialog {
 
         final String label;
         final Duration span;
-        Preset(String label, Duration span) { this.label = label; this.span = span; }
+
+        Preset(String label, Duration span) {
+            this.label = label;
+            this.span = span;
+        }
     }
+
     /** Элемент встроенной легенды экспортируемого SVG. */
-    private record LegendItem(String color, boolean dashed, boolean dot, String label) {}
+    private record LegendItem(String color, boolean dashed, boolean dot, String label) {
+    }
 
     private record Point(Instant ts, Double num, String text, String quality, boolean sim) {
         String display() {
@@ -115,9 +133,11 @@ public class HistoryChartDialog extends Dialog {
         }
     }
 
-    private record AlarmLevel(String label, double value, String color, boolean high, String note) {}
+    private record AlarmLevel(String label, double value, String color, boolean high, String note) {
+    }
 
-    private record Axis(double lo, double hi, double step, int decimals, List<Double> ticks) {}
+    private record Axis(double lo, double hi, double step, int decimals, List<Double> ticks) {
+    }
 
     private final transient HistoryQueryService service;
     private final Tag tag;
@@ -164,6 +184,11 @@ public class HistoryChartDialog extends Dialog {
     private volatile boolean loading;
     private List<Point> points = List.of();
     private boolean aggregateMode;
+    /** Выбран режим «Пики (MinMax)»: avg считается по прореженной выборке. */
+    private boolean minMaxMode;
+    /** Причина отказа «Пики» — режим деградировал до Raw; null = отказов не было. */
+    private volatile String minMaxFallback;
+
     private String currentSvg = "";
     private String lastRange = "";
     private List<Point> lastNumeric = List.of();
@@ -177,7 +202,7 @@ public class HistoryChartDialog extends Dialog {
 
         setHeaderTitle("История: " + tag.getName());
         setWidth("1120px");
-        setHeight("840px");
+        setHeight("760px");
         setResizable(true);
         setDraggable(true);
         setCloseOnEsc(true);
@@ -190,9 +215,12 @@ public class HistoryChartDialog extends Dialog {
 
         VerticalLayout root = new VerticalLayout(actionBar(), dataPanel, viewPanel, extraPanel);
         root.setPadding(false);
-        root.setSpacing(true);
+        root.setSpacing(false);
         root.setSizeFull();
         root.getStyle().set("overflow-y", "auto");
+        // Компактная тема ставится на root: переменные наследуются содержимым
+        // оверлея. На элементе самого Dialog они не работают — вызов убран.
+        compact(root);
         add(root);
 
         Button close = new Button("Закрыть", e -> close());
@@ -248,12 +276,31 @@ public class HistoryChartDialog extends Dialog {
         return v;
     }
 
+    /**
+     * Компактная тема: уменьшаем метрики Lumo в пределах диалога, как в
+     * PlantStructureView. Переменные наследуются всеми дочерними контролами —
+     * комбобоксы, кнопки, Details и грид становятся ниже, шрифт мельче.
+     * Шапка/футер диалога не затрагиваются: они вне root.
+     */
+    private static void compact(Component c) {
+        c.getElement().getStyle()
+                .set("--lumo-size-xs", "18px")
+                .set("--lumo-size-s", "22px")
+                .set("--lumo-size-m", "28px")
+                .set("--lumo-size-l", "32px")
+                .set("--lumo-font-size-xs", "11px")
+                .set("--lumo-font-size-s", "12px")
+                .set("--lumo-font-size-m", "13px")
+                .set("--lumo-space-xs", "3px")
+                .set("--lumo-space-s", "6px")
+                .set("--lumo-space-m", "10px");
+    }
+
     // ------------------------------------------------------------------
     // Сборка трёх панелей
     // ------------------------------------------------------------------
 
     private void buildPanels() {
-        // 1. Данные: период, режим, лимит + диапазон и агрегация
         FlexLayout row1 = wrapRow(presetBox, modeBox, maxValuesField);
         FlexLayout row2 = wrapRow(startPicker, startNowBtn, endPicker, endNowBtn);
         row2.setAlignItems(FlexComponent.Alignment.END);
@@ -262,7 +309,6 @@ public class HistoryChartDialog extends Dialog {
         dataPanel.setWidthFull();
         dataPanel.setOpened(false);
 
-        // 2. График
         FlexLayout viewTools = wrapRow(styleBox, showAlarms, showSim, showQuality,
                 showGrid, showFill, resetViewBtn, csvBtn, svgBtn);
         viewTools.setAlignItems(FlexComponent.Alignment.CENTER);
@@ -270,7 +316,6 @@ public class HistoryChartDialog extends Dialog {
         viewPanel.setWidthFull();
         viewPanel.setOpened(true);
 
-        // 3. Таблица и выгрузка
         extraPanel.add(group(stats, grid, csvArea, wrapRow(copyBtn)));
         extraPanel.setWidthFull();
         extraPanel.setOpened(false);
@@ -278,14 +323,24 @@ public class HistoryChartDialog extends Dialog {
 
     private void refreshSummaries() {
         Preset p = presetBox.getValue() == null ? Preset.H1 : presetBox.getValue();
-        boolean agg = "Агрегаты".equals(modeBox.getValue());
-        String dataSummary = "Данные · " + p.label + " · " + (agg ? "Агрегаты" : "Raw");
-        if (agg) {
+        String mode = modeBox.getValue() == null ? "Raw" : modeBox.getValue();
+        boolean agg = "Агрегаты".equals(mode);
+        boolean mm = "Пики (MinMax)".equals(mode);
+        int maxOrDefault = maxValuesField.getValue() == null ? 5000 : maxValuesField.getValue();
+
+        String dataSummary = "Данные · " + p.label + " · " + modeLabel();
+        if (minMaxFallback != null) {
+            // Деградация: обещать «весь диапазон» нельзя — показаны первые N.
+            dataSummary += " · показан Raw, до " + maxOrDefault + " точек";
+        } else if (agg) {
             dataSummary += " · " + aggregateBox.getValue() + " / "
                     + (intervalField.getValue() == null ? 60 : intervalField.getValue()) + " с";
+        } else if (mm) {
+            dataSummary += prunable(tag.getDataType())
+                    ? " · ≤" + (2 * PLOT_W_MAX) + " точек, весь диапазон"
+                    : " · тип " + tag.getDataType() + " не прореживается → Raw";
         } else {
-            dataSummary += " · до " + (maxValuesField.getValue() == null ? 5000 : maxValuesField.getValue())
-                    + " точек";
+            dataSummary += " · до " + maxOrDefault + " точек";
         }
         if (p == Preset.CUSTOM) {
             LocalDateTime s = startPicker.getValue();
@@ -316,9 +371,11 @@ public class HistoryChartDialog extends Dialog {
                     .filter(x -> x.quality() != null && x.quality().startsWith("Good")).count();
             extraSummary += " · Good " + (good * 100 / points.size()) + "%";
         }
+        if (minMaxFallback != null) extraSummary += " · ⚠ отказ агрегации";
         if (csvArea.isVisible()) extraSummary += " · CSV открыт";
         extraPanel.setSummaryText(extraSummary);
     }
+
     // ------------------------------------------------------------------
     // Группа 1: данные
     // ------------------------------------------------------------------
@@ -332,7 +389,6 @@ public class HistoryChartDialog extends Dialog {
             boolean custom = e.getValue() == Preset.CUSTOM;
             setRangeVisible(custom);
             if (custom) {
-                // предзаполняем окно, чтобы поля не были пустыми
                 if (startPicker.getValue() == null && endPicker.getValue() == null) {
                     LocalDateTime now = LocalDateTime.now().withNano(0);
                     endPicker.setValue(now);
@@ -346,14 +402,20 @@ public class HistoryChartDialog extends Dialog {
             refreshSummaries();
         });
 
-        modeBox.setItems("Raw", "Агрегаты");
+        modeBox.setItems("Raw", "Агрегаты", "Пики (MinMax)");
         modeBox.setValue("Raw");
-        modeBox.setWidth("150px");
+        modeBox.setWidth("180px");
+        modeBox.setTooltipText("Raw — первые N точек от начала диапазона; "
+                + "Агрегаты — один агрегат на интервал; "
+                + "Пики — min/max на пиксельный столбец по ВСЕМУ диапазону "
+                + "(для BOOLEAN/STRING/DATETIME автоматически Raw)");
         modeBox.addValueChangeListener(e -> {
-            boolean agg = "Агрегаты".equals(e.getValue());
+            String v = e.getValue();
+            boolean agg = "Агрегаты".equals(v);
+            boolean mm = "Пики (MinMax)".equals(v);
             aggregateBox.setVisible(agg);
             intervalField.setVisible(agg);
-            maxValuesField.setVisible(!agg);
+            maxValuesField.setVisible(!agg && !mm);
             refreshSummaries();
         });
 
@@ -361,13 +423,15 @@ public class HistoryChartDialog extends Dialog {
         maxValuesField.setMax(MAX_POINTS_HARD_CAP);
         maxValuesField.setValue(5000);
         maxValuesField.setWidth("150px");
-        maxValuesField.setTooltipText("Точки берутся от начала диапазона; при превышении видна начальная часть");
+        maxValuesField.setTooltipText("Точки берутся от начала диапазона; при превышении видна начальная часть. "
+                + "Чтобы увидеть весь диапазон — режим «Пики (MinMax)»");
         maxValuesField.addValueChangeListener(e -> refreshSummaries());
 
         buildRangeControls();
     }
+
     // ------------------------------------------------------------------
-    // Диапазон и агрегация — живут в панели «Данные»
+    // Диапазон и агрегация
     // ------------------------------------------------------------------
 
     private void buildRangeControls() {
@@ -444,8 +508,8 @@ public class HistoryChartDialog extends Dialog {
         LocalDateTime s = startPicker.getValue();
         LocalDateTime e = endPicker.getValue();
 
-        startPicker.setMax(e);   // начало не позже конца
-        endPicker.setMin(s);     // конец не раньше начала
+        startPicker.setMax(e);
+        endPicker.setMin(s);
 
         boolean ok = true;
         if (s == null) {
@@ -477,9 +541,11 @@ public class HistoryChartDialog extends Dialog {
         endPicker.setMin(null);
         refreshBtn.setEnabled(!loading);
     }
+
     // ------------------------------------------------------------------
     // Группа 2: вид
     // ------------------------------------------------------------------
+
     private void buildViewControls() {
         styleBox.setItems("Авто", "Линия", "Ступени", "Точки");
         styleBox.setValue("Авто");
@@ -544,6 +610,7 @@ public class HistoryChartDialog extends Dialog {
         legend.setFlexWrap(FlexLayout.FlexWrap.WRAP);
         legend.getStyle().set("gap", "14px").set("width", "100%");
     }
+
     // ------------------------------------------------------------------
     // Самодостаточный SVG для выгрузки
     // ------------------------------------------------------------------
@@ -552,8 +619,11 @@ public class HistoryChartDialog extends Dialog {
         if (lastMessage == null && lastNumeric.size() >= 2) {
             return renderSvg(lastNumeric, lastLevels, lastBoolRaw, true);
         }
-        // графика нет — файл всё равно содержит шапку, время и перечень уставок
-        List<LegendItem> items = legendItems(alarmLevels(), List.of());
+        // графика нет — файл всё равно содержит шапку, время и перечень уставок;
+        // галочка «Уставки» уважается и здесь, иначе экспорт расходится с экраном
+        List<AlarmLevel> lv = Boolean.TRUE.equals(showAlarms.getValue())
+                ? alarmLevels() : List.of();
+        List<LegendItem> items = legendItems(lv, List.of());
         StringBuilder s = new StringBuilder(2048);
         openSvg(s, EXPORT_HEADER_H + CHART_H + legendHeight(items));
         appendHeader(s, subtitle());
@@ -573,7 +643,7 @@ public class HistoryChartDialog extends Dialog {
 
     private String subtitle() {
         return tag.getDataType() + " · " + nz(tag.getSourceItemId())
-                + " · " + (aggregateMode ? "Агрегаты" : "Raw")
+                + " · " + modeLabel()
                 + " · " + resolveStyle(lastBoolRaw)
                 + " · точек: " + points.size();
     }
@@ -659,13 +729,11 @@ public class HistoryChartDialog extends Dialog {
         if (s == null) return "";
         return s.length() <= maxChars ? s : s.substring(0, Math.max(1, maxChars - 1)) + "…";
     }
-    // ------------------------------------------------------------------
-    // Группа 3: прочее
-    // ------------------------------------------------------------------
 
     // ------------------------------------------------------------------
-    // Загрузка
+    // Группа 3: таблица и выгрузка
     // ------------------------------------------------------------------
+
     private void buildExtraControls() {
         stats.getStyle().set("font-size", "var(--lumo-font-size-s)")
                 .set("color", "var(--lumo-secondary-text-color)");
@@ -697,6 +765,11 @@ public class HistoryChartDialog extends Dialog {
             Notification.show("CSV скопирован в буфер обмена", 2000, Notification.Position.BOTTOM_END);
         });
     }
+
+    // ------------------------------------------------------------------
+    // Загрузка
+    // ------------------------------------------------------------------
+
     private void reload() {
         if (loading) return;
 
@@ -721,7 +794,10 @@ public class HistoryChartDialog extends Dialog {
             return;
         }
 
-        boolean agg = "Агрегаты".equals(modeBox.getValue());
+        String mode = modeBox.getValue() == null ? "Raw" : modeBox.getValue();
+        boolean agg = "Агрегаты".equals(mode);
+        boolean mmSelected = "Пики (MinMax)".equals(mode);
+        boolean mm = mmSelected && prunable(tag.getDataType());
         String aggName = aggregateBox.getValue() == null ? "Average" : aggregateBox.getValue();
         int intervalMs = (intervalField.getValue() == null ? 60 : intervalField.getValue()) * 1000;
         int max = Math.max(1, Math.min(MAX_POINTS_HARD_CAP,
@@ -739,38 +815,87 @@ public class HistoryChartDialog extends Dialog {
 
         UI ui = UI.getCurrent();
         Thread.ofVirtual().name("history-ui-" + tagId).start(() -> {
+            List<Point> loaded = null;
+            String failure = null;
+            boolean degraded = false;
             try {
-                List<Point> loaded = agg
-                        ? fetchProcessed(tagId, fStart, fEnd, intervalMs, aggName)
-                        : fetchRaw(tagId, fStart, fEnd, fMax);
-                ui.access(() -> {
-                    points = loaded;
-                    aggregateMode = agg;
-                    lastRange = range;
-                    loading = false;
-                    validateRange();
-                    grid.setItems(points);
-                    csvArea.setValue(toCsv(points));
-                    renderFromCache();
-                });
+                if (mm) {
+                    loaded = fetchMinMax(tagId, fStart, fEnd);
+                } else if (agg) {
+                    loaded = fetchProcessed(tagId, fStart, fEnd, intervalMs, aggName);
+                } else {
+                    loaded = fetchRaw(tagId, fStart, fEnd, fMax);
+                }
             } catch (Exception ex) {
-                ui.access(() -> {
+                String reason = ex.getMessage() == null
+                        ? ex.getClass().getSimpleName() : ex.getMessage();
+                if (mm) {
+                    // Деградация выполняется ЗДЕСЬ, в фоновом ВТ: раньше fetchRaw
+                    // вызывался внутри ui.access — блокирующий JDBC на UI-потоке
+                    // под session-lock (нарушение правила «БД вне UI-потока»).
+                    try {
+                        loaded = fetchRaw(tagId, fStart, fEnd, fMax);
+                        degraded = true;
+                        failure = reason;
+                    } catch (Exception rawEx) {
+                        loaded = List.of();
+                        failure = reason + "; Raw тоже недоступен: " + rawEx.getMessage();
+                    }
+                } else {
+                    failure = reason;
+                }
+            }
+
+            final List<Point> fLoaded = loaded == null ? List.of() : loaded;
+            final String fFailure = failure;
+            final boolean fDegraded = degraded;
+
+            ui.access(() -> {
+                loading = false;
+                lastRange = range;
+
+                if (fFailure != null && !fDegraded) {
                     points = List.of();
-                    loading = false;
+                    aggregateMode = false;
+                    minMaxMode = false;
+                    minMaxFallback = null;
                     validateRange();
                     grid.setItems(List.of());
                     csvArea.setValue("");
                     stats.getStyle().set("color", "var(--lumo-error-text-color)");
-                    stats.setText("Ошибка: " + (ex.getMessage() == null
-                            ? ex.getClass().getSimpleName() : ex.getMessage()));
-                    currentSvg = placeholderSvg("Ошибка загрузки");
+                    stats.setText("Ошибка: " + fFailure);
+                    currentSvg = placeholderSvg("Ошибка: " + fit(fFailure, 60));
                     chart.setSrc(dataUri(currentSvg));
                     legend.removeAll();
+                    extraPanel.setOpened(true);
                     refreshSummaries();
-                });
-            }
+                    Notification.show("История: " + fit(fFailure, 160),
+                            6000, Notification.Position.MIDDLE);
+                    return;
+                }
+
+                points = fLoaded;
+                aggregateMode = agg && !fDegraded;
+                minMaxMode = mmSelected && !fDegraded;
+                // Полная причина остаётся в stats — уведомление ссылается на неё.
+                minMaxFallback = fDegraded ? fFailure : null;
+                validateRange();
+                grid.setItems(points);
+                csvArea.setValue(toCsv(points));
+                renderFromCache();
+
+                if (fDegraded) {
+                    stats.getStyle().set("color", "var(--lumo-error-text-color)");
+                    extraPanel.setOpened(true);
+                    Notification.show("Пики (MinMax) недоступны — показан Raw. Причина: "
+                                    + fit(fFailure, 120)
+                                    + " … полностью в панели «Таблица и выгрузка»",
+                            8000, Notification.Position.BOTTOM_END);
+                }
+            });
         });
     }
+
     private List<Point> fetchRaw(long tagId, Instant start, Instant end, int max) {
         boolean flags = service.simulationFlagsAvailable();
         boolean tagSim = Boolean.TRUE.equals(tag.getSimulated());
@@ -785,6 +910,14 @@ public class HistoryChartDialog extends Dialog {
         return out;
     }
 
+    /**
+     * Агрегаты и M4.
+     *
+     * <p>SIM-флаг определяется по БАКЕТУ, вычисленному из метки времени:
+     * у M4 число точек на бакет переменное (first/last/min/max), и индекс
+     * строки не совпадает с индексом бакета. Для обычных агрегатов
+     * (ts = start + i*iv) формула даёт тот же i — поведение не меняется.
+     */
     private List<Point> fetchProcessed(long tagId, Instant start, Instant end,
                                        int intervalMs, String agg) {
         Processed pr = service.processed(tagId, start, end, intervalMs, agg);
@@ -793,8 +926,9 @@ public class HistoryChartDialog extends Dialog {
                     + Long.toHexString(pr.errorStatus()));
         }
         Set<Integer> simBuckets = service.simulatedBuckets(tagId, start, end, intervalMs);
+        long base = start.toEpochMilli();
+        long step = Math.max(1L, intervalMs);
         List<Point> out = new ArrayList<>();
-        int i = 0;
         for (DataValue v : pr.values()) {
             DateTime dt = v.getSourceTime() != null ? v.getSourceTime() : v.getServerTime();
             Instant ts = dt == null ? Instant.now() : Instant.ofEpochMilli(dt.getJavaTime());
@@ -806,11 +940,51 @@ public class HistoryChartDialog extends Dialog {
                 // D-DT: HistoryQueryService.cast для DATETIME возвращает Milo DateTime
             else if (raw instanceof DateTime d) num = d.isNull() ? null : (double) d.getJavaTime();
             else if (raw != null) txt = String.valueOf(raw);
-            out.add(new Point(ts, num, txt, statusText(v.getStatusCode()), simBuckets.contains(i)));
-            i++;
+            int bucket = (int) Math.max(0L, (ts.toEpochMilli() - base) / step);
+            out.add(new Point(ts, num, txt, statusText(v.getStatusCode()),
+                    simBuckets.contains(bucket)));
         }
         return out;
     }
+
+    /**
+     * Прореживание допустимо только для непрерывных числовых сигналов.
+     * BOOLEAN — ступени: потерянная точка = потерянный фронт переключения.
+     * STRING/DATETIME — min/max по ним не имеет смысла.
+     */
+    private static boolean prunable(DataType t) {
+        return t != null && t != DataType.BOOLEAN
+                && t != DataType.STRING && t != DataType.DATETIME;
+    }
+
+    /** Подпись режима для сводки, заголовка графика и экспортного SVG. */
+    private String modeLabel() {
+        String v = modeBox.getValue();
+        if ("Пики (MinMax)".equals(v)) {
+            return minMaxFallback != null ? "Пики → Raw (отказ агрегации)" : "Пики (MinMax)";
+        }
+        if ("Агрегаты".equals(v)) return "Агрегаты";
+        return "Raw";
+    }
+
+    /**
+     * Режим «Пики»: M4 (first/last/min/max) на пиксельный столбец.
+     * Бакетов = ширина/2 (M4 даёт до 4 точек на бакет → бюджет ≈ 2×ширина).
+     * Точки приходят уже упорядоченными по времени с реальными метками —
+     * слияние не нужно. Линия точна (first/last), пики сохранены (min/max).
+     *
+     * <p>Интервал выравнивается вверх до целых секунд: путь агрегации в UI
+     * всегда получает кратное 1000 мс; округление вверх сохраняет бюджет.
+     */
+    private List<Point> fetchMinMax(long tagId, Instant start, Instant end) {
+        long spanMs = Math.max(1L, Duration.between(start, end).toMillis());
+        int buckets = Math.max(1, Math.min(PLOT_W_MAX / 2, MAX_POINTS_HARD_CAP / 4));
+        long rawMs = Math.max(1L, spanMs / buckets);
+        long aligned = ((rawMs + 999L) / 1000L) * 1000L;
+        int iv = (int) Math.max(1000L, Math.min(aligned, Integer.MAX_VALUE));
+        return fetchProcessed(tagId, start, end, iv, "M4");
+    }
+
     // ------------------------------------------------------------------
     // Отрисовка из кэша
     // ------------------------------------------------------------------
@@ -839,7 +1013,12 @@ public class HistoryChartDialog extends Dialog {
                 && tag.getDataType() != DataType.DATETIME
                 && numeric.size() >= 2;
 
-        lastNumeric = canDraw ? numeric : List.of();
+        // ФИКС зависания: рисуем прореженный набор (≤ MAX_DRAW_POINTS).
+        // Раньше в SVG уходили все точки Raw (до 50 000) плюс маркер качества
+        // на каждую — ~100 000 DOM-элементов, вкладка переставала отвечать.
+        List<Point> draw = canDraw ? decimateForDisplay(numeric, MAX_DRAW_POINTS) : List.of();
+
+        lastNumeric = draw;
         lastLevels = levels;
         lastBoolRaw = boolRaw;
 
@@ -850,13 +1029,15 @@ public class HistoryChartDialog extends Dialog {
             currentSvg = placeholderSvg(lastMessage);
         } else {
             lastMessage = null;
-            currentSvg = renderSvg(numeric, levels, boolRaw, false);
+            currentSvg = renderSvg(draw, levels, boolRaw, false);
         }
         chart.setSrc(dataUri(currentSvg));
         rebuildLegend(levels, numeric);
+        // Статистика — по ПОЛНОМУ набору: min/max/avg и duty-cycle точные.
         rebuildStats(numeric, boolRaw);
         refreshSummaries();
     }
+
     private String renderSvg(List<Point> pts, List<AlarmLevel> levels, boolean boolRaw, boolean export) {
         String style = resolveStyle(boolRaw);
 
@@ -893,9 +1074,11 @@ public class HistoryChartDialog extends Dialog {
         if (t1 <= t0) t1 = t0 + 1;
         DateTimeFormatter axisFmt = (t1 - t0) > Duration.ofDays(2).toMillis() ? AXIS_DAY : AXIS_TIME;
 
-        // экспорт: шапка сверху + легенда снизу; график сдвигается группой translate
+        // экспорт: шапка сверху + легенда снизу; график сдвигается группой translate.
+        // levels — уже отфильтрованный галочкой «Уставки» список; повторный
+        // alarmLevels() добавлял в экспорт уставки, скрытые на экране.
         int headerH = export ? EXPORT_HEADER_H : 0;
-        List<LegendItem> items = export ? legendItems(alarmLevels(), pts) : List.of();
+        List<LegendItem> items = export ? legendItems(levels, pts) : List.of();
         int legendH = export ? legendHeight(items) : 0;
 
         StringBuilder s = new StringBuilder(8192);
@@ -1056,7 +1239,7 @@ public class HistoryChartDialog extends Dialog {
 
         if (!export) {
             s.append("<text x='").append(left).append("' y='13' font-size='11' font-family='sans-serif' fill='#37474f'>")
-                    .append(esc(tag.getName())).append("  ·  ").append(aggregateMode ? "Агрегаты" : "Raw")
+                    .append(esc(tag.getName())).append("  ·  ").append(modeLabel())
                     .append("  ·  ").append(esc(style)).append("</text>");
         }
 
@@ -1065,204 +1248,47 @@ public class HistoryChartDialog extends Dialog {
         s.append("</svg>");
         return s.toString();
     }
-    private String trendSvg(List<Point> pts, List<AlarmLevel> levels, boolean boolRaw) {
-        String style = resolveStyle(boolRaw);
 
-        double dataMin = pts.stream().mapToDouble(Point::num).min().orElse(0);
-        double dataMax = pts.stream().mapToDouble(Point::num).max().orElse(1);
-        double span = Math.max(1e-9, dataMax - dataMin);
-        List<AlarmLevel> inRange = new ArrayList<>();
-        List<AlarmLevel> outRange = new ArrayList<>();
-        for (AlarmLevel a : levels) {
-            if (boolRaw && (a.value() == 0 || a.value() == 1)) continue;
-            if (a.value() >= dataMin - span * 0.25 && a.value() <= dataMax + span * 0.25) inRange.add(a);
-            else outRange.add(a);
-        }
-
-        Axis ax;
-        if (boolRaw) {
-            ax = new Axis(0, 1, 1, 0, List.of(0.0, 1.0));
-        } else {
-            List<Double> vals = new ArrayList<>();
-            for (Point p : pts) vals.add(p.num());
-            for (AlarmLevel a : inRange) vals.add(a.value());
-            ax = buildAxis(vals, integerAxis(pts));
-        }
-
-        int maxChars = 5;
-        for (Double t : ax.ticks()) maxChars = Math.max(maxChars, yLabel(t, ax, boolRaw).length());
-        int left = Math.max(58, Math.min(130, 18 + 7 * maxChars));
-        int right = 96, top = 20, bottom = 42;
-        int pw = CHART_W - left - right;
-        int ph = CHART_H - top - bottom;
-
-        long t0 = pts.get(0).ts().toEpochMilli();
-        long t1 = pts.get(pts.size() - 1).ts().toEpochMilli();
-        if (t1 <= t0) t1 = t0 + 1;
-        DateTimeFormatter axisFmt = (t1 - t0) > Duration.ofDays(2).toMillis() ? AXIS_DAY : AXIS_TIME;
-
-        StringBuilder s = new StringBuilder(8192);
-        s.append("<svg xmlns='http://www.w3.org/2000/svg' width='").append(CHART_W)
-                .append("' height='").append(CHART_H).append("'>")
-                .append("<rect width='100%' height='100%' fill='#ffffff'/>");
-
-        if (Boolean.TRUE.equals(showSim.getValue())) {
-            int i = 0;
-            while (i < pts.size()) {
-                if (!pts.get(i).sim()) { i++; continue; }
-                int j = i;
-                while (j + 1 < pts.size() && pts.get(j + 1).sim()) j++;
-                long from = pts.get(i).ts().toEpochMilli();
-                long to = (j + 1 < pts.size()) ? pts.get(j + 1).ts().toEpochMilli() : t1;
-                int x0 = px(from, t0, t1, left, pw);
-                int x1 = Math.max(x0 + 1, px(to, t0, t1, left, pw));
-                s.append("<rect x='").append(x0).append("' y='").append(top)
-                        .append("' width='").append(x1 - x0).append("' height='").append(ph)
-                        .append("' fill='").append(SIM_COLOR).append("' fill-opacity='0.07'/>");
-                i = j + 1;
+    /**
+     * Прореживание для отрисовки: min/max на равномерный чанок исходного
+     * порядка. Пики сохраняются, хронология не нарушается (порядок по индексу).
+     * Полный набор остаётся в points — таблица, CSV, min/max/avg и duty-cycle
+     * считаются по нему.
+     */
+    private static List<Point> decimateForDisplay(List<Point> src, int maxPoints) {
+        if (src.size() <= maxPoints) return src;
+        int buckets = Math.max(1, maxPoints / 2);
+        int chunk = (int) Math.ceil(src.size() / (double) buckets);
+        List<Point> out = new ArrayList<>(maxPoints + 2);
+        for (int i = 0; i < src.size(); i += chunk) {
+            int end = Math.min(i + chunk, src.size());
+            int loIdx = -1;
+            int hiIdx = -1;
+            for (int j = i; j < end; j++) {
+                Double v = src.get(j).num();
+                if (v == null) continue;
+                if (loIdx < 0 || v < src.get(loIdx).num()) loIdx = j;
+                if (hiIdx < 0 || v > src.get(hiIdx).num()) hiIdx = j;
             }
-        }
-
-        for (AlarmLevel a : inRange) {
-            int y = py(a.value(), ax, top, ph);
-            int y0 = a.high() ? top : y;
-            int h = a.high() ? Math.max(0, y - top) : Math.max(0, top + ph - y);
-            if (h > 0) {
-                s.append("<rect x='").append(left).append("' y='").append(y0)
-                        .append("' width='").append(pw).append("' height='").append(h)
-                        .append("' fill='").append(a.color()).append("' fill-opacity='0.06'/>");
+            if (loIdx < 0) {
+                out.add(src.get(i));
+                continue;
             }
-        }
-
-        if (Boolean.TRUE.equals(showGrid.getValue())) {
-            for (Double t : ax.ticks()) {
-                int y = py(t, ax, top, ph);
-                s.append("<line x1='").append(left).append("' y1='").append(y)
-                        .append("' x2='").append(left + pw).append("' y2='").append(y)
-                        .append("' stroke='#eceff1' stroke-width='1'/>");
+            if (loIdx == hiIdx
+                    || src.get(loIdx).num().doubleValue() == src.get(hiIdx).num().doubleValue()) {
+                out.add(src.get(loIdx));
+                continue;
             }
-            for (int i = 0; i <= 4; i++) {
-                int x = left + pw * i / 4;
-                s.append("<line x1='").append(x).append("' y1='").append(top)
-                        .append("' x2='").append(x).append("' y2='").append(top + ph)
-                        .append("' stroke='#f5f5f5' stroke-width='1'/>");
-            }
-        }
-
-        int i = 0;
-        while (i < pts.size()) {
-            boolean sim = pts.get(i).sim() && Boolean.TRUE.equals(showSim.getValue());
-            int j = i;
-            while (j + 1 < pts.size()
-                    && (pts.get(j + 1).sim() && Boolean.TRUE.equals(showSim.getValue())) == sim) j++;
-            int end = Math.min(j + 1, pts.size() - 1);
-            List<Point> run = pts.subList(i, end + 1);
-            String color = sim ? SIM_COLOR : REAL_COLOR;
-            String dash = sim ? " stroke-dasharray='6 4'" : "";
-
-            if ("Точки".equals(style)) {
-                for (Point p : run) {
-                    s.append("<circle cx='").append(px(p.ts().toEpochMilli(), t0, t1, left, pw))
-                            .append("' cy='").append(py(p.num(), ax, top, ph))
-                            .append("' r='2.4' fill='").append(color).append("'/>");
-                }
+            if (loIdx < hiIdx) {
+                out.add(src.get(loIdx));
+                out.add(src.get(hiIdx));
             } else {
-                String path = buildPath(run, style, ax, t0, t1, left, top, pw, ph);
-                if (Boolean.TRUE.equals(showFill.getValue()) && run.size() >= 2) {
-                    int yBase = py(ax.lo(), ax, top, ph);
-                    s.append("<path d='").append(path)
-                            .append(" L ").append(px(run.get(run.size() - 1).ts().toEpochMilli(), t0, t1, left, pw))
-                            .append(",").append(yBase)
-                            .append(" L ").append(px(run.get(0).ts().toEpochMilli(), t0, t1, left, pw))
-                            .append(",").append(yBase).append(" Z' fill='").append(color)
-                            .append("' fill-opacity='0.12' stroke='none'/>");
-                }
-                if (run.size() >= 2) {
-                    s.append("<path d='").append(path).append("' fill='none' stroke='").append(color)
-                            .append("' stroke-width='1.9'").append(dash)
-                            .append(" stroke-linejoin='round'/>");
-                } else {
-                    s.append("<circle cx='").append(px(run.get(0).ts().toEpochMilli(), t0, t1, left, pw))
-                            .append("' cy='").append(py(run.get(0).num(), ax, top, ph))
-                            .append("' r='2.6' fill='").append(color).append("'/>");
-                }
-            }
-            i = j + 1;
-        }
-
-        if (Boolean.TRUE.equals(showQuality.getValue())) {
-            for (Point p : pts) {
-                if (p.quality() != null && !p.quality().startsWith("Good")) {
-                    s.append("<circle cx='").append(px(p.ts().toEpochMilli(), t0, t1, left, pw))
-                            .append("' cy='").append(py(p.num(), ax, top, ph))
-                            .append("' r='2.7' fill='")
-                            .append(p.quality().startsWith("Uncertain") ? UNCERTAIN_COLOR : BAD_COLOR)
-                            .append("'/>");
-                }
+                out.add(src.get(hiIdx));
+                out.add(src.get(loIdx));
             }
         }
-
-        for (AlarmLevel a : inRange) {
-            int y = py(a.value(), ax, top, ph);
-            s.append("<line x1='").append(left).append("' y1='").append(y)
-                    .append("' x2='").append(left + pw).append("' y2='").append(y)
-                    .append("' stroke='").append(a.color())
-                    .append("' stroke-width='1.4' stroke-dasharray='7 5'/>");
-            String label = a.label() + " " + plain(a.value()) + a.note();
-            int w = 7 * label.length() + 10;
-            s.append("<rect x='").append(left + pw - w).append("' y='").append(Math.max(top, y - 15))
-                    .append("' width='").append(w).append("' height='14' rx='3' fill='#ffffff' fill-opacity='0.85'/>")
-                    .append("<text x='").append(left + pw - 5).append("' y='").append(Math.max(top + 11, y - 4))
-                    .append("' font-size='11' font-family='sans-serif' font-weight='600' fill='")
-                    .append(a.color()).append("' text-anchor='end'>").append(esc(label)).append("</text>");
-        }
-
-        int k = 0;
-        for (AlarmLevel a : outRange) {
-            boolean up = a.value() > ax.hi();
-            int x = left + pw - 12 - (k++ % 3) * 110;
-            int y = up ? top + 10 : top + ph - 4;
-            s.append("<path d='M ").append(x).append(",").append(up ? y - 7 : y + 1)
-                    .append(" l 5,").append(up ? 8 : -8).append(" l -10,0 Z' fill='").append(a.color()).append("'/>")
-                    .append("<text x='").append(x - 8).append("' y='").append(up ? y + 2 : y - 8)
-                    .append("' font-size='10' font-family='sans-serif' fill='").append(a.color())
-                    .append("' text-anchor='end'>").append(esc(a.label() + " " + plain(a.value()))).append("</text>");
-        }
-
-        s.append("<line x1='").append(left).append("' y1='").append(top)
-                .append("' x2='").append(left).append("' y2='").append(top + ph)
-                .append("' stroke='#9e9e9e' stroke-width='1'/>")
-                .append("<line x1='").append(left).append("' y1='").append(top + ph)
-                .append("' x2='").append(left + pw).append("' y2='").append(top + ph)
-                .append("' stroke='#9e9e9e' stroke-width='1'/>");
-
-        for (Double t : ax.ticks()) {
-            int y = py(t, ax, top, ph);
-            String lbl = yLabel(t, ax, boolRaw);
-            String fill = "#616161";
-            if (boolRaw) {
-                for (AlarmLevel a : levels) {
-                    if (a.value() == t) { fill = a.color(); break; }
-                }
-            }
-            s.append("<text x='").append(left - 8).append("' y='").append(y + 4)
-                    .append("' font-size='11' font-family='sans-serif' fill='").append(fill)
-                    .append("' text-anchor='end'>").append(esc(lbl)).append("</text>");
-        }
-        for (int q = 0; q <= 4; q++) {
-            int x = left + pw * q / 4;
-            long t = t0 + (t1 - t0) * q / 4;
-            s.append("<text x='").append(x).append("' y='").append(top + ph + 18)
-                    .append("' font-size='11' font-family='sans-serif' fill='#616161' text-anchor='middle'>")
-                    .append(esc(axisFmt.format(Instant.ofEpochMilli(t)))).append("</text>");
-        }
-        s.append("<text x='").append(left).append("' y='13' font-size='11' font-family='sans-serif' fill='#37474f'>")
-                .append(esc(tag.getName())).append("  ·  ").append(aggregateMode ? "Агрегаты" : "Raw")
-                .append("  ·  ").append(esc(style)).append("</text>");
-        s.append("</svg>");
-        return s.toString();
+        return out;
     }
-
     private String buildPath(List<Point> run, String style, Axis ax,
                              long t0, long t1, int left, int top, int pw, int ph) {
         StringBuilder d = new StringBuilder();
@@ -1323,9 +1349,25 @@ public class HistoryChartDialog extends Dialog {
             nlo = Math.floor(lo / step) * step;
             nhi = Math.ceil(hi / step) * step;
         }
+
+        // ФИКС зависания: цикл тиков был без ограничения итераций. Если step
+        // меньше ULP значения nlo (большие значения + мелкий шаг), v += step
+        // не меняет v — бесконечный цикл с ростом ArrayList<Double>: carrier
+        // виртуального потока pinned, GC в шторме, UI не отвечает.
+        // Два предохранителя: максимум 64 тика и проверка продвижения.
         List<Double> ticks = new ArrayList<>();
-        for (double v = nlo; v <= nhi + step * 1e-6; v += step) {
+        double v = nlo;
+        int tickGuard = 0;
+        while (v <= nhi + step * 1e-6 && tickGuard++ < 64) {
             ticks.add(Math.abs(v) < step * 1e-6 ? 0 : Math.round(v / step) * step);
+            double next = v + step;
+            if (next <= v) {
+                break;   // шаг не представим в double при таком v — дальше не продвинемся
+            }
+            v = next;
+        }
+        if (ticks.isEmpty()) {
+            ticks.add(nlo);
         }
         int dec = integer ? 0 : Math.max(0, (int) Math.ceil(-Math.log10(step) - 1e-9));
         return new Axis(nlo, nhi, step, dec, ticks);
@@ -1361,61 +1403,34 @@ public class HistoryChartDialog extends Dialog {
     // Уставки
     // ------------------------------------------------------------------
 
+    /**
+     * Линии уставок: цвет, уставка и масштаб берутся из TagAttributesConfig —
+     * единой точки правды (per-level tuning.color + схема HH/H/LL/L).
+     * Прежняя редакция парсила JSON дважды (ObjectMapper + parse) и вручную
+     * дублировала scaleFactor/alarmOnScaledValue — риск расхождения с конфигом.
+     *
+     * <p>Показываем ВСЕ включённые уровни: линия уставки — конфигурация,
+     * а не runtime-состояние, поэтому подавление младшего уровня на неё не влияет.
+     */
     private List<AlarmLevel> alarmLevels() {
-        String json = tag.getAttributes();
-        if (json == null || json.isBlank()) return List.of();
-        Map<String, Object> m;
-        try {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> parsed = MAPPER.readValue(json, Map.class);
-            m = parsed == null ? Map.of() : parsed;
-        } catch (Exception e) {
-            return List.of();
-        }
-        if (Boolean.FALSE.equals(bool(m.get("alarmEnabled")))) return List.of();
+        TagAttributesConfig cfg = TagAttributesConfig.parse(tag.getAttributes());
+        if (!cfg.effectiveAlarmEnabled()) return List.of();
 
-        Double factor = dbl(m.get("scaleFactor"));
-        boolean rawUnits = Boolean.FALSE.equals(bool(m.get("alarmOnScaledValue")))
-                && factor != null && factor != 0;
-        double k = rawUnits ? factor : 1.0;
-        String note = rawUnits ? " ×" + plain(factor) : "";
-
-        String highColor = str(m.get("highColor"), DEFAULT_HIGH);
-        String lowColor = str(m.get("lowColor"), DEFAULT_LOW);
+        double k = cfg.scaleFactor() != null ? cfg.scaleFactor() : 1.0;
+        boolean rawUnits = !cfg.effectiveAlarmOnScaledValue() && k != 0;
+        double f = rawUnits ? k : 1.0;
+        String note = rawUnits ? " ×" + plain(k) : "";
 
         List<AlarmLevel> out = new ArrayList<>();
-        addLevel(out, m, "highHighPreset", "highHighActive", "HH", highColor, true, k, note);
-        addLevel(out, m, "highPreset", "highActive", "HIGH", highColor, true, k, note);
-        addLevel(out, m, "lowPreset", "lowActive", "LOW", lowColor, false, k, note);
-        addLevel(out, m, "lowLowPreset", "lowLowActive", "LL", lowColor, false, k, note);
-        return out;
-    }
-
-    private static void addLevel(List<AlarmLevel> out, Map<String, Object> m,
-                                 String presetKey, String activeKey, String label,
-                                 String color, boolean high, double k, String note) {
-        Double preset = dbl(m.get(presetKey));
-        Boolean active = bool(m.get(activeKey));
-        if (preset == null || !Boolean.TRUE.equals(active)) return;
-        out.add(new AlarmLevel(label, preset * k, color, high, note));
-    }
-
-    private static Double dbl(Object o) {
-        if (o instanceof Number n) return n.doubleValue();
-        if (o instanceof String s) {
-            try { return Double.parseDouble(s.trim()); } catch (Exception ignore) { }
+        for (String level : cfg.enabledLevels()) {
+            Double preset = cfg.presetOf(level);
+            if (preset == null) continue;
+            boolean high = TagAttributesConfig.LEVEL_HH.equals(level)
+                    || TagAttributesConfig.LEVEL_H.equals(level);
+            out.add(new AlarmLevel(level, preset * f,
+                    cfg.effectiveLevelColor(level), high, note));
         }
-        return null;
-    }
-
-    private static Boolean bool(Object o) {
-        if (o instanceof Boolean b) return b;
-        if (o instanceof String s) return Boolean.parseBoolean(s.trim());
-        return null;
-    }
-
-    private static String str(Object o, String def) {
-        return o instanceof String s && s.matches("#[0-9a-fA-F]{6}") ? s : def;
+        return out;
     }
 
     // ------------------------------------------------------------------
@@ -1478,12 +1493,15 @@ public class HistoryChartDialog extends Dialog {
             sb.append(" · Имитация: ").append(simCount)
                     .append(" (").append(simCount * 100 / points.size()).append("%)");
         }
+        // В режиме «Пики» min/max точны (взяты из БД), avg посчитан по прореженной
+        // выборке — помечаем, чтобы не выдавать приближение за факт.
+        boolean approx = minMaxMode && prunable(tag.getDataType());
         if (!numeric.isEmpty()) {
             double min = numeric.stream().mapToDouble(Point::num).min().orElse(0);
             double max = numeric.stream().mapToDouble(Point::num).max().orElse(0);
             double avg = numeric.stream().mapToDouble(Point::num).average().orElse(0);
             sb.append(" · min=").append(plain(min)).append(" · max=").append(plain(max))
-                    .append(" · avg=").append(plain(avg));
+                    .append(approx ? " · avg≈" : " · avg=").append(plain(avg));
         }
         if (boolRaw && numeric.size() >= 2) {
             long t0 = numeric.get(0).ts().toEpochMilli();
@@ -1500,6 +1518,16 @@ public class HistoryChartDialog extends Dialog {
             sb.append(" · TRUE: ").append(trueMs * 100 / total).append("% времени")
                     .append(" · переключений: ").append(transitions);
         }
+        if (approx) {
+            sb.append(" · по пикам (весь диапазон)");
+        } else if (minMaxMode) {
+            sb.append(" · прореживание неприменимо к ").append(tag.getDataType());
+        }
+        // Полная причина отказа агрегации: уведомление обрезано до 120 символов
+        // и ссылается сюда — раньше здесь её не было вовсе.
+        if (minMaxFallback != null) {
+            sb.append(" · ⚠ Пики недоступны → Raw. Причина: ").append(minMaxFallback);
+        }
         sb.append(" · ").append(lastRange);
         stats.setText(sb.toString());
     }
@@ -1508,12 +1536,19 @@ public class HistoryChartDialog extends Dialog {
     // Прочее
     // ------------------------------------------------------------------
 
+    /**
+     * CSV для панели «Таблица и выгрузка» и кнопки «Копировать».
+     * BOM здесь НЕ нужен: текст уходит в буфер обмена, невидимый префикс
+     * мешал бы вставке. Экранирование обязательно — STRING-тег может
+     * содержать ';' или перевод строки.
+     */
     private String toCsv(List<Point> pts) {
         StringBuilder sb = new StringBuilder("ts;value;quality;simulated\n");
         for (Point p : pts) {
+            String value = p.num() != null ? String.valueOf(p.num()) : nz(p.text());
             sb.append(p.ts()).append(';')
-                    .append(p.num() != null ? String.valueOf(p.num()) : nz(p.text())).append(';')
-                    .append(nz(p.quality())).append(';')
+                    .append(CsvCell.escape(value)).append(';')
+                    .append(CsvCell.escape(nz(p.quality()))).append(';')
                     .append(p.sim()).append('\n');
         }
         return sb.toString();

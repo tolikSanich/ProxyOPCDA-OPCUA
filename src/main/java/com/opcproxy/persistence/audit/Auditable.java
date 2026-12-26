@@ -1,10 +1,15 @@
-// src/main/java/com/opcproxy/persistence/audit/Auditable.java
 package com.opcproxy.persistence.audit;
 
 /**
- * Маркерный интерфейс для сущностей, изменения которых должны логироваться в audit_log.
- * ТЗ §5.10.5: "Все изменения конфигурации должны журналироваться".
+ * Маркер аудируемых сущностей (ТЗ §5.10.5).
+ *
+ * <p>{@link #auditName()} — имя на момент операции (AU-02): переименование
+ * или удаление сущности не меняет уже записанное имя в журнале. Дефолт null —
+ * сущности без имени (SystemSetting и т.п.) его не несут.
  */
 public interface Auditable {
     Long getId();
+
+    /** Имя объекта для журнала; null — у сущности нет человекочитаемого имени. */
+    default String auditName() { return null; }
 }

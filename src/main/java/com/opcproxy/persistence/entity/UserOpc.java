@@ -67,7 +67,8 @@ public class UserOpc implements Auditable {
     private LocalDateTime createdAt;
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
-
+    @Override
+    public String auditName() { return username; }
     @PrePersist
     protected void onCreate() {
         createdAt = updatedAt = LocalDateTime.now();

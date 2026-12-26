@@ -132,6 +132,8 @@ public class Tag implements Auditable {
 
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;
+    @Override
+    public String auditName() { return name; }
 
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;

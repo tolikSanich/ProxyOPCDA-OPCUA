@@ -66,6 +66,10 @@ public class MqttPublisherService implements MqttCallbackExtended {
     /** Троттлинг лога обрыва: шторм не должен заливать диск. */
     private final AtomicLong lastConnLostLogAt = new AtomicLong();
     private final AtomicLong connLostSinceLog = new AtomicLong();
+    /** Троттлинг сводки дискового буфера: при обрыве pending>0 держится часами. */
+    private final AtomicLong lastOutboxLogAt = new AtomicLong();
+    /** Последняя увиденная глубина — для мгновенного лога «очередь разобрана». */
+    private volatile long lastPendingSeen = -1;
     private record BufferedMessage(String topic, byte[] payload, int qos, boolean retained) {
     }
 
@@ -145,56 +149,55 @@ public class MqttPublisherService implements MqttCallbackExtended {
     /**
      * Единица подключения: создать Paho-клиент по ТЕКУЩИМ props и подключиться.
      *
-     * <p>КРИТИЧНО (инцидент «шторм реконнектов»): прежний клиент закрывается ДО
-     * создания нового. Раньше при client != null && !isConnected() создавался
-     * второй клиент с ТЕМ ЖЕ clientId, а старый оставался жить со своим
-     * automaticReconnect. Брокер по MQTT-спецификации выкидывает предыдущую
-     * сессию → та лезет обратно → выкидывает новую → бесконечный пинг-понг
-     * (сотни connectionLost в секунду, 32 канала Netty, лог на гигабайты).
+     * <p>TLS: схема ssl:// (mqtts:// нормализуется) → SSLSocketFactory из
+     * app.mqtt.tls. Отказ построения фабрики = ОТКАЗ коннекта: молча падать
+     * на plaintext нельзя (fail-closed, ТЗ §5.10).
      *
-     * <p>automaticReconnect ВЫКЛЮЧЕН: единственный владелец переподключения —
-     * watchdog ensureConnected(). Две независимые машины реконнекта конфликтовали.
+     * <p>Ошибка первичного коннекта не пробрасывается: клиент закрывается,
+     * this.client остаётся null — watchdog ensureConnected() будет ретраить.
      */
     private void connectClient() {
-        if (!connecting.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            synchronized (clientMutex) {
-                if (client != null && client.isConnected()) {
-                    return;
+        synchronized (clientMutex) {
+            if (client != null && client.isConnected()) return;
+            connecting.set(true);
+            MqttClient newClient = null;
+            String url = MqttTlsSupport.normalizeUrl(props.getBroker());
+            boolean tls = MqttTlsSupport.isTls(url);
+            try {
+                newClient = new MqttClient(url, props.getClientId(), new MemoryPersistence());
+                newClient.setCallback(this);
+                MqttConnectOptions opts = new MqttConnectOptions();
+                opts.setAutomaticReconnect(true);   // ретраи ПОСЛЕ первого успеха
+                opts.setCleanSession(true);
+                opts.setConnectionTimeout(10);
+                opts.setKeepAliveInterval(60);
+                if (props.getUsername() != null && !props.getUsername().isBlank()) {
+                    opts.setUserName(props.getUsername());
+                    opts.setPassword(props.getPassword() != null
+                            ? props.getPassword().toCharArray() : new char[0]);
                 }
-                // Инвариант: не более одного клиента на clientId
-                stopClientLocked();
-
-                MqttClient newClient = null;
-                try {
-                    newClient = new MqttClient(props.getBroker(), props.getClientId(),
-                            new MemoryPersistence());
-                    newClient.setCallback(this);
-                    MqttConnectOptions opts = new MqttConnectOptions();
-                    opts.setAutomaticReconnect(false);
-                    opts.setCleanSession(true);
-                    opts.setConnectionTimeout(10);
-                    opts.setKeepAliveInterval(60);
-                    if (props.getUsername() != null && !props.getUsername().isBlank()) {
-                        opts.setUserName(props.getUsername());
-                        opts.setPassword(props.getPassword() != null
-                                ? props.getPassword().toCharArray() : new char[0]);
-                    }
-                    newClient.connect(opts);
-                    this.client = newClient;
-                    log.info("MQTT publisher connected to {} as '{}', base topic '{}'",
-                            props.getBroker(), props.getClientId(), props.getBaseTopic());
-                } catch (Exception e) {
-                    log.warn("MQTT broker {} недоступен ({}), повторит watchdog",
-                            props.getBroker(), e.getMessage());
-                    closeQuietly(newClient);
-                    this.client = null;
+                if (tls) {
+                    // Бросит исключение при неверном truststore/keystore —
+                    // коннект не состоится, plaintext-фолбэка нет.
+                    opts.setSocketFactory(MqttTlsSupport.socketFactory(props.getTls()));
                 }
+                newClient.connect(opts);
+                this.client = newClient;
+                log.info("MQTT publisher connected to {} as '{}', base topic '{}' (TLS={})",
+                        url, props.getClientId(), props.getBaseTopic(), tls);
+            } catch (Exception e) {
+                log.warn("MQTT broker {} недоступен ({}), повторит watchdog", url, e.getMessage());
+                if (tls) {
+                    log.error("MQTT TLS: коннект к {} не удался — {}. Проверьте "
+                                    + "app.mqtt.tls.trust-store (CA брокера), совпадение имени хоста "
+                                    + "с SAN сертификата и срок действия. Plaintext НЕ используется.",
+                            url, e.getMessage());
+                }
+                closeQuietly(newClient);
+                this.client = null;
+            } finally {
+                connecting.set(false);
             }
-        } finally {
-            connecting.set(false);
         }
     }
 
@@ -493,6 +496,7 @@ public class MqttPublisherService implements MqttCallbackExtended {
     }
 
     /** Дрен дискового буфера: пачками, ack только по фактически доставленным. */
+    /** Дрен дискового буфера: пачками, ack только по фактически доставленным. */
     private int drainDiskOutbox(MqttClient c) {
         if (c == null || !c.isConnected()) {
             return 0;
@@ -520,10 +524,12 @@ public class MqttPublisherService implements MqttCallbackExtended {
                     break;
                 }
             }
-            if (lastOk > 0) {
+            // Часовой -1, поэтому >= 0: при seq == 0 прежняя проверка «> 0»
+            // не подтверждала доставку и не выходила из цикла — peek возвращал
+            // те же записи, подписчик получал дубликаты до 64 раз за тик.
+            if (lastOk >= 0) {
                 diskOutbox.ack(lastOk);
             }
-            // ничего не доставили или связь пропала — выходим, остальное на след. тике
             if (lastOk < 0 || !c.isConnected()) {
                 break;
             }
@@ -534,6 +540,10 @@ public class MqttPublisherService implements MqttCallbackExtended {
     /**
      * Независимый тик дискового буфера: fsync + дрен + сводка.
      * Не зависит от publishBatch — работает даже когда RAM-батч пуст.
+     *
+     * <p>Сводка троттлится: при лежащем брокере pending>0 держится часами,
+     * и безусловный INFO каждые 2 с давал 43 тыс. строк в сутки. Исключение —
+     * момент полного разбора очереди: он логируется сразу.
      */
     @Scheduled(fixedDelayString = "${app.mqtt.outbox.watch-interval-ms:2000}")
     public void outboxWatch() {
@@ -544,10 +554,18 @@ public class MqttPublisherService implements MqttCallbackExtended {
         MqttClient c = this.client;
         int sent = (c != null && c.isConnected()) ? drainDiskOutbox(c) : 0;
         MqttOutboxStore.Stats st = diskOutbox.stats();
-        if (sent > 0 || st.pendingEstimate() > 0) {
+        long pending = st.pendingEstimate();
+        metrics.updateBufferSize(batchBuffer.size() + outbox.size());
+
+        boolean justDrained = pending == 0 && lastPendingSeen > 0;
+        long now = System.currentTimeMillis();
+        boolean due = now - lastOutboxLogAt.get() >= 30_000;
+        if ((sent > 0 || pending > 0 || justDrained) && (due || justDrained)) {
+            lastOutboxLogAt.set(now);
             log.info("MQTT outbox: отправлено с диска={}, осталось≈{}, байт={}, сегментов={}, вытеснено={}",
-                    sent, st.pendingEstimate(), st.totalBytes(), st.segments(), st.dropped());
+                    sent, pending, st.totalBytes(), st.segments(), st.dropped());
         }
+        lastPendingSeen = pending;
     }
 
     /** Сводка дискового буфера для UI/REST (глубина, объём, вытеснения). */

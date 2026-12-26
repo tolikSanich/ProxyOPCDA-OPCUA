@@ -8,6 +8,7 @@ import org.springframework.stereotype.Component;
 @Component
 @ConfigurationProperties(prefix = "app.mqtt")
 public class MqttProperties {
+
     private boolean enabled = false;
     private String broker = "tcp://localhost:1883";
     private String clientId = "opc-da-ua-proxy";
@@ -27,45 +28,53 @@ public class MqttProperties {
     // Интервал проверки конфигурации
     private int configRefreshMs = 5000;
 
-
     private Embedded embedded = new Embedded();
 
-    /**
-     * Проверка валидности конфигурации.
-     */
+    /** TLS публикатора (ТЗ §5.10). Активируется схемой адреса ssl:// / mqtts://. */
+    private Tls tls = new Tls();
+
     public boolean isValid() {
         return broker != null && !broker.isBlank()
                 && baseTopic != null && !baseTopic.isBlank();
     }
 
     /**
-     * Встроенный Moquette-брокер — стендовая фича (ТЗ §5.8: публикация MQTT
-     * должна проверяться без инфраструктурных зависимостей). ПРОД — внешний брокер.
+     * Встроенный Moquette-брокер — стендовая фича. ПРОД — внешний брокер.
      */
-
-
     @Data
     public static class Embedded {
         private boolean enabled = false;
         private int port = 1883;
-        /** 127.0.0.1 — только локальные клиенты. 0.0.0.0 = доступ по сети:
-         *  при анонимном доступе для прода ЗАПРЕЩЕНО (ТЗ §5.10). */
+        /** 127.0.0.1 — только локальные клиенты; 0.0.0.0 при анонимном доступе в проде ЗАПРЕЩЕНО. */
         private String bindAddress = "127.0.0.1";
-        /**
-         * Фича B (ТЗ §5.10 для embedded): требовать у клиентов логин/пароль
-         * ПУБЛИКАТОРА (app.mqtt.username/password — расшифрованный ENC в памяти).
-         * false => allow_anonymous=true. Если включён, а креды публикатора не
-         * заданы — брокер НЕ стартует (fail-closed, как ACL Moquette).
-         */
         private boolean requireAuth = false;
-
         /**
-         * Каталог H2-хранилища Moquette (сессии/подписки/retained).
-         * Moquette по умолчанию берёт "data" относительно CWD — шлюз и тесты
-         * писали в один файл и ловили "The file is locked". Тест подставляет
-         * свой временный каталог, прод может указать отдельный var-путь.
+         * Каталог персистентности встроенного брокера (сессии, подписки, retained).
+         * Пусто null → "data" в корне рабочего каталога шлюза.
+         * Потребляется EmbeddedMqttBrokerService при старте Moquette.
          */
         private String dataPath = "data";
     }
 
+    /**
+     * TLS-параметры клиента. Пути — к файлам PKCS12/JKS на диске шлюза.
+     * Пароли хранилищ в проде задаются переменными окружения, не в yml.
+     */
+    @Data
+    public static class Tls {
+        /** TLS-протокол: "TLS" (согласует максимум), либо "TLSv1.2" / "TLSv1.3". */
+        private String protocol = "TLS";
+        /** Truststore с CA брокера; пусто = системные доверенные CA. */
+        private String trustStore;
+        private String trustStorePassword;
+        private String trustStoreType = "PKCS12";
+        /** Keystore клиентского сертификата (mTLS); пусто = без клиентского сертификата. */
+        private String keyStore;
+        private String keyStorePassword;
+        private String keyStoreType = "PKCS12";
+        /** Проверка имени хоста в сертификате брокера. */
+        private boolean verifyHostname = true;
+        /** СТЕНД: отключить проверку цепочки и имени. В проде — false. */
+        private boolean insecureSkipVerify = false;
+    }
 }

@@ -47,4 +47,6 @@ public class UserAccount implements Auditable {
     protected void onUpdate() {
         updatedAt = LocalDateTime.now();
     }
+    @Override
+    public String auditName() { return username; }
 }

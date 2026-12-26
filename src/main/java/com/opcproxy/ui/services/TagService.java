@@ -156,7 +156,7 @@ public class TagService {
         List<String> skipped = new ArrayList<>();
         int moved = 0;
         int mqttUpdated = 0;
-        AuditContext.set(correlationId);
+        AuditContext.setCorrelationId(correlationId);
         try {
             List<Tag> tags = tagRepository.findAllById(ids);
             if (tags.size() != ids.size()) {

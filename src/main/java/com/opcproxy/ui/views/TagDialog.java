@@ -905,7 +905,7 @@ public class TagDialog extends VerticalLayout {
                 lowLowActiveCheckbox, lowLowPresetField, llSettingsBtn);
         HorizontalLayout lRow = UiFormUtils.setupHorizontalRow(
                 lowActiveCheckbox, lowPresetField, lSettingsBtn);
-        alarmNumericContainer = new VerticalLayout(hhRow, hRow, llRow, lRow);
+        alarmNumericContainer = new VerticalLayout(hhRow, hRow, lRow, llRow);
         alarmNumericContainer.setPadding(false);
         alarmNumericContainer.setSpacing(true);
         alarmNumericContainer.setWidthFull();

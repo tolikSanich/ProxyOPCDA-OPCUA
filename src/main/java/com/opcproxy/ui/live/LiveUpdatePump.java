@@ -39,6 +39,8 @@ public final class LiveUpdatePump {
     private final Runnable onDrain;
     private final long coalesceMs;
     private final AtomicBoolean dirty = new AtomicBoolean();
+    /** Проход в полёте: не копим задачи в очереди ui.access, если UI занят. */
+    private final AtomicBoolean inFlight = new AtomicBoolean();
 
     @Getter
     private final boolean pushEnabled;
@@ -89,13 +91,24 @@ public final class LiveUpdatePump {
             stop();
             return;
         }
+        // ФИКС: scheduleWithFixedDelay не ждёт завершения ui.access. Если
+        // onDrain тяжелее интервала, задачи копятся в очереди сессии и
+        // выполняются лавиной при следующем захвате лока.
+        if (!inFlight.compareAndSet(false, true)) {
+            return;
+        }
         try {
             ui.access(() -> {
-                if (!detached && ui.isAttached() && !ui.isClosing()) {
-                    onDrain.run();
+                try {
+                    if (!detached && ui.isAttached() && !ui.isClosing()) {
+                        onDrain.run();
+                    }
+                } finally {
+                    inFlight.set(false);
                 }
             });
         } catch (Exception e) {
+            inFlight.set(false);
             // UI отсоединён между проверкой и access — гасимся без шума
             stop();
         }

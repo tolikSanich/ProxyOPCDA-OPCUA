@@ -2,7 +2,7 @@ package com.opcproxy.opcua;
 
 import com.opcproxy.config.OpcUaConfig;
 import com.opcproxy.security.PasswordCipher;
-import com.opcproxy.ui.services.SettingsService;
+import com.opcproxy.settings.SettingsService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.milo.opcua.stack.core.security.SecurityPolicy;

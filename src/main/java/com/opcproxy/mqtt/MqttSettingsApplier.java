@@ -1,7 +1,7 @@
 package com.opcproxy.mqtt;
 
 import com.opcproxy.security.PasswordCipher;
-import com.opcproxy.ui.services.SettingsService;
+import com.opcproxy.settings.SettingsService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -35,6 +35,7 @@ public class MqttSettingsApplier {
     private final MqttProperties props;
 
     /** Мерж БД поверх текущих значений MqttProperties. Отсутствующий ключ = не трогаем. */
+    /** Мерж БД поверх текущих значений MqttProperties. Отсутствующий ключ = не трогаем. */
     public void loadFromDb() {
         Map<String, String> s = settingsService.getSettings(SECTION);
         if (s.isEmpty()) {
@@ -67,8 +68,26 @@ public class MqttSettingsApplier {
         // ОГРАНИЧЕНИЕ: batchIntervalMs читается @Scheduled(fixedDelayString) при старте
         // контекста — смена в рантайме подхватится только после рестарта приложения.
         ifPresent(s, "batchIntervalMs", v -> props.setBatchIntervalMs(parseInt(v, props.getBatchIntervalMs())));
-        log.info("MQTT: настройки из БД применены (enabled={}, broker={}, qos={})",
-                props.isEnabled(), props.getBroker(), props.getQos());
+
+        // ---- TLS (ТЗ §5.10): активируется схемой адреса ssl:// / mqtts:// ----
+        MqttProperties.Tls tls = props.getTls();
+        ifPresent(s, "tlsProtocol",           tls::setProtocol);
+        ifPresent(s, "tlsTrustStore",         tls::setTrustStore);
+        ifPresent(s, "tlsTrustStorePassword", v -> tls.setTrustStorePassword(passwordCipher.decrypt(v)));
+        ifPresent(s, "tlsTrustStoreType",     tls::setTrustStoreType);
+        ifPresent(s, "tlsKeyStore",           tls::setKeyStore);
+        ifPresent(s, "tlsKeyStorePassword",   v -> tls.setKeyStorePassword(passwordCipher.decrypt(v)));
+        ifPresent(s, "tlsKeyStoreType",       tls::setKeyStoreType);
+        ifPresent(s, "tlsVerifyHostname",     v -> tls.setVerifyHostname(Boolean.parseBoolean(v)));
+        ifPresent(s, "tlsInsecureSkipVerify", v -> tls.setInsecureSkipVerify(Boolean.parseBoolean(v)));
+        if (tls.isInsecureSkipVerify()) {
+            log.warn("MQTT: tlsInsecureSkipVerify=true из БД — проверка сертификата брокера "
+                    + "ОТКЛЮЧЕНА. Для прода снимите флаг (Settings → MQTT / system_setting).");
+        }
+
+        log.info("MQTT: настройки из БД применены (enabled={}, broker={}, qos={}, TLS={})",
+                props.isEnabled(), props.getBroker(), props.getQos(),
+                MqttTlsSupport.isTls(MqttTlsSupport.normalizeUrl(props.getBroker())));
     }
 
     private void ifPresent(Map<String, String> s, String key, java.util.function.Consumer<String> setter) {

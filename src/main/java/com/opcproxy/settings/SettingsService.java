@@ -1,4 +1,4 @@
-package com.opcproxy.ui.services;
+package com.opcproxy.settings;
 
 import com.opcproxy.persistence.entity.SystemSetting;
 import com.opcproxy.persistence.repository.SystemSettingRepository;
@@ -15,6 +15,9 @@ import java.util.Optional;
 /**
  * Сервис управления настройками системы (ТЗ §5.8.3.7, §5.9.3).
  * Хранит настройки в таблице system_setting (key-value).
+ *
+ * <p>Вынесен из ui.services в core: используется из mqtt/opcua/csv/rest,
+ * а не только из UI. Зависит только от persistence — циклов нет.
  */
 @Slf4j
 @Service
@@ -94,6 +97,7 @@ public class SettingsService {
         defaults.putAll(stored);
         return defaults;
     }
+
     /**
      * Получить настройки MQTT.
      */

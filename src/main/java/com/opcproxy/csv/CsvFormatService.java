@@ -1,6 +1,6 @@
 package com.opcproxy.csv;
 
-import com.opcproxy.ui.services.SettingsService;
+import com.opcproxy.settings.SettingsService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;

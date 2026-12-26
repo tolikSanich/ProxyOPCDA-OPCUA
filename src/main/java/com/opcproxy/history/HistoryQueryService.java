@@ -210,6 +210,13 @@ public class HistoryQueryService {
             return new Processed(timeAverage(samples, start, iv, buckets, type), null);
         }
 
+        // M4: first/last/min/max на бакет с РЕАЛЬНЫМИ метками времени.
+        // В отличие от одиночных агрегатов (значение на начало бакета), M4
+        // возвращает до 4 точек на бакет в порядке времени — линия точна.
+        if ("M4".equals(agg)) {
+            return processedM4(tagId, start, end, iv, type);
+        }
+
         Map<Integer, Double> byBucket = aggregateByBucket(tagId, start, end, iv, agg);
         List<DataValue> out = new ArrayList<>(buckets);
         for (int i = 0; i < buckets; i++) {
@@ -222,35 +229,91 @@ public class HistoryQueryService {
         }
         return new Processed(out, null);
     }
+    /**
+     * M4: first/last/min/max на бакет. Каждая точка несёт РЕАЛЬНУЮ метку времени
+     * (не начало бакета), поэтому линия строится точно, а min/max сохраняют пики.
+     * До 4 точек на бакет; пустые бакеты просто отсутствуют.
+     *
+     * <p>Все параметры живут в CTE b: выражение бакета (start, sec) и WHERE
+     * (tagId, start, end). Ветки UNION ALL ссылаются на b и параметров не несут —
+     * всего 5 плейсхолдеров, порядок аргументов обязан совпадать с ними.
+     */
+    private Processed processedM4(long tagId, Instant start, Instant end, double iv, DataType type) {
+        Timestamp s = Timestamp.from(start);
+        Timestamp e = Timestamp.from(end);
+        double sec = iv / 1000.0;
+        // $1 start (bucket), $2 sec (bucket), $3 tagId, $4 start, $5 end
+        Object[] args = { s, sec, tagId, s, e };
+        List<DataValue> out = new ArrayList<>();
+        jdbc.query(m4Sql(), rs -> {
+            Double v = rs.getObject(2, Double.class);
+            Timestamp ts = rs.getTimestamp(3);
+            out.add(new DataValue(
+                    new Variant(v == null ? null : cast(v, type)),
+                    v == null ? new StatusCode(StatusCodes.Bad_NoData) : StatusCode.GOOD,
+                    new DateTime(new Date(ts.getTime()))));
+        }, args);
+        return new Processed(out, null);
+    }
 
+    /**
+     * SQL M4. Вынесено для юнит-теста, как pageSql / aggregateBucketSql.
+     *
+     * <p>CTE b нумерует бакеты; 4 ветки UNION ALL дают first/last (DISTINCT ON
+     * по бакету с сортировкой по ts) и min/max (GROUP BY 1). Внешняя сортировка
+     * (bucket, ts) чередует точки внутри бакета в порядке времени.
+     * GROUP BY 1 — ordinal, как в simulatedBuckets/aggregateBucketSql: повтор
+     * выражения с новыми плейсхолдерами PostgreSQL не сопоставляет со SELECT.
+     */
+    static String m4Sql() {
+        String b = "floor(extract(epoch from (ts - ?::timestamptz)) / ?)";
+        String where = "tag_id = ? AND ts >= ? AND ts < ? AND num IS NOT NULL";
+        return "WITH b AS (SELECT " + b + " AS bucket, ts, num FROM tag_history WHERE " + where + ") "
+                + "SELECT bucket, num, ts FROM ("
+                + "(SELECT DISTINCT ON (bucket) bucket, num, ts FROM b ORDER BY bucket, ts ASC) "
+                + "UNION ALL "
+                + "(SELECT DISTINCT ON (bucket) bucket, num, ts FROM b ORDER BY bucket, ts DESC) "
+                + "UNION ALL "
+                + "(SELECT bucket, min(num), min(ts) FROM b GROUP BY 1) "
+                + "UNION ALL "
+                + "(SELECT bucket, max(num), max(ts) FROM b GROUP BY 1)"
+                + ") m ORDER BY bucket, ts";
+    }
     private Map<Integer, Double> aggregateByBucket(long tagId, Instant start, Instant end,
                                                    double intervalMs, String agg) {
-        String fn = aggregateFn(agg);
-        // D-H3: GROUP BY по ЯВНОМУ выражению бакета, не по ordinal «1».
-        // Ordinal в GROUP BY трактуется движками по-разному (в T-SQL-семействе «1» —
-        // константа): неагрегированное выражение бакета выпадает из группировки и
-        // сервер отклоняет запрос («Column 'num' is invalid in the select list…»).
-        // Повтор выражения в GROUP BY однозначен; ORDER BY по алиасу bucket
-        // допустим и в PostgreSQL, и в T-SQL.
-        String bucket = "floor(extract(epoch from (ts - ?::timestamptz)) / ?)";
-        String sql = "SELECT " + bucket + " AS bucket, " + fn + "(num) AS v "
-                + "FROM tag_history "
-                + "WHERE tag_id = ? AND ts >= ? AND ts < ? AND num IS NOT NULL "
-                + "GROUP BY " + bucket + " ORDER BY bucket";
+        String sql = aggregateBucketSql(agg);
         Map<Integer, Double> out = new HashMap<>();
-        // Порядок параметров: bucket в SELECT (2), bucket в GROUP BY (2), WHERE (3)
+        // Порядок параметров: bucket в SELECT (2), WHERE (3).
+        // GROUP BY 1 не несёт параметров — повтор выражения с новыми
+        // плейсхолдерами давал 42803 (см. aggregateBucketSql).
         jdbc.query(sql, rs -> {
                     double v = rs.getDouble(2);
                     if (!rs.wasNull()) out.put(rs.getInt(1), v);
                 },
-                Timestamp.from(start), intervalMs / 1000.0,
                 Timestamp.from(start), intervalMs / 1000.0,
                 tagId,
                 Timestamp.from(start),
                 Timestamp.from(end));
         return out;
     }
-
+    /**
+     * SQL агрегации по бакетам. Вынесено для юнит-теста, как pageSql.
+     *
+     * <p>GROUP BY 1 (ordinal), а не повтор выражения: в PostgreSQL повтор
+     * floor(extract(…ts - $1…)/$2) в GROUP BY получает СВОИ плейсхолдеры
+     * ($4,$5), и движок не сопоставляет их с выражением SELECT ($1,$2)
+     * структурно → 42803 «column ts must appear in the GROUP BY clause».
+     * Соседний simulatedBuckets уже использует GROUP BY 1 и работает.
+     * Проект только PostgreSQL; оговорка D-H3 про T-SQL здесь неприменима.
+     */
+    static String aggregateBucketSql(String agg) {
+        String fn = aggregateFn(agg);
+        String bucket = "floor(extract(epoch from (ts - ?::timestamptz)) / ?)";
+        return "SELECT " + bucket + " AS bucket, " + fn + "(num) AS v "
+                + "FROM tag_history "
+                + "WHERE tag_id = ? AND ts >= ? AND ts < ? AND num IS NOT NULL "
+                + "GROUP BY 1 ORDER BY bucket";
+    }
     static String aggregateFn(String agg) {
         return switch (agg == null ? "Average" : agg) {
             case "Minimum" -> "min";

@@ -103,11 +103,11 @@ public class AuditService {
             row.setEntityId(e.entityId() != null ? e.entityId() : idOf(e.entity()));
             row.setOldValue(e.oldValue());
             row.setNewValue(e.newValue());
-// Мини-ТЗ этап B: correlationId для массовых операций.
-// Колонки correlation_id в схеме нет (миграции immutable) — кладём в details JSON.
-            if (e.correlationId() != null && !e.correlationId().isBlank()) {
-                row.setDetails("{\"correlationId\":\"" + escape(e.correlationId()) + "\"}");
-            }
+            // MINI-ТЗ §4.4: контекст операции (V8). source всегда задан
+            // interceptor'ом; для прямых вызовов без контекста — SYSTEM.
+            row.setEntityName(e.entityName());
+            row.setSource(e.source() != null ? e.source() : "SYSTEM");
+            row.setCorrelationId(e.correlationId());
             rows.add(row);
         }
         try {
@@ -144,51 +144,88 @@ public class AuditService {
         if (rest > 0) log.info("Audit drained on shutdown: batches={}", rest);
     }
 
+
     // ------------------------------------------------------------------
-    // Чтение (экран Audit) — без изменений
+    // Чтение (экран Audit): объект, источник, операция (V8)
     // ------------------------------------------------------------------
 
+    /**
+     * Фильтр журнала. entityId != null — записи конкретного объекта
+     * (переход «Аудит тега» из карточки); correlationId != null — вся
+     * массовая операция целиком (AU-03).
+     */
+    public record Filter(String entityType, Long entityId, String action, String actor,
+                         String source, String correlationId,
+                         LocalDateTime from, LocalDateTime to) {
+        public static Filter of(String entityType, String action, String actor,
+                                LocalDateTime from, LocalDateTime to) {
+            return new Filter(entityType, null, action, actor, null, null, from, to);
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public Page<AuditLog> search(Filter f, Pageable pageable) {
+        return auditLogRepository.findAll(specOf(f), pageable);
+    }
+
+    @Transactional(readOnly = true)
+    public long count(Filter f) {
+        return auditLogRepository.count(specOf(f));
+    }
+
+    /** Совместимость: прежние вызовы без объекта/источника/операции. */
     @Transactional(readOnly = true)
     public Page<AuditLog> search(String entityType, String action, String actor,
                                  LocalDateTime from, LocalDateTime to, Pageable pageable) {
-        return search(entityType, null, action, actor, from, to, pageable);
-    }
-
-    /** Поиск с фильтром по конкретному объекту (переход «Аудит тега»). */
-    @Transactional(readOnly = true)
-    public Page<AuditLog> search(String entityType, Long entityId, String action, String actor,
-                                 LocalDateTime from, LocalDateTime to, Pageable pageable) {
-        return auditLogRepository.findAll(
-                specOf(entityType, entityId, action, actor, from, to), pageable);
+        return search(Filter.of(entityType, action, actor, from, to), pageable);
     }
 
     @Transactional(readOnly = true)
     public long count(String entityType, String action, String actor,
                       LocalDateTime from, LocalDateTime to) {
-        return count(entityType, null, action, actor, from, to);
+        return count(Filter.of(entityType, action, actor, from, to));
+    }
+
+    /** Совместимость: вызовы с фильтром по объекту (7 аргументов). */
+    @Transactional(readOnly = true)
+    public Page<AuditLog> search(String entityType, Long entityId, String action, String actor,
+                                 LocalDateTime from, LocalDateTime to, Pageable pageable) {
+        return search(new Filter(entityType, entityId, action, actor, null, null, from, to), pageable);
     }
 
     @Transactional(readOnly = true)
     public long count(String entityType, Long entityId, String action, String actor,
                       LocalDateTime from, LocalDateTime to) {
-        return auditLogRepository.count(
-                specOf(entityType, entityId, action, actor, from, to));
+        return count(new Filter(entityType, entityId, action, actor, null, null, from, to));
     }
 
-    private Specification<AuditLog> specOf(String entityType, Long entityId, String action,
-                                           String actor, LocalDateTime from, LocalDateTime to) {
+    private Specification<AuditLog> specOf(Filter f) {
         return (root, q, cb) -> {
             List<jakarta.persistence.criteria.Predicate> ps = new ArrayList<>();
-            if (entityType != null && !entityType.isBlank())
-                ps.add(cb.like(cb.lower(root.get("entityType")), "%" + entityType.toLowerCase() + "%"));
-            if (entityId != null)
-                ps.add(cb.equal(root.get("entityId"), entityId));
-            if (action != null && !action.isBlank())
-                ps.add(cb.equal(root.get("action"), action));
-            if (actor != null && !actor.isBlank())
-                ps.add(cb.like(cb.lower(root.get("actor")), "%" + actor.toLowerCase() + "%"));
-            if (from != null) ps.add(cb.greaterThanOrEqualTo(root.get("timestamp"), from));
-            if (to != null) ps.add(cb.lessThan(root.get("timestamp"), to));
+            if (f.entityType() != null && !f.entityType().isBlank()) {
+                // точное совпадение при переходе из карточки, substring — при ручном вводе
+                ps.add(f.entityId() != null
+                        ? cb.equal(cb.lower(root.get("entityType")), f.entityType().toLowerCase())
+                        : cb.like(cb.lower(root.get("entityType")),
+                        "%" + f.entityType().toLowerCase() + "%"));
+            }
+            if (f.entityId() != null) {
+                ps.add(cb.equal(root.get("entityId"), f.entityId()));
+            }
+            if (f.action() != null && !f.action().isBlank()) {
+                ps.add(cb.equal(root.get("action"), f.action()));
+            }
+            if (f.actor() != null && !f.actor().isBlank()) {
+                ps.add(cb.like(cb.lower(root.get("actor")), "%" + f.actor().toLowerCase() + "%"));
+            }
+            if (f.source() != null && !f.source().isBlank()) {
+                ps.add(cb.equal(root.get("source"), f.source()));
+            }
+            if (f.correlationId() != null && !f.correlationId().isBlank()) {
+                ps.add(cb.equal(root.get("correlationId"), f.correlationId()));
+            }
+            if (f.from() != null) ps.add(cb.greaterThanOrEqualTo(root.get("timestamp"), f.from()));
+            if (f.to() != null) ps.add(cb.lessThan(root.get("timestamp"), f.to()));
             return cb.and(ps.toArray(new jakarta.persistence.criteria.Predicate[0]));
         };
     }
@@ -196,4 +233,6 @@ public class AuditService {
     public List<String> distinctActions()     { return auditLogRepository.findDistinctActions(); }
     public List<String> distinctEntityTypes() { return auditLogRepository.findDistinctEntityTypes(); }
     public List<String> distinctActors()      { return auditLogRepository.findDistinctActors(); }
+    public List<String> distinctSources()     { return auditLogRepository.findDistinctSources(); }
 }
+

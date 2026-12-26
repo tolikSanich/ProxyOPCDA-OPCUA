@@ -27,15 +27,18 @@ public class AuditInterceptor implements Interceptor {
     private static final Set<String> SECRET_FIELDS = Set.of(
             "passwordEncrypted", "passwordOverrideEncrypted", "passwordHash", "password");
     private static final int MAX_STATE_LEN = 2000;
-
+    /** Диагностика регистрации: первые вызовы видны в логе, дальше — DEBUG. */
+    private static final java.util.concurrent.atomic.AtomicInteger FLUSH_LOGGED =
+            new java.util.concurrent.atomic.AtomicInteger();
     @Override
     public boolean onPersist(Object entity, Object id, Object[] state,
                              String[] propertyNames, Type[] types) {
-        if (entity instanceof Auditable) {
+        if (entity instanceof Auditable a) {
             eventPublisher.publishEvent(new AuditEvent(
                     (Long) id, entity.getClass().getSimpleName(), "CREATE",
                     null, formatState(propertyNames, state), currentActor(),
-                    entity, AuditContext.current()));
+                    entity,
+                    AuditContext.correlationId(), AuditContext.currentSource(), a.auditName()));
         }
         return Interceptor.super.onPersist(entity, id, state, propertyNames, types);
     }
@@ -51,10 +54,11 @@ public class AuditInterceptor implements Interceptor {
     public void onRemove(Object entity, Object id, Object[] state,
                          String[] propertyNames, Type[] types) {
         if (entity instanceof Auditable) {
+            // ФИКС entity_name: при удалении имя фиксируется НА МОМЕНТ операции —
+            // журнал переживает удаление сущности (AU-02).
             eventPublisher.publishEvent(new AuditEvent(
                     (Long) id, entity.getClass().getSimpleName(), "DELETE",
-                    formatState(propertyNames, state), null, currentActor(), null,
-                    AuditContext.current()));
+                    formatState(propertyNames, state), null, currentActor(), entity));
         }
         Interceptor.super.onRemove(entity, id, state, propertyNames, types);
     }
@@ -63,16 +67,27 @@ public class AuditInterceptor implements Interceptor {
     public boolean onFlushDirty(Object entity, Object id, Object[] currentState,
                                 Object[] previousState, String[] propertyNames, Type[] types) {
         if (entity instanceof Auditable) {
+            int n = FLUSH_LOGGED.incrementAndGet();
+            if (n <= 5) {
+                log.info("AUDIT-INTERCEPTOR #{}: UPDATE {} id={} actor={}",
+                        n, entity.getClass().getSimpleName(), id, currentActor());
+            } else {
+                log.debug("AUDIT-INTERCEPTOR: UPDATE {} id={}",
+                        entity.getClass().getSimpleName(), id);
+            }
+            // ФИКС entity_name (AU-02): седьмой аргумент — САМА сущность.
+            // AuditEvent берёт имя через Auditable.auditName(); при null
+            // имя объекта в журнале оставалось пустым. id для UPDATE уже
+            // известен, поэтому fallback idOf(entity) не задействуется.
             eventPublisher.publishEvent(new AuditEvent(
                     (Long) id, entity.getClass().getSimpleName(), "UPDATE",
                     formatState(propertyNames, previousState),
                     formatState(propertyNames, currentState),
-                    currentActor(), null, AuditContext.current()));
+                    currentActor(), entity));
         }
         return Interceptor.super.onFlushDirty(entity, id, currentState, previousState,
                 propertyNames, types);
     }
-
     /** P1-3 (T-19): name=value; секреты — "***"; одно значение <= 200 символов. */
     private String formatState(String[] propertyNames, Object[] state) {
         if (propertyNames == null || state == null) return null;
@@ -91,14 +106,19 @@ public class AuditInterceptor implements Interceptor {
         return sb.toString();
     }
 
-    /** toString без переносов строк; lazy-прокси не дёргаем (ошибка -> имя класса). */
+    /**
+     * toString без переносов строк; lazy-прокси и сбойные toString не роняют аудит.
+     * Ловим Throwable, а не Exception: рекурсивный toString сущности бросает
+     * StackOverflowError (Error) — мимо catch(Exception) он валил HTTP-запрос
+     * при переименовании узла иерархии. Аудит best-effort: имя класса вместо падения.
+     */
     private String safeToString(Object o) {
         if (o == null) return "null";
         try {
             String s = String.valueOf(o);
             if (s.length() > 200) s = s.substring(0, 200) + "…";
             return s.replace("\r", " ").replace("\n", " ");
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return "<" + e.getClass().getSimpleName() + ">";
         }
     }

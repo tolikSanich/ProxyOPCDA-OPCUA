@@ -35,3 +35,4 @@ opc-da-ua-gateway-1.0.0-SNAPSHOT-exec.jar
 !/data/moquette_store.h2
 !/data/0.page
 !/data/.moquette_uuid
+!/code.txt

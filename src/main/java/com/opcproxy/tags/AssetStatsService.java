@@ -94,13 +94,8 @@ public class AssetStatsService {
         }
     }
 
-    /**
-     * Полная пересборка. Атомарна относительно onTagValueUpdated: карты
-     * подменяются целиком под тем же монитором, который берёт слушатель.
-     */
     public void rebuildCache() {
         List<AssetStatsUpdatedEvent> outbox = new ArrayList<>();
-
         synchronized (this) {
             Map<Long, NodeStatsDto> newStats = new HashMap<>();
             Map<Long, Long> newTagToNode = new HashMap<>();
@@ -119,13 +114,17 @@ public class AssetStatsService {
                 if (tag.getHierarchyNode() == null || tag.getId() == null) continue;
                 Long nodeId = tag.getHierarchyNode().getId();
                 newTagToNode.put(tag.getId(), nodeId);
+
                 boolean isGood = false;
                 boolean isAlarm = false;
                 TagValueSnapshot snap = tagRegistry.getSnapshot(tag.getId());
                 if (snap != null) {
-                    // ФИКС: та же логика, что в onTagValueUpdated — транспорт + качество
-                    isGood = snap.subscriptionState() == SubscriptionState.CONNECTED
-                            && Quality.of(snap.quality()).isGood();
+                    // Статическая форма: вызывает только аксессоры снимка.
+                    // Instance-метод snap.statsGood() на mock(TagValueSnapshot)
+                    // возвращал false по умолчанию (inline mock maker мокает записи)
+                    // и обнулял goodTags. Предикат остаётся единым — в TagValueSnapshot.
+                    isGood = TagValueSnapshot.statsGood(
+                            snap.subscriptionState(), snap.quality());
                     isAlarm = isAlarm(snap.attributes());
                 }
                 newStates.put(tag.getId(), new TagState(isGood, isAlarm));
@@ -142,16 +141,13 @@ public class AssetStatsService {
             lastStates.clear();
             lastStates.putAll(newStates);
 
-            // Событие на КАЖДЫЙ узел: пустой обязан получить нули, иначе
-            // UA-узел сохранит прежнее значение (updateStat только обновляет).
+            // Событие на КАЖДЫЙ узел: пустой обязан получить нули.
             for (Long nodeId : allNodeIds) {
                 outbox.add(new AssetStatsUpdatedEvent(nodeId,
                         statsCache.getOrDefault(nodeId, NodeStatsDto.EMPTY)));
             }
         }
-
-        // Публикация вне лока: AddressSpaceBuilder.updateStat не должен
-        // удерживать монитор статистики.
+        // Публикация вне лока.
         outbox.forEach(eventPublisher::publishEvent);
     }
 
@@ -165,11 +161,11 @@ public class AssetStatsService {
         Long nodeId = tagToNodeMap.get(tagId);
         if (nodeId == null) return;
 
-        // ФИКС: тег считается Good только если транспорт активен И качество Good.
-        // FORCE_GOOD маскирует качество в UA/MQTT/UI, но не должно маскировать в статистике:
-        // Bad_DeviceFailure + FORCE_GOOD → subscriptionState=ERROR → статистика Bad.
-        boolean newIsGood = event.getSubscriptionState() == SubscriptionState.CONNECTED
-                && Quality.of(event.getQuality()).isGood();
+        // Единый предикат из TagValueSnapshot — тот же, что в rebuildCache
+        // и в HierarchyStatsVerifier. FORCE_GOOD не маскирует статистику:
+        // Bad_DeviceFailure + FORCE_GOOD → subscriptionState=ERROR → Bad.
+        boolean newIsGood = TagValueSnapshot.statsGood(
+                event.getSubscriptionState(), event.getQuality());
         boolean newIsAlarm = isAlarm(event.getAttributes());
 
         TagState prev = lastStates.get(tagId);
@@ -180,6 +176,10 @@ public class AssetStatsService {
         boolean oldIsAlarm = prev != null && prev.isAlarm();
         lastStates.put(tagId, new TagState(newIsGood, newIsAlarm));
 
+        // ФИКС: вычитаемое аларм-дельты было инвертировано — (oldIsAlarm ? 0 : 1).
+        // Из-за этого false→true давало 0 (аларм не появлялся), true→false тоже 0
+        // (не снимался), а неизменные состояния давали ±1. ActiveAlarms в UA
+        // обновлялся только полной пересборкой кэша.
         applyDelta(nodeId, 0,
                 (newIsGood ? 1 : 0) - (oldIsGood ? 1 : 0),
                 (newIsGood ? 0 : 1) - (oldIsGood ? 0 : 1),

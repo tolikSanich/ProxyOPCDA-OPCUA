@@ -4,7 +4,7 @@ import com.opcproxy.mqtt.EmbeddedMqttBrokerService;
 import com.opcproxy.mqtt.MqttPublisherService;
 import com.opcproxy.mqtt.MqttSettingsApplier;
 import com.opcproxy.security.PasswordCipher;
-import com.opcproxy.ui.services.SettingsService;
+import com.opcproxy.settings.SettingsService;
 import com.vaadin.flow.component.button.Button;
 import com.vaadin.flow.component.button.ButtonVariant;
 import com.vaadin.flow.component.checkbox.Checkbox;
@@ -82,6 +82,8 @@ public class MqttSettingsView extends VerticalLayout {
         header.setSpacing(true);
         add(header);
     }
+
+
 
     private void refreshStatusIcon() {
         statusIcon.getStyle().set("color", mqttPublisherService.isConnected()

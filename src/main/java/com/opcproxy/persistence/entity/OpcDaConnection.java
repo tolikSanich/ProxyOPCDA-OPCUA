@@ -124,7 +124,8 @@ public class OpcDaConnection implements Auditable {
 
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
-
+    @Override
+    public String auditName() { return name; }
     @PrePersist
     protected void onCreate() {
         createdAt = LocalDateTime.now();

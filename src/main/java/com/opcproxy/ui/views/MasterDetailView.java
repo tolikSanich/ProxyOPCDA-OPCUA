@@ -93,6 +93,11 @@ import java.util.*;
 public class MasterDetailView extends VerticalLayout {
 
     private static final long PLANT_UNASSIGNED_ID = -1L;
+    /** Троттлинг перерисовки строк: компонентные рендереры дороги. */
+    private static final long ROW_REFRESH_MS = 1000;
+    /** Потолок строк за проход ≈ видимые строки грида + запас. */
+    private static final int MAX_ROWS_PER_PASS = 120;
+    private volatile long lastRowRefreshAt;
 
     private final transient TagConfigBroadcaster tagConfigBroadcaster;
     private final transient HistoryQueryService historyQueryService;
@@ -117,7 +122,8 @@ public class MasterDetailView extends VerticalLayout {
     private final ListDataProvider<OpcDaConnection> masterProvider =
             new ListDataProvider<>(new ArrayList<>());
     private final ListDataProvider<Tag> detailProvider = new ListDataProvider<>(new ArrayList<>());
-
+    /** Колонки UA/MQTT ставятся ровно один раз за жизнь грида. */
+    private boolean publicationColumnsInstalled = false;
     private final TextField serverFilter = new TextField();
     private final ComboBox<ConnectionState> serverStatusFilter = new ComboBox<>();
     private final TextField tagFilter = new TextField();
@@ -475,48 +481,10 @@ public class MasterDetailView extends VerticalLayout {
         masterGrid.addSelectionListener(e -> e.getFirstSelectedItem()
                 .ifPresentOrElse(this::selectServer, this::clearServerSelection));
 
-//        GridContextMenu<OpcDaConnection> menu = masterGrid.addContextMenu();
-//        menu.addItem("Правка", e -> e.getItem().ifPresent(c ->
-//                connectionsDialog.edit(connectionService.findById(c.getId()).orElse(null))));
-//        menu.addItem("Копировать сервер…", e -> e.getItem().ifPresent(this::copyServerDialog));
-//        menu.addItem("Удалить сервер", e -> e.getItem().ifPresent(this::confirmDeleteServer));
-//        menu.addItem("Удалить все теги сервера", e -> e.getItem()
-//                .ifPresent(this::confirmDeleteAllTagsOfServer));
-//        menu.addItem("Удалить ВСЕ серверы", e -> confirmDeleteAllServers());
-//        menu.addComponent(new Hr());
-//        menu.addItem("Импорт серверов из CSV…", e -> openServerImportDialog());
-//        menu.addItem("Импорт конфигурации arOPC…", e -> openArOpcImportDialog());
-//        menu.addItem("Экспорт серверов в CSV…", e -> exportServersCsv());
-//        menu.addItem("Экспорт тегоов в CSV…", e -> e.getItem().ifPresentOrElse(
-//                this::exportTagsOfServerCsv, this::exportAllTagsCsv));
-//        menu.addComponent(new Hr());
-//        menu.addItem("Включить", e -> e.getItem().ifPresent(c -> {
-//            connectionService.setEnabled(c.getId(), true);
-//            refreshMaster();
-//            refreshDetail();
-//        }));
-//        menu.addItem("Выключить", e -> e.getItem().ifPresent(c -> {
-//            connectionService.setEnabled(c.getId(), false);
-//            refreshMaster();
-//            refreshDetail();
-//        }));
-//        menu.addItem("Включить все теги", e -> e.getItem().ifPresent(c -> {
-//            tagService.setEnabledByConnection(c.getId(), true);
-//            refreshDetail();
-//            refreshMaster();
-//        }));
-//        menu.addItem("Выключить все теги", e -> e.getItem().ifPresent(c -> {
-//            tagService.setEnabledByConnection(c.getId(), false);
-//            refreshDetail();
-//            refreshMaster();
-//        }));
-//        menu.addComponent(new Hr());
-//        menu.addItem("Force Disconnect / Reconnect", e -> e.getItem().ifPresent(c -> {
-//            connectionManager.toggleForceDisconnect(c.getId());
-//            refreshMaster();
-//        }));
+
         installMasterContextMenu();
     }
+
     private void buildDetailGrid() {
         detailGrid.setSizeFull();
         detailGrid.addThemeVariants(GridVariant.LUMO_COMPACT, GridVariant.LUMO_ROW_STRIPES);
@@ -570,23 +538,33 @@ public class MasterDetailView extends VerticalLayout {
         menu.addItem(menuItem(VaadinIcon.CHART, "История (БД)"),
                 e -> e.getItem().ifPresent(this::openHistory));
         menu.addComponent(new Hr());
-        GridMenuItem<Tag> unfreeze = menu.addItem(menuItem(VaadinIcon.CHECK_CIRCLE, "Разморозить"),
+        // Пара toggle рядом: раньше «Разморозить» стоял до «Аудит», а
+        // «Заморозить» после — оператор искал их в разных местах меню.
+        GridMenuItem<Tag> unfreeze = menu.addItem(
+                menuItem(VaadinIcon.CHECK_CIRCLE, "Разморозить"),
                 e -> e.getItem().ifPresent(t -> toggleTag(t, true)));
-        // SNOWFLAKE отсутствует в VaadinIcon 25 — используем PAUSE
+        GridMenuItem<Tag> freeze = menu.addItem(
+                menuItem(VaadinIcon.PAUSE, "Заморозить"),
+                e -> e.getItem().ifPresent(t -> toggleTag(t, false)));
         menu.addComponent(new Hr());
         GridMenuItem<Tag> auditItem = menu.addItem(
                 menuItem(VaadinIcon.CLIPBOARD_CHECK, "Аудит тега"),
                 e -> e.getItem().ifPresent(this::openTagAudit));
-        auditItem.setEnabled(isAdmin());
-        GridMenuItem<Tag> freeze = menu.addItem(menuItem(VaadinIcon.PAUSE, "Заморозить"),
-                e -> e.getItem().ifPresent(t -> toggleTag(t, false)));
-        menu.addOpenedChangeListener(ev -> {
-            Tag t = detailGrid.asSingleSelect().getValue();
-            boolean on = t != null && Boolean.TRUE.equals(t.getEnabled());
-            unfreeze.setEnabled(t != null && !on);
-            freeze.setEnabled(t != null && on);
-            installPublicationColumns();
+
+        // ФИКС: доступность считается по строке ПОД КУРСОРОМ. ПКМ не меняет
+        // выделение Grid, поэтому asSingleSelect() давал другой тег: пункты
+        // «Заморозить/Разморозить» включались наоборот либо оба гасли.
+        // Тот же API, что в мастер-меню.
+        menu.setDynamicContentHandler(t -> {
+            boolean row = t != null;
+            boolean on = row && Boolean.TRUE.equals(t.getEnabled());
+            unfreeze.setEnabled(row && !on);
+            freeze.setEnabled(row && on);
+            auditItem.setEnabled(row && isAdmin());
+            return true;
         });
+
+        installPublicationColumns();
     }
     /** Журнал аудита конфигурации доступен только ADMIN (ТЗ §5.10). */
     @SuppressWarnings("deprecation")
@@ -616,12 +594,7 @@ public class MasterDetailView extends VerticalLayout {
                         "entityType", List.of("Tag"),
                         "entityId", List.of(String.valueOf(t.getId()))))));
     }
-    /** п.2.7: единая настройка «тянется + сортируется» для колонки detail-таблицы. */
-    private static <T> Grid.Column<T> grid2Column(Grid.Column<T> c) {
-        c.setResizable(true);
-        c.setSortable(true);
-        return c;
-    }
+
     /** Пилюля статуса подключения: текст + цвет считаются из кэша, без рефлексии. */
     private com.vaadin.flow.data.renderer.LitRenderer<OpcDaConnection> renderStatus() {
         return com.vaadin.flow.data.renderer.LitRenderer
@@ -803,13 +776,51 @@ public class MasterDetailView extends VerticalLayout {
         };
     }
 
-    /** Две колонки-индикатора маршрута публикации. Вызывается в конце buildDetailGrid(). */
+    /**
+     * Две колонки маршрута публикации.
+     *
+     * <p>LitRenderer вместо ComponentRenderer: refreshItem отправляет только
+     * свойства (JSON), серверные Span не создаются. Прежний pubCell делал
+     * new Span на каждое обновление строки — при тике насоса это тысячи
+     * компонентов в секунду под session-lock (дамп tid 547).
+     *
+     * <p>Вызывается ровно один раз в конце buildDetailGrid(); guard делает
+     * любой повторный вызов no-op (Vaadin накапливает колонки, не заменяет).
+     */
     private void installPublicationColumns() {
-        detailGrid.addComponentColumn(t -> pubCell(uaPublished(t), uaWhy(t)))
-                .setHeader("UA").setWidth("56px").setFlexGrow(0).setResizable(false);
-        detailGrid.addComponentColumn(t -> pubCell(mqttPublished(t), mqttWhy(t)))
-                .setHeader("MQTT").setWidth("66px").setFlexGrow(0).setResizable(false);
+        if (publicationColumnsInstalled) {
+            return;
+        }
+        publicationColumnsInstalled = true;
+        detailGrid.addColumn(pubRenderer(
+                        MasterDetailView::uaPublished, MasterDetailView::uaWhy))
+                .setHeader("UA").setWidth("52px").setFlexGrow(0);
+        detailGrid.addColumn(pubRenderer(
+                        MasterDetailView::mqttPublished, MasterDetailView::mqttWhy))
+                .setHeader("MQTT").setWidth("62px").setFlexGrow(0);
     }
+
+    /**
+     * Общий рендерер индикатора публикации: ✓ зелёный / ✕ серый + tooltip.
+     *
+     * <p>why типизирован как ValueProvider, а не java.util.function.Function:
+     * LitRenderer.withProperty принимает именно ValueProvider (он не наследует
+     * Function), поэтому передача Function давала ошибку компиляции.
+     * Лямбды mark/color получают целевой тип из контекста и работают как есть.
+     */
+    private static LitRenderer<Tag> pubRenderer(
+            java.util.function.Predicate<Tag> on,
+            com.vaadin.flow.function.ValueProvider<Tag, String> why) {
+        return LitRenderer.<Tag>of(
+                        "<span style=\"font-weight:700;color:${item.color}\" "
+                                + "title=\"${item.why}\">${item.mark}</span>")
+                .withProperty("mark", t -> on.test(t) ? "✓" : "✕")
+                .withProperty("color", t -> on.test(t)
+                        ? "var(--lumo-success-text-color)"
+                        : "var(--lumo-tertiary-text-color)")
+                .withProperty("why", why);
+    }
+
     /** Опубликован ли тег хоть куда-то: учитывает флаги тега И его сервера. */
     private static boolean published(Tag t) {
         OpcDaConnection c = t.getConnection();
@@ -943,16 +954,20 @@ public class MasterDetailView extends VerticalLayout {
 
     private void refreshDetail() {
         List<Tag> rows = visibleTags();
-        // ФИКС: тот же дефект копии — наполняем провайдер напрямую.
+        // Наполняем backing-коллекцию провайдера напрямую (копия не работает).
         detailProvider.getItems().clear();
         detailProvider.getItems().addAll(rows);
         detailProvider.refreshAll();
         detailCaption.setText("теги " + rows.size() + " из " + tagSnapshot.size());
-        if (rows.isEmpty()) {
+        Tag cur = card.shownTag();
+        if (cur == null) {
             return;
         }
-        Tag cur = card.shownTag();
-        if (cur != null && rows.stream().noneMatch(t -> Objects.equals(t.getId(), cur.getId()))) {
+        // Пустая выборка — тоже «тег не виден»: раньше ранний return
+        // оставлял карточку с тегом, которого в таблице уже нет.
+        boolean stillVisible = rows.stream()
+                .anyMatch(t -> Objects.equals(t.getId(), cur.getId()));
+        if (!stillVisible) {
             detailGrid.deselectAll();
             card.showPlaceholder();
         }
@@ -1242,7 +1257,7 @@ public class MasterDetailView extends VerticalLayout {
                 .filter(t -> t.getConnection() != null && Objects.equals(c.getId(),
                         t.getConnection().getId())).count();
         if (count == 0) {
-            notify("У сервера нет тегоов", NotificationVariant.INFO);
+            notify("У сервера нет тегов", NotificationVariant.INFO);
             return;
         }
         ConfirmDialog d = new ConfirmDialog();
@@ -1487,6 +1502,7 @@ public class MasterDetailView extends VerticalLayout {
             snapshotDirty = false;
             reloadPlantFilterItems();
             refreshMaster();
+            lastRowRefreshAt = 0;   // после пересборки снапшота рисуем сразу
             return;
         }
         if (tagSnapshot.isEmpty()) {
@@ -1496,14 +1512,31 @@ public class MasterDetailView extends VerticalLayout {
         if (changed.isEmpty()) {
             return;
         }
-        int rows = 0;
-        for (Tag t : detailProvider.getItems()) {
-            if (t.getId() != null && changed.contains(t.getId()) && rows++ < 400) {
-                detailProvider.refreshItem(t);
-            }
-        }
+        // Карточка и счётчики — точечные setText, без пересоздания компонентов.
         card.updateLive();
         refreshServerRows(changed.size());
+
+        // ФИКС зависания (дамп tid 547): refreshItem пересоздаёт ВСЕ
+        // component-колонки строки (new Span -> Component.<init> -> рефлексия @Tag).
+        // При тике 250 мс и кап 400 это ~9600 компонентов/с под session-lock —
+        // carrier виртуального потока pinned, GC в шторме, UI не отвечает.
+        // Троттлинг + кап по видимым строкам снижают нагрузку на порядок.
+        long now = System.currentTimeMillis();
+        if (now - lastRowRefreshAt < ROW_REFRESH_MS) {
+            return;
+        }
+        lastRowRefreshAt = now;
+
+        int rows = 0;
+        for (Tag t : detailProvider.getItems()) {
+            if (rows >= MAX_ROWS_PER_PASS) {
+                break;
+            }
+            if (t.getId() != null && changed.contains(t.getId())) {
+                detailProvider.refreshItem(t);
+                rows++;
+            }
+        }
     }
 
     /** Статус/счётчики серверов меняются редко: обновляем только сдвинувшиеся строки. */
