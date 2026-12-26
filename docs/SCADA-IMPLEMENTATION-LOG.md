@@ -297,3 +297,32 @@ ScadaStateEvaluatorTest:70 и :284 — constructor cannot be applied, actual/for
 на клиенте), поэтому отдельных тестов на него в ScadaStateEvaluatorTest нет —
 проверяется в клиентском движке (курсоры/хэндлы).
 
+## Пакет 4.5 — v0.4.5-scada · «Перенос и растягивание заработали» — ВЫДАН
+
+Четыре независимые причины (каждой достаточно, чтобы жест не работал):
+| # | Место | Причина | Правка |
+|---|---|---|---|
+1 | _shapeDown() | _render() в конце pointerdown сносил <svg> вместе со взятым на нём setPointerCapture | _render убран; красится только слой выделения |
+2 | _bindSvg() | pointermove/up висели на пересоздаваемом <svg> | перенесены на ХОСТ (в конструктор), захват тоже на хосте |
+3 | ScadaView.onSelected | canvas.highlight(id) — серверный round-trip посреди жеста, снова _render() | highlight только в режиме выполнения |
+4 | _units() | деление на clientWidth игнорировало preserveAspectRatio (letterbox) и transform вьюпорта → dx после snap = 0 | getScreenCTM().inverse() + DOMPoint |
+
+Дополнительно:
+- выделение и рамка поиска — слои #sel-layer / #hl-layer (точечная перерисовка,
+  SVG и слушатели фигур не пересоздаются);
+- local-first: геометрия применяется на клиенте сразу, сервер только запоминает.
+  applyMove/onBgMoved/onBgResized/смена режима больше НЕ зовут pushScreen():
+  он слал setScreen, который сбрасывал _scale/_pan в 1/0 после каждой правки;
+- setScreen/setEditorMode, пришедшие во время жеста, откладываются (_deferred)
+  и применяются в _up;
+- touch-action:none на хосте + preventDefault в жестах — браузерные
+  жесты/выделение текста не перехватывают указатель.
+
+ПРАВИЛО (в свод клиентских правил): при pointerdown НЕЛЬЗЯ пересоздавать
+поддерево, содержащее цель события или носителя setPointerCapture.
+Слушатели непрерывных жестов (move/up/cancel) вешать на стабильный
+предок, а не на перерисовываемый узел.
+Координаты SVG брать через getScreenCTM().inverse(), а не через
+отношение clientX/clientWidth — viewBox + preserveAspectRatio дают
+letterbox, и наивная формула молча обнуляет малые смещения.
+

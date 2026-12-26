@@ -392,13 +392,13 @@ public class ScadaView extends VerticalLayout {
     private Component buildBody() {
         canvas.onSelected(id -> {
             explication.pick(id);
-            canvas.highlight(id);
-        });
-        canvas.onMoved(m -> {
-            if (canEdit && editorOn) {
-                applyMove(m);
+            // Рамка поиска — только в выполнении: в конструкторе серверный
+            // highlight прилетал посреди перетаскивания и рвал жест.
+            if (!editorOn) {
+                canvas.highlight(id);
             }
         });
+        canvas.onMoved(this::applyMove);
         canvas.onNavigate(code -> {
             if (screen != null) {
                 historyCodes.add(screen.code());
@@ -419,9 +419,11 @@ public class ScadaView extends VerticalLayout {
                 return;
             }
             pushUndo();
+            // Клиент уже сдвинул подложку и фигуры локально — сервер только
+            // запоминает. pushScreen() сбросил бы zoom/pan и перерисовал холст.
             screen = screen.shifted(m.dx(), m.dy());
             shapes = new ArrayList<>(screen.shapes());
-            afterStructureChange();
+            updateUndoButtons();
         });
         canvas.onBgResized(scale -> {
             if (!canEdit || !editorOn || screen == null || Double.isNaN(scale)) {
@@ -429,7 +431,7 @@ public class ScadaView extends VerticalLayout {
             }
             pushUndo();
             screen = screen.withBackgroundScale(scale);
-            afterStructureChange();
+            updateUndoButtons();
         });
 
         explication.onPick(id -> canvas.highlight(id));
@@ -585,7 +587,6 @@ public class ScadaView extends VerticalLayout {
     // ------------------------------------------------------------------
     // ПКМ-меню: обработчики (RBAC проверяется здесь)
     // ------------------------------------------------------------------
-
     private void onShapeAction(ScadaCanvasComponent.ShapeAction a) {
         Optional<ScadaShapeDto> opt = shapeById(a.id());
         if (opt.isEmpty()) {
@@ -606,8 +607,9 @@ public class ScadaView extends VerticalLayout {
                 }
                 pushUndo();
                 replaceShape(s.withLocked("locked".equals(a.action())));
-                afterStructureChange();
-                canvas.select(a.id());
+                updateUndoButtons();
+                // Клиент уже применил режим (_setMode). Полная перерисовка
+                // здесь сбрасывала масштаб и рвала следующий жест.
                 Notification.show(switch (a.action()) {
                     case "move" -> "Переместить: курсор-рука, тяните объект левой кнопкой";
                     case "resize" -> "Растянуть: курсоры-стрелки на восьми границах объекта";
@@ -628,6 +630,7 @@ public class ScadaView extends VerticalLayout {
         }
     }
 
+
     private void onBgAction(String action) {
         if (!canEdit || !editorOn || screen == null) {
             return;
@@ -639,7 +642,8 @@ public class ScadaView extends VerticalLayout {
             case "move", "resize", "locked" -> {
                 pushUndo();
                 screen = screen.withBackgroundLocked("locked".equals(action));
-                pushScreen();
+                updateUndoButtons();
+                // Режим уже применён клиентом; pushScreen() сбросил бы zoom/pan.
                 Notification.show(switch (action) {
                     case "move" -> "Подложка: курсор-рука, тяните — фигуры едут вместе с ней";
                     case "resize" -> "Подложка: тяните угловой маркер для масштаба";
@@ -919,8 +923,13 @@ public class ScadaView extends VerticalLayout {
         }).open());
     }
 
+    /**
+     * Геометрия уже применена на клиенте (local-first): сервер только
+     * запоминает её в модели. Никакого pushScreen() — он сбрасывал
+     * zoom/pan и пересоздавал SVG сразу после жеста.
+     */
     private void applyMove(ScadaCanvasComponent.Move m) {
-        if (Double.isNaN(m.x()) || Double.isNaN(m.y())) {
+        if (!canEdit || !editorOn || Double.isNaN(m.x()) || Double.isNaN(m.y())) {
             return;
         }
         shapeById(m.id()).ifPresent(s -> {
@@ -928,8 +937,7 @@ public class ScadaView extends VerticalLayout {
             replaceShape(s.withBounds(m.x(), m.y(),
                     Double.isNaN(m.width()) ? s.width() : m.width(),
                     Double.isNaN(m.height()) ? s.height() : m.height()));
-            afterStructureChange();
-            canvas.select(m.id());
+            updateUndoButtons();
         });
     }
 
