@@ -172,6 +172,7 @@ public class ScadaExplicationPanel extends Div {
     }
 
     /** Подсветка выбранной фигуры (со стороны холста). */
+    /** Подсветка выбранной фигуры (со стороны холста). */
     public void pick(String shapeId) {
         picked = shapeId;
         Row r = shapeId == null ? null : byId.get(shapeId);
@@ -179,9 +180,21 @@ public class ScadaExplicationPanel extends Div {
         try {
             if (r == null) {
                 grid.deselectAll();
-            } else {
-                grid.select(r);
-                grid.scrollToIndex(Math.max(0, provider.getItems().indexOf(r)));
+                return;
+            }
+            grid.select(r);
+            // ListDataProvider.getItems() отдаёт Collection, а не List —
+            // indexOf недоступен. Порядок итерации совпадает с порядком строк
+            // (backing-коллекция — ArrayList), поэтому индекс считаем проходом.
+            // Сравнение по идентичности: Row не переопределяет equals,
+            // а из byId приходит тот же экземпляр, что лежит в провайдере.
+            int index = 0;
+            for (Row row : provider.getItems()) {
+                if (row == r) {
+                    grid.scrollToIndex(index);
+                    break;
+                }
+                index++;
             }
         } finally {
             guard = false;
