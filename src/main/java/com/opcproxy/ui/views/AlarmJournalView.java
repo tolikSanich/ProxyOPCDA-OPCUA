@@ -92,6 +92,9 @@ public class AlarmJournalView extends VerticalLayout {
     private final IntegerFieldHolder liveSec = new IntegerFieldHolder();
 
     private final Grid<Event> grid = new Grid<>();
+    /** Шапка экрана: скрывается при встраивании в мнемосхему. */
+    private Component headerBar;
+
     private final Span stats = new Span();
     private List<Event> rows = List.of();
     private ScheduledExecutorService tail;
@@ -110,7 +113,6 @@ public class AlarmJournalView extends VerticalLayout {
         this.tags = tags;
         this.props = props;
         this.auth = auth;
-
         setSizeFull();
         setPadding(false);
         setSpacing(false);
@@ -119,7 +121,8 @@ public class AlarmJournalView extends VerticalLayout {
         reloadHierarchy();
         Component content = body();
         decorateGrid();
-        add(header(), toolbar(), content);
+        headerBar = header();
+        add(headerBar, toolbar(), content);
         expand(content);
     }
     /** Компактная тема экрана (п.1): метрики Lumo уменьшаются в пределах вью. */
@@ -135,7 +138,20 @@ public class AlarmJournalView extends VerticalLayout {
                 .set("--lumo-space-s", "6px")
                 .set("--lumo-space-m", "10px");
     }
-
+    /**
+     * Режим встраивания (мнемосхема SCADA): градиентная шапка скрыта,
+     * отступы убраны, фон нейтральный — журнал занимает выделенную область
+     * и не спорит с хромом мнемосхемы. Фильтры, квитирование и live-хвост
+     * работают ровно как на отдельном экране.
+     */
+    public void setEmbeddedMode(boolean embedded) {
+        if (headerBar != null) {
+            headerBar.setVisible(!embedded);
+        }
+        getStyle().set("background", embedded ? "#f4f7fb" : "linear-gradient(180deg,#f7f9fc,#eef2f7)");
+        setPadding(false);
+        setSpacing(false);
+    }
     /** Карты «узел → путь», «тег → узел» и список для фильтра иерархии. */
     private void reloadHierarchy() {
         List<HierarchyNodeDto> dtos = hierarchy.findAllDtos();

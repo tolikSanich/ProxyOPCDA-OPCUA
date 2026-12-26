@@ -4,6 +4,7 @@ import com.opcproxy.ui.components.UserMenu;
 import com.opcproxy.ui.security.UiRoles;
 import com.opcproxy.ui.services.UserService;
 import com.opcproxy.ui.views.*;
+import com.opcproxy.ui.views.scada.ScadaView;
 import com.vaadin.flow.component.applayout.AppLayout;
 import com.vaadin.flow.component.html.H1;
 import com.vaadin.flow.component.icon.VaadinIcon;
@@ -61,6 +62,7 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
     private void createDrawer() {
         VerticalLayout drawerLayout = new VerticalLayout();
         drawerLayout.addClassNames(LumoUtility.Padding.MEDIUM, LumoUtility.Gap.MEDIUM);
+
         SideNav nav = new SideNav();
 
         // Общие для всех аутентифицированных (просмотр)
@@ -68,6 +70,8 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
         nav.addItem(new SideNavItem("Иерархия", HierarchyView.class, VaadinIcon.SITEMAP.create()));
         nav.addItem(new SideNavItem("Тренды", TrendsView.class, VaadinIcon.CHART.create()));
         nav.addItem(new SideNavItem("Журнал алармов", AlarmJournalView.class, VaadinIcon.BELL.create()));
+        // SCADA: просмотр всем, конструктор внутри экрана под UiRoles.canEdit()
+        nav.addItem(new SideNavItem("Мнемосхемы", ScadaView.class, VaadinIcon.DASHBOARD.create()));
 
         // ADMIN + OPERATOR: экраны с мутациями (импорт CSV, управление брокером)
         if (UiRoles.canEdit()) {
@@ -75,17 +79,12 @@ public class MainLayout extends AppLayout implements RouterLayout, BeforeEnterOb
             nav.addItem(new SideNavItem("Панель MQTT", MqttDashboardView.class));
         }
 
-        // Только ADMIN (ТЗ §5.10): пользователи, справочник кредов, аудит,
-        // настройки, приёмка, миграция. Дублируется аннотациями на views —
-        // прямой ввод URL тоже отсекается NavigationAccessControl.
+        // Только ADMIN (ТЗ §5.10)
         if (UiRoles.isAdmin()) {
             nav.addItem(new SideNavItem("Пользователи", UsersView.class));
             nav.addItem(new SideNavItem("Учётные записи OPC", UsersOpcView.class));
             nav.addItem(new SideNavItem("Аудит", AuditView.class));
             nav.addItem(new SideNavItem("Настройки", SettingsView.class));
-//            nav.addItem(new SideNavItem("Приёмка", AcceptanceView.class, VaadinIcon.CLIPBOARD_CHECK.create()));
-//            nav.addItem(new SideNavItem("Миграция учётных данных",
-//                    CredentialsMigrationView.class, VaadinIcon.KEY.create()));
         }
 
         drawerLayout.add(nav);

@@ -20,7 +20,6 @@ import com.vaadin.flow.component.orderedlayout.VerticalLayout;
 import com.vaadin.flow.component.tabs.Tab;
 import com.vaadin.flow.component.tabs.Tabs;
 import com.vaadin.flow.component.upload.Upload;
-import com.vaadin.flow.component.upload.receivers.MemoryBuffer;
 import com.vaadin.flow.server.streams.UploadHandler;
 import com.vaadin.flow.theme.lumo.LumoUtility;
 import lombok.extern.slf4j.Slf4j;
@@ -67,7 +66,6 @@ public class CertificateManagerView extends VerticalLayout {
 
     private final Grid<CertificateInfo> trustedGrid = new Grid<>();
     private final Upload uploadTrusted = new Upload();
-    private final MemoryBuffer trustedBuffer = new MemoryBuffer();
     private final Button refreshTrustedButton = new Button("Обновить", new Icon(VaadinIcon.REFRESH));
 
     private final Grid<CertificateInfo> rejectedGrid = new Grid<>();

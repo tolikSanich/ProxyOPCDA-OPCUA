@@ -118,11 +118,7 @@ public class AuditService {
         }
         return rows.size();
     }
-    /** Простейший escape для JSON-значения (только кавычки и обратный слэш). */
-    private static String escape(String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
-    }
+
 
     private Long idOf(Object entity) {
         if (entity instanceof Auditable a && a.getId() != null) return a.getId();

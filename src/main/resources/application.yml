@@ -63,7 +63,7 @@ springdoc:
 
 app:
   https:
-    enabled: true                       # true → TLS на app.https.port, HTTP-порт не слушается
+    enabled: false                       # true → TLS на app.https.port, HTTP-порт не слушается
     port: 8443
     keystore: pki/https/keystore.pfx
     keystore-password: ${HTTPS_KEYSTORE_PASSWORD:changeit}   # ПРОД: только env

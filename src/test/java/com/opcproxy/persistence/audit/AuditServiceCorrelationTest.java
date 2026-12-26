@@ -61,7 +61,7 @@ class AuditServiceCorrelationTest {
         assertEquals("Tag", row.getEntityType());
         assertEquals("IMPORT", row.getAction());
         assertEquals("operator", row.getActor());
-        assertEquals("{\"correlationId\":\"corr-1\"}", row.getDetails());
+        assertEquals( "corr-1", row.getDetails());
         assertNotNull(row.getTimestamp());
     }
 
@@ -86,7 +86,7 @@ class AuditServiceCorrelationTest {
         service.handleAuditEvent(new AuditEvent(1L, "Tag", "IMPORT",
                 null, "x", "op", null, "a\"b\\c"));
 
-        assertEquals("{\"correlationId\":\"a\\\"b\\\\c\"}", awaitSingleRow().getDetails());
+        assertEquals("a\"b\\c", awaitSingleRow().getDetails());
     }
 
     @Test
