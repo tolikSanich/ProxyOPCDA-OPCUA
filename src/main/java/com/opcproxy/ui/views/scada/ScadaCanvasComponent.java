@@ -190,12 +190,30 @@ public class ScadaCanvasComponent extends Component {
         call("this.highlight($0)", highlightedId == null ? "" : highlightedId);
     }
 
+    /** Подтверждение режима правки фигуры без полной перерисовки холста. */
+    public void setShapeMode(String shapeId, String mode) {
+        if (shapeId == null || shapeId.isBlank()) {
+            return;
+        }
+        call("this.setShapeMode($0,$1)", shapeId, mode);
+    }
+
+    /** Подтверждение режима подложки без сброса zoom/pan. */
+    public void setBgMode(String mode) {
+        call("this.setBgMode($0)", mode);
+    }
+
     public String selectedId() {
         return selectedId;
     }
 
     public void unlockAudio() {
         call("this.unlockAudio()");
+    }
+
+    /** Прослушивание звука из инспектора правила (1.6 с, независимо от mute). */
+    public void previewSound(SoundType type) {
+        call("this.previewSound($0)", type == null ? SoundType.NONE.name() : type.name());
     }
 
     public void fit() {

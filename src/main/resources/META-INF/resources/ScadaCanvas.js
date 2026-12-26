@@ -2,29 +2,27 @@
  * SVG-движок мнемосхем SCADA. Custom Element БЕЗ импортов: файл читается
  * с classpath и исполняется через executeJs.
  *
- * ПОЧЕМУ ПЕРЕНОС/РАСТЯГИВАНИЕ НЕ РАБОТАЛИ (четыре причины, каждая достаточна):
- *  1. _shapeDown() звал _render(), который сносивал <svg> вместе с взятым
- *     на нём setPointerCapture — захват терялся, цель pointerdown удалялась;
- *  2. pointermove/up висели на <svg>, пересоздаваемом при каждом _render();
- *  3. серверный highlight() прилетал посреди жеста и снова звал _render(),
- *     стирая transform перетаскиваемой фигуры;
- *  4. _units() игнорировал preserveAspectRatio (letterbox) и transform
- *     вьюпорта — dx после snap часто равнялся нулю.
+ * КРИТИЧЕСКИЕ ИСПРАВЛЕНИЯ:
+ *  1. Константа стилей переименована CSS -> STYLES. Прежнее имя затеняло
+ *     глобальный window.CSS, поэтому CSS.escape(sid) бросал TypeError inside
+ *     _applyOne — цвет фигуры и live-подпись не применялись ВООБЩЕ,
+ *     а серверная экспликация продолжала подсвечиваться.
+ *  2. pointermove/up/cancel и setPointerCapture — на ХОСТЕ, который не
+ *     пересоздаётся. Раньше они висели на <svg>, сносиваемом _render()
+ *     прямо в pointerdown: захват терялся, перенос/растягивание срывались.
+ *  3. Координаты — getScreenCTM().inverse(): учитывает viewBox, letterbox
+ *     от preserveAspectRatio и zoom/pan. Наивное деление на clientWidth
+ *     обнуляло малые смещения после snap.
+ *  4. Рамка и маркер подложки рисуются и БЕЗ файла подложки — иначе
+ *     «Растянуть» было нечем взять.
  *
- * КАК УСТРОЕНО ТЕПЕРЬ:
- *  - pointermove/up/cancel и захват указателя — на ХОСТЕ (не пересоздаётся);
- *  - выделение/рамка поиска — слои #sel-layer / #hl-layer, точечная перерисовка;
- *  - координаты — getScreenCTM().inverse(): viewBox + letterbox + zoom/pan;
- *  - правка применяется локально и сразу, сервер только сохраняет:
- *    во время жеста нет ни одного round-trip, масштаб не сбрасывается.
- *
- * Инварианты: F1 blink на геометрии; F2 звук из payload.sound;
- * F5 подложка <image href=data:...>; D4 общая фаза мигания.
+ * СЕМАНТИКА ФИКСАЦИИ: locked-фигура привязана к подложке/контейнеру и
+ * едет вместе с ней; незакреплённая остаётся на месте при сдвиге фона.
  */
 (function () {
     if (customElements.get('scada-canvas')) return;
 
-    const CSS = `
+    const STYLES = `
     :host{display:block;width:100%;height:100%;overflow:hidden;position:relative;
           user-select:none;touch-action:none;
           --chrome:#10151c; --menu-bg:#232c37; --menu-fg:#e6edf5;
@@ -40,7 +38,10 @@
     .geo-text{fill:var(--fill,#37474F);stroke:none;font:600 14px sans-serif}
     .lbl{fill:#10202b;font:600 12px sans-serif;text-anchor:middle;
          dominant-baseline:central;pointer-events:none}
-    .live{fill:#0d47a1;font:700 12px monospace;text-anchor:middle;pointer-events:none}
+    .live{fill:#0d47a1;font:700 13px var(--lumo-font-family-mono,monospace);
+          text-anchor:middle;pointer-events:none;paint-order:stroke;
+          stroke:#ffffff;stroke-width:3px;stroke-linejoin:round}
+    :host([theme="dark"]) .live{fill:#7cc4ff;stroke:#0d1219}
     .grp-lbl{fill:#263238;font:700 13px sans-serif;dominant-baseline:hanging;
              pointer-events:none}
     @keyframes scada-fill-kf{0%,49.99%{fill:var(--fill)}
@@ -58,6 +59,7 @@
     :host(.editor) .shape.m-resize{cursor:default}
     :host(.editor) .shape.m-locked{cursor:default}
     .sel{fill:none;stroke:var(--sel);stroke-width:1.5;stroke-dasharray:5 4;pointer-events:none}
+    .lock-badge{fill:var(--sel);font:700 11px sans-serif;pointer-events:none}
     .preview{fill:none;stroke:var(--sel);stroke-width:1;stroke-dasharray:3 3;pointer-events:none}
     .h{fill:var(--sel);stroke:#08202e;stroke-width:1}
     .h-nw,.h-se{cursor:nwse-resize}
@@ -69,11 +71,12 @@
     .hl{fill:none;stroke:var(--hl);stroke-width:3;stroke-dasharray:9 5;
         pointer-events:none;animation:scada-hl 1.1s ease-in-out infinite}
     .bg-frame{fill:none;stroke:var(--sel);stroke-width:1.5;stroke-dasharray:7 5;
-              pointer-events:none}
-    .bg-move{cursor:grab}
-    :host(.dragging) .bg-move{cursor:grabbing}
+              pointer-events:none;opacity:.75}
+    .bg-hit{fill:transparent}
+    :host(.editor) .bg-hit.m-move{cursor:grab}
+    :host(.editor.dragging) .bg-hit.m-move{cursor:grabbing}
     .empty{fill:#90a4ae;font:14px sans-serif;text-anchor:middle}
-    .menu{position:absolute;z-index:60;min-width:216px;padding:4px;
+    .menu{position:absolute;z-index:60;min-width:224px;padding:4px;
           background:var(--menu-bg);color:var(--menu-fg);
           border:1px solid var(--menu-line);border-radius:9px;
           box-shadow:0 14px 34px rgba(0,0,0,.42);
@@ -93,6 +96,11 @@
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 
+    /** escape для селектора: window.CSS недоступен по имени CSS (занято стилями). */
+    const cssEscape = s => (window.CSS && window.CSS.escape)
+        ? window.CSS.escape(String(s))
+        : String(s).replace(/["\\\]\[]/g, '\\$&');
+
     const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
 
     class ScadaCanvas extends HTMLElement {
@@ -102,7 +110,7 @@
             this.attachShadow({ mode: 'open' });
             this._screen = null;
             this._states = new Map();
-            this._modes = new Map();      // id → 'locked' | 'move' | 'resize'
+            this._modes = new Map();
             this._bgMode = 'locked';
             this._editor = false;
             this._selected = null;
@@ -111,11 +119,12 @@
             this._canPaste = false;
             this._scale = 1; this._panX = 0; this._panY = 0;
             this._drag = null; this._pan = null; this._menu = null;
-            this._deferred = null;        // отложенный setScreen/setEditorMode на время жеста
+            this._deferred = null;
             this._audio = null; this._nodes = null; this._sound = 'NONE';
-            this.shadowRoot.innerHTML = '<style>' + CSS + '</style><div id="host"></div>';
+            this._previewNodes = null;
+            this.shadowRoot.innerHTML = '<style>' + STYLES + '</style><div id="host"></div>';
 
-            // КЛЮЧЕВОЕ: слушатели жеста на ХОСТЕ — он переживает любой _render().
+            // Слушатели непрерывного жеста — на стабильном предке.
             this.addEventListener('pointermove', e => this._move(e));
             this.addEventListener('pointerup', e => this._up(e));
             this.addEventListener('pointercancel', e => this._up(e));
@@ -133,6 +142,7 @@
 
         disconnectedCallback() {
             this._stopSound();
+            this._stopPreview();
             this._closeMenu();
             if (this._audio) {
                 try { this._audio.close(); } catch (e) { /* уже закрыт */ }
@@ -159,9 +169,11 @@
             }
             for (const s of list) {
                 if (!this._modes.has(s.id)) this._modes.set(s.id, s.locked ? 'locked' : 'move');
+                else if (s.locked) this._modes.set(s.id, 'locked');
             }
-            if (dto && dto.backgroundLocked !== false) this._bgMode = 'locked';
-            else if (this._bgMode === 'locked') this._bgMode = 'move';
+            this._bgMode = (dto && dto.backgroundLocked === false)
+                ? (this._bgMode === 'locked' ? 'move' : this._bgMode)
+                : 'locked';
             this._render();
             this._applyAll();
         }
@@ -179,12 +191,8 @@
 
         setEditorMode(on) {
             if (this._drag || this._pan) { this._deferred = { editor: !!on }; return; }
-            this._applyEditor(!!on);
-        }
-
-        _applyEditor(on) {
-            this._editor = on;
-            this.classList.toggle('editor', on);
+            this._editor = !!on;
+            this.classList.toggle('editor', this._editor);
             this._closeMenu();
             this._render();
             this._applyAll();
@@ -200,21 +208,24 @@
             this._paintSelection();
         }
 
-        /** Только слой рамки поиска — безопасно даже во время перетаскивания. */
         highlight(id) {
             this._highlight = id || null;
             this._paintHighlight();
         }
 
+        /** Режим правки конкретной фигуры (сервер подтвердил locked). */
+        setShapeMode(id, mode) { this._setMode(id, mode); }
+
+        setBgMode(mode) {
+            this._bgMode = mode || 'locked';
+            this._paintSelection();
+        }
+
         fit() { this._scale = 1; this._panX = 0; this._panY = 0; this._transform(); }
 
         unlockAudio() {
-            if (!this._audio) {
-                const C = window.AudioContext || window.webkitAudioContext;
-                if (!C) return false;
-                this._audio = new C();
-            }
-            if (this._audio.state === 'suspended') this._audio.resume();
+            this._ensureAudio();
+            if (!this._audio) return false;
             const o = this._audio.createOscillator(), g = this._audio.createGain();
             o.frequency.value = 880; g.gain.value = 0.06;
             o.connect(g); g.connect(this._audio.destination);
@@ -223,15 +234,81 @@
             return true;
         }
 
+        /** Прослушивание выбранного звука в инспекторе (1.6 с, независимо от mute). */
+        previewSound(type) {
+            this._stopPreview();
+            if (!type || type === 'NONE') return true;
+            if (!this._ensureAudio()) return false;
+            const ctx = this._audio;
+            const osc = ctx.createOscillator(), amp = ctx.createGain();
+            const lfo = ctx.createOscillator(), lfoGain = ctx.createGain();
+            let base = 0.06, gated = true;
+            switch (type) {
+                case 'SIREN_FIRE':
+                    osc.type = 'sawtooth'; osc.frequency.value = 700;
+                    lfo.type = 'sine'; lfo.frequency.value = 1.6; lfoGain.gain.value = 200;
+                    lfo.connect(lfoGain); lfoGain.connect(osc.frequency);
+                    base = 0.10; gated = false; break;
+                case 'BEEP_GAS':
+                    osc.type = 'square'; osc.frequency.value = 850;
+                    lfo.type = 'square'; lfo.frequency.value = 2.5; lfoGain.gain.value = 0.05;
+                    lfo.connect(lfoGain); lfoGain.connect(amp.gain);
+                    base = 0.05; break;
+                case 'BEEP_FAULT':
+                    osc.type = 'triangle'; osc.frequency.value = 520;
+                    lfo.type = 'square'; lfo.frequency.value = 1.4; lfoGain.gain.value = 0.05;
+                    lfo.connect(lfoGain); lfoGain.connect(amp.gain);
+                    base = 0.05; break;
+                default:
+                    osc.type = 'sine'; osc.frequency.value = 440;
+                    lfo.type = 'square'; lfo.frequency.value = 1; lfoGain.gain.value = 0.04;
+                    lfo.connect(lfoGain); lfoGain.connect(amp.gain);
+                    base = 0.04;
+            }
+            amp.gain.value = base;
+            osc.connect(amp); amp.connect(ctx.destination);
+            const t1 = ctx.currentTime + 1.6;
+            osc.start();
+            if (gated) lfo.start();
+            osc.stop(t1);
+            if (gated) lfo.stop(t1);
+            this._previewNodes = { osc, amp, lfo, lfoGain };
+            return true;
+        }
+
+        _ensureAudio() {
+            if (!this._audio) {
+                const C = window.AudioContext || window.webkitAudioContext;
+                if (!C) return false;
+                this._audio = new C();
+            }
+            if (this._audio.state === 'suspended') {
+                try { this._audio.resume(); } catch (e) { /* политика autoplay */ }
+            }
+            return true;
+        }
+
+        _stopPreview() {
+            if (!this._previewNodes) return;
+            const n = this._previewNodes;
+            this._previewNodes = null;
+            [n.osc, n.lfo].forEach(x => {
+                try { x.stop(); } catch (e) { /* уже остановлен */ }
+                try { x.disconnect(); } catch (e) { /* уже отключён */ }
+            });
+            try { n.amp.disconnect(); n.lfoGain.disconnect(); } catch (e) { }
+        }
+
         // ---------------- режимы ----------------
 
         _mode(id) { return this._modes.get(id) || 'locked'; }
 
         _setMode(id, mode) {
-            this._modes.set(id, mode);
+            if (!id) return;
+            this._modes.set(id, mode || 'locked');
             this._selected = id;
             const g = this._q(id);
-            if (g) g.setAttribute('class', 'shape m-' + mode);
+            if (g) g.setAttribute('class', 'shape m-' + this._mode(id));
             this._paintSelection();
         }
 
@@ -264,8 +341,8 @@
                 + ' fill="' + esc(d.backgroundColor || '#C0C0C0') + '"></rect>'
                 + '<g id="content">'
                 + (d.backgroundImageUri
-                    ? '<image id="bg-image" class="' + (this._editor && this._bgMode === 'move' ? 'bg-move' : '')
-                    + '" href="' + esc(d.backgroundImageUri) + '" x="' + bx + '" y="' + by + '"'
+                    ? '<image id="bg-image" href="' + esc(d.backgroundImageUri) + '"'
+                    + ' x="' + bx + '" y="' + by + '"'
                     + ' width="' + (d.width * bs) + '" height="' + (d.height * bs) + '"'
                     + ' preserveAspectRatio="none"></image>'
                     : '')
@@ -291,7 +368,7 @@
                     + (s.y + s.height / 2) + '">' + esc(s.label) + '</text>' : '');
             const live = s.showLiveValue
                 ? '<text class="live" data-live="1" x="' + (s.x + s.width / 2) + '" y="'
-                + (s.y + Math.abs(s.height) + 14) + '"></text>'
+                + (s.y + Math.abs(s.height) + 16) + '">—</text>'
                 : '';
             return '<g class="shape m-' + this._mode(s.id) + '" data-sid="' + esc(s.id)
                 + '" style="' + style + '">'
@@ -326,36 +403,49 @@
             }
         }
 
-        /** Слой выделения: рамка + хэндлы фигуры + рамка/маркер подложки. */
+        /**
+         * Слой выделения: рамка/маркер подложки + рамка/хэндлы фигуры.
+         * Перерисовывается точечно, SVG и слушатели фигур переживают.
+         */
         _paintSelection() {
             const layer = this.shadowRoot.getElementById('sel-layer');
             if (!layer) return;
-            let out = '';
             const d = this._screen;
+            let out = '';
+            if (this._editor && d && this._bgMode !== 'locked') {
+                const bs = d.backgroundScale || 1;
+                const bx = d.backgroundX || 0, by = d.backgroundY || 0;
+                const bw = d.width * bs, bh = d.height * bs;
+                // Прозрачная.hit-область: «Переместить» работает и без файла подложки.
+                out += '<rect class="bg-hit m-' + this._bgMode + '" data-bghit="1"'
+                    + ' x="' + bx + '" y="' + by + '" width="' + bw + '" height="' + bh + '"></rect>'
+                    + '<rect class="bg-frame" x="' + bx + '" y="' + by
+                    + '" width="' + bw + '" height="' + bh + '"></rect>';
+                if (this._bgMode === 'resize') {
+                    for (const dir of ['nw', 'ne', 'sw', 'se']) {
+                        const p = this._handlePos({ x: bx, y: by, w: bw, h: bh }, dir);
+                        out += '<rect class="h h-' + dir + '" data-bgdir="' + dir + '"'
+                            + ' x="' + (p.x - 6) + '" y="' + (p.y - 6) + '" width="12" height="12"></rect>';
+                    }
+                }
+            }
             if (this._editor && this._selected) {
                 const s = this._shapeById(this._selected);
                 if (s) {
                     const b = this._bounds(s);
                     out += '<rect class="sel" x="' + (b.x - 3) + '" y="' + (b.y - 3)
                         + '" width="' + (b.w + 6) + '" height="' + (b.h + 6) + '"></rect>';
-                    if (this._mode(s.id) === 'resize') {
+                    const mode = this._mode(s.id);
+                    if (mode === 'resize') {
                         for (const dir of HANDLES) {
                             const p = this._handlePos(b, dir);
                             out += '<rect class="h h-' + dir + '" data-dir="' + dir + '" x="' + (p.x - 5)
                                 + '" y="' + (p.y - 5) + '" width="10" height="10"></rect>';
                         }
+                    } else if (mode === 'locked') {
+                        out += '<text class="lock-badge" x="' + (b.x + 2) + '" y="' + (b.y - 6) + '">'
+                            + '🔒 привязана к подложке</text>';
                     }
-                }
-            }
-            if (this._editor && d && d.backgroundImageUri && this._bgMode !== 'locked') {
-                const bs = d.backgroundScale || 1;
-                const bx = d.backgroundX || 0, by = d.backgroundY || 0;
-                const bw = d.width * bs, bh = d.height * bs;
-                out += '<rect class="bg-frame" x="' + bx + '" y="' + by
-                    + '" width="' + bw + '" height="' + bh + '"></rect>';
-                if (this._bgMode === 'resize') {
-                    out += '<rect class="h h-se" data-bgdir="se" x="' + (bx + bw - 6)
-                        + '" y="' + (by + bh - 6) + '" width="12" height="12"></rect>';
                 }
             }
             layer.innerHTML = out;
@@ -397,7 +487,7 @@
         }
 
         _q(sid) {
-            return this.shadowRoot.querySelector('g[data-sid="' + CSS.escape(sid) + '"]');
+            return this.shadowRoot.querySelector('g[data-sid="' + cssEscape(sid) + '"]');
         }
 
         _applyAll() { for (const st of this._states.values()) this._applyOne(st); }
@@ -409,21 +499,20 @@
             if (geo) {
                 geo.style.setProperty('--fill', st.orphan ? 'url(#scada-hatch)' : st.fillColor);
                 geo.style.setProperty('--stroke', st.strokeColor);
-                if (st.fillAltColor) geo.style.setProperty('--fill-alt', st.fillAltColor);
-                if (st.strokeAltColor) geo.style.setProperty('--stroke-alt', st.strokeAltColor);
+                geo.style.setProperty('--fill-alt', st.fillAltColor || 'transparent');
+                geo.style.setProperty('--stroke-alt', st.strokeAltColor || 'transparent');
                 geo.classList.toggle('blink-fill', !st.orphan && !!st.fillBlink);
                 geo.classList.toggle('blink-stroke', !st.orphan && !!st.strokeBlink);
                 geo.classList.toggle('orphan', !!st.orphan);
             }
             const live = g.querySelector('text[data-live]');
-            if (live) live.textContent = st.liveText == null ? '' : st.liveText;
+            if (live) live.textContent = st.liveText == null ? '—' : st.liveText;
             const title = g.querySelector('title');
             if (title && st.orphanReason) title.textContent = st.orphanReason;
         }
 
         // ---------------- ввод ----------------
 
-        /** На SVG только «начальные» события: их узел пересоздаётся безопасно. */
         _bindSvg() {
             const svg = this.shadowRoot.getElementById('svg');
             if (!svg) return;
@@ -437,8 +526,6 @@
                 const s = this._shapeById(g.getAttribute('data-sid'));
                 if (s) g.addEventListener('pointerdown', e => this._shapeDown(e, s));
             });
-            const img = this.shadowRoot.getElementById('bg-image');
-            if (img) img.addEventListener('pointerdown', e => this._bgImageDown(e));
         }
 
         _bindHandles() {
@@ -449,25 +536,18 @@
                         e => this._handleDown(e, s, h.getAttribute('data-dir')));
                 }
             });
-            const bh = this.shadowRoot.querySelector('rect[data-bgdir]');
-            if (bh) bh.addEventListener('pointerdown', e => this._bgHandleDown(e));
+            this.shadowRoot.querySelectorAll('rect[data-bgdir]').forEach(h => {
+                h.addEventListener('pointerdown', e => this._bgHandleDown(e, h.getAttribute('data-bgdir')));
+            });
+            const hit = this.shadowRoot.querySelector('rect[data-bghit]');
+            if (hit) hit.addEventListener('pointerdown', e => this._bgHitDown(e));
         }
 
-        /**
-         * Точка в координатах #viewport (где живут фигуры).
-         * getScreenCTM учитывает viewBox, preserveAspectRatio (letterbox)
-         * и transform zoom/pan — прежнее деление на clientWidth давало
-         * неверный dx, и после snap движение округлялось в ноль.
-         */
-        _units(e) {
-            const vp = this.shadowRoot.getElementById('viewport');
-            return this._map(e, vp);
-        }
+        /** Точка в системе координат #viewport (где живут фигуры и подложка). */
+        _units(e) { return this._map(e, this.shadowRoot.getElementById('viewport')); }
 
         /** Точка в координатах viewBox — для панорамирования. */
-        _svgUnits(e) {
-            return this._map(e, this.shadowRoot.getElementById('svg'));
-        }
+        _svgUnits(e) { return this._map(e, this.shadowRoot.getElementById('svg')); }
 
         _map(e, el) {
             const svg = this.shadowRoot.getElementById('svg');
@@ -477,7 +557,6 @@
                 const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse());
                 return { x: p.x, y: p.y };
             }
-            // Fallback, если узел ещё не отрисован (display:none)
             const r = svg.getBoundingClientRect(), d = this._screen || { width: 1, height: 1 };
             return { x: (e.clientX - r.left) / Math.max(1, r.width) * d.width,
                 y: (e.clientY - r.top) / Math.max(1, r.height) * d.height };
@@ -499,13 +578,13 @@
             if (e.button === 2) return;
             this._closeMenu();
             if (e.target.closest('g.shape') || e.target.closest('rect[data-dir]')
-                || e.target.closest('rect[data-bgdir]') || e.target.id === 'bg-image') return;
+                || e.target.closest('rect[data-bgdir]') || e.target.closest('rect[data-bghit]')) return;
             this._pan = { p: this._svgUnits(e), x: this._panX, y: this._panY };
             this.shadowRoot.getElementById('svg').classList.add('panning');
             this._capture(e);
         }
 
-        _bgImageDown(e) {
+        _bgHitDown(e) {
             if (e.button === 2 || !this._editor || this._bgMode !== 'move') return;
             e.stopPropagation();
             e.preventDefault();
@@ -515,12 +594,12 @@
             this._capture(e);
         }
 
-        _bgHandleDown(e) {
+        _bgHandleDown(e, dir) {
             if (e.button === 2) return;
             e.stopPropagation();
             e.preventDefault();
             this._closeMenu();
-            this._drag = { mode: 'bg-resize', p: this._units(e),
+            this._drag = { mode: 'bg-resize', p: this._units(e), dir: dir,
                 start: this._screen.backgroundScale || 1 };
             this.classList.add('dragging');
             this._capture(e);
@@ -590,13 +669,19 @@
                 return;
             }
             if (this._drag.mode === 'bg-resize') {
-                const next = Math.max(0.2, Math.min(6, this._drag.start + dx / d.width));
-                this._drag.result = { scale: Math.round(next * 100) / 100 };
+                const dir = this._drag.dir || 'se';
+                const sign = (dir.indexOf('w') >= 0 || dir.indexOf('n') >= 0) ? -1 : 1;
+                const delta = (Math.abs(dx) >= Math.abs(dy) ? dx : dy) * sign;
+                const next = Math.max(0.2, Math.min(6, this._drag.start + delta / d.width));
+                const rounded = Math.round(next * 100) / 100;
+                this._drag.result = { scale: rounded };
                 const img = this.shadowRoot.getElementById('bg-image');
                 if (img) {
-                    img.setAttribute('width', d.width * next);
-                    img.setAttribute('height', d.height * next);
+                    img.setAttribute('width', d.width * rounded);
+                    img.setAttribute('height', d.height * rounded);
                 }
+                this._preview({ x: d.backgroundX || 0, y: d.backgroundY || 0,
+                    width: d.width * rounded, height: d.height * rounded });
                 return;
             }
             const s = this._drag.s;
@@ -627,7 +712,7 @@
                 c.appendChild(el);
             }
             el.setAttribute('x', r.x); el.setAttribute('y', r.y);
-            el.setAttribute('width', r.width); el.setAttribute('height', r.height);
+            el.setAttribute('width', Math.abs(r.width)); el.setAttribute('height', Math.abs(r.height));
         }
 
         _up(e) {
@@ -637,7 +722,6 @@
                 try { this.releasePointerCapture(e.pointerId); } catch (err) { /* уже снят */ }
             }
             this.classList.remove('dragging');
-            const wasPan = !!this._pan;
             this._pan = null;
             const pv = this.shadowRoot.getElementById('preview');
             if (pv) pv.remove();
@@ -650,15 +734,15 @@
                     const c = this.shadowRoot.getElementById('content');
                     if (c) c.removeAttribute('transform');
                     if (drag.result.dx !== 0 || drag.result.dy !== 0) {
-                        // Применяем локально: серверный setScreen сбросил бы zoom/pan
                         d.backgroundX = (d.backgroundX || 0) + drag.result.dx;
                         d.backgroundY = (d.backgroundY || 0) + drag.result.dy;
+                        // Привязаны к подложке только зафиксированные фигуры.
                         for (const s of (d.shapes || [])) {
-                            s.x += drag.result.dx; s.y += drag.result.dy;
+                            if (s.locked) { s.x += drag.result.dx; s.y += drag.result.dy; }
                         }
                         this._render(); this._applyAll();
                         this._emit('bg-moved', drag.result);
-                    } else { this._render(); this._applyAll(); }
+                    } else { this._paintSelection(); }
                 } else if (drag.mode === 'bg-resize') {
                     d.backgroundScale = drag.result.scale;
                     this._render(); this._applyAll();
@@ -672,16 +756,13 @@
                     this._render(); this._applyAll();
                     this._emit('shape-moved', Object.assign({ id: drag.s.id }, drag.result));
                 }
-            } else if (wasPan) {
-                this._transform();
             }
 
-            // Отложенные во время жеста команды сервера
             const def = this._deferred;
             this._deferred = null;
             if (def) {
                 if (def.screen) this._applyScreen(def.screen);
-                if (def.editor !== undefined) this._applyEditor(def.editor);
+                if (def.editor !== undefined) this.setEditorMode(def.editor);
             }
         }
 
@@ -699,14 +780,14 @@
 
         _modeItems(current, emit) {
             const mk = (mode, label) => ({ label: label, on: current === mode, run: () => emit(mode) });
-            return [mk('move', 'Переместить'), mk('resize', 'Растянуть'), mk('locked', 'Фиксировать')];
+            return [mk('move', 'Переместить'), mk('resize', 'Растянуть'),
+                mk('locked', 'Фиксировать (привязать)')];
         }
 
         _shapeMenu(s, x, y) {
             const items = [];
             if (this._editor) {
-                const cur = this._mode(s.id);
-                for (const it of this._modeItems(cur, mode => {
+                for (const it of this._modeItems(this._mode(s.id), mode => {
                     this._setMode(s.id, mode);
                     this._emit('shape-action', { id: s.id, action: mode });
                 })) items.push(it);
@@ -715,7 +796,7 @@
                     run: () => this._emit('shape-action', { id: s.id, action: 'duplicate' }) });
                 items.push({ label: 'Вырезать',
                     run: () => this._emit('shape-action', { id: s.id, action: 'cut' }) });
-                items.push({ label: 'Свойство…',
+                items.push({ label: 'Свойства…',
                     run: () => this._emit('shape-action', { id: s.id, action: 'properties' }) });
                 items.push({ sep: true });
             }
@@ -739,8 +820,6 @@
             const items = [];
             for (const it of this._modeItems(this._bgMode, mode => {
                 this._bgMode = mode;
-                const img = this.shadowRoot.getElementById('bg-image');
-                if (img) img.setAttribute('class', mode === 'move' ? 'bg-move' : '');
                 this._paintSelection();
                 this._emit('bg-action', { action: mode });
             })) items.push(it);
@@ -836,7 +915,7 @@
             osc.connect(amp); amp.connect(ctx.destination);
             osc.start();
             if (gated) lfo.start();
-            this._nodes = { type: this._sound, osc: osc, amp: amp, lfo: lfo, lfoGain: lfoGain };
+            this._nodes = { type: this._sound, osc, amp, lfo, lfoGain };
         }
 
         _stopSound() {

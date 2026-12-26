@@ -122,5 +122,20 @@ public interface TagRepository extends JpaRepository<Tag, Long>,
         Long getId();
         String getName();
     }
+    /**
+     * SCADA: tagId → hierarchyNodeId без загрузки LAZY-связи.
+     *
+     * <p>Tag.hierarchyNode объявлен LAZY, а spring.jpa.open-in-view=false:
+     * обращение к нему из UI-потока после закрытия сессии дало бы
+     * LazyInitializationException. Проекция читает внешний ключ напрямую
+     * и используется для автозаполнения «Объект структуры» от выбранного тега.
+     */
+    @Query("select t.id as id, t.hierarchyNode.id as nodeId from Tag t "
+            + "where t.hierarchyNode is not null")
+    List<TagNode> findAllTagNodes();
 
+    interface TagNode {
+        Long getId();
+        Long getNodeId();
+    }
 }

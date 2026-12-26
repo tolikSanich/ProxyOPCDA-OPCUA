@@ -24,7 +24,6 @@ import com.opcproxy.scada.service.ScadaStateEvaluator;
 import com.opcproxy.tags.TagRegistry;
 import com.opcproxy.ui.MainLayout;
 import com.opcproxy.ui.components.ClientDownload;
-import com.opcproxy.ui.components.NativeColorField;
 import com.opcproxy.ui.components.TrendDialog;
 import com.opcproxy.ui.dto.HierarchyNodeDto;
 import com.opcproxy.ui.live.LiveUpdatePump;
@@ -73,27 +72,17 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Экран мнемосхем — компоновка iFIX:
- * <pre>
- * NavBar (переходы + часы + сворачивание тулбара)
- * Тулбар (сворачиваемый, RBAC)
- * крошки
- * SplitLayout ↑↓ : [журнал | легенда | тулбар журнала] │ [схема | экспликация]
- * </pre>
+ * Экран мнемосхем — компоновка iFIX: переходы, журнал, схема, экспликация.
  *
- * <p>Журнал — штатный {@link AlarmJournalView} во встроенном режиме. Высота
- * области меняется сплиттером; панель фильтров открывается кнопкой тулбара
- * и доступна только ADMIN. Легенда встаёт справа от журнала и сжимает его.
+ * <p>Правка local-first: клиент применяет геометрию сразу и сообщает результат,
+ * сервер только запоминает. pushScreen() на геометрии/режимах НЕ зовётся —
+ * он слал setScreen, сбрасывавший zoom/pan и рвавший следующий жест.
  *
- * <p>Правка фигур — явные режимы из ПКМ-меню (Переместить / Растянуть /
- * Фиксировать). Свойства открываются ТОЛЬКО из меню: модальный диалог на
- * pointerdown перехватывал указатель и делал перенос невозможным.
+ * <p>«Фиксировать» = привязать фигуру к подложке: при сдвиге чертежа едут
+ * только locked-фигуры (см. ScadaScreenDto.shifted).
  *
- * <p>Нагрузка не растёт с числом фигур: насос {@link LiveUpdatePump},
- * индекс tagId→shapeIds, дельта только по изменившимся тегам, мигание — CSS.
- *
- * <p>RBAC: {@link UiRoles#canEdit()} проверяется В ОБРАБОТЧИКАХ событий canvas —
- * холст видим всегда, скрытие кнопок не защищает.
+ * <p>RBAC проверяется В ОБРАБОТЧИКАХ событий canvas: холст видим всегда,
+ * скрытие кнопок не защищает.
  */
 @Slf4j
 @PageTitle("Мнемосхемы")
@@ -111,7 +100,6 @@ public class ScadaView extends VerticalLayout {
     private static final double JOURNAL_OPEN = 34;
     private static final double JOURNAL_CLOSED = 4;
 
-    /** Токены тёмной темы: наследуются журналом, экспликацией и легендой. */
     private static final Map<String, String> DARK_TOKENS = new LinkedHashMap<>();
 
     static {
@@ -201,6 +189,7 @@ public class ScadaView extends VerticalLayout {
 
     private List<Tag> catalog;
     private List<HierarchyNodeDto> nodeList = List.of();
+    private Map<Long, Long> tagNodeIds = Map.of();
 
     private final Deque<String> undo = new ArrayDeque<>();
     private final Deque<String> redo = new ArrayDeque<>();
@@ -252,6 +241,7 @@ public class ScadaView extends VerticalLayout {
         setSpacing(false);
         getStyle().set("overflow", "hidden");
         getElement().getClassList().add("scada-view");
+        ScadaTagSearchDialog.compact(this);
 
         navBar.onOpen(code -> {
             historyCodes.clear();
@@ -272,12 +262,10 @@ public class ScadaView extends VerticalLayout {
     }
 
     // ------------------------------------------------------------------
-    // Тулбар (сворачиваемый, RBAC)
+    // Тулбар
     // ------------------------------------------------------------------
 
     private Component buildToolbar() {
-        // п.7: только иконка + подсказка режима — надпись в светлой теме
-        // сливалась с фоном.
         editToggle.setVisible(canEdit);
         editToggle.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
         editToggle.setTooltipText("Включить режим конструктора");
@@ -308,7 +296,6 @@ public class ScadaView extends VerticalLayout {
         redoBtn.setTooltipText("Повторить");
         redoBtn.addClickListener(e -> redo());
 
-        // п.8/п.9: фигуры — иконки-глифы с подсказками, без надписей.
         editorTools.add(undoBtn, redoBtn,
                 glyphBtn(GLYPH_RECT, "Прямоугольник", () -> addShape(ShapeType.RECT)),
                 glyphBtn(GLYPH_CIRCLE, "Круг / эллипс", () -> addShape(ShapeType.CIRCLE)),
@@ -386,14 +373,12 @@ public class ScadaView extends VerticalLayout {
     }
 
     // ------------------------------------------------------------------
-    // Тело: журнал + легенда + тулбар журнала / схема + экспликация
+    // Тело
     // ------------------------------------------------------------------
 
     private Component buildBody() {
         canvas.onSelected(id -> {
             explication.pick(id);
-            // Рамка поиска — только в выполнении: в конструкторе серверный
-            // highlight прилетал посреди перетаскивания и рвал жест.
             if (!editorOn) {
                 canvas.highlight(id);
             }
@@ -412,18 +397,16 @@ public class ScadaView extends VerticalLayout {
         canvas.onShapeAction(this::onShapeAction);
         canvas.onBgAction(this::onBgAction);
         canvas.onBgMoved(m -> {
-            if (!canEdit || !editorOn || screen == null) {
-                return;
-            }
-            if (Double.isNaN(m.dx()) || Double.isNaN(m.dy())) {
+            if (!canEdit || !editorOn || screen == null
+                    || Double.isNaN(m.dx()) || Double.isNaN(m.dy())) {
                 return;
             }
             pushUndo();
-            // Клиент уже сдвинул подложку и фигуры локально — сервер только
-            // запоминает. pushScreen() сбросил бы zoom/pan и перерисовал холст.
+            // Клиент уже сдвинул подложку и привязанные фигуры локально.
             screen = screen.shifted(m.dx(), m.dy());
             shapes = new ArrayList<>(screen.shapes());
             updateUndoButtons();
+            updateStateLine();
         });
         canvas.onBgResized(scale -> {
             if (!canEdit || !editorOn || screen == null || Double.isNaN(scale)) {
@@ -432,6 +415,7 @@ public class ScadaView extends VerticalLayout {
             pushUndo();
             screen = screen.withBackgroundScale(scale);
             updateUndoButtons();
+            updateStateLine();
         });
 
         explication.onPick(id -> canvas.highlight(id));
@@ -470,7 +454,6 @@ public class ScadaView extends VerticalLayout {
         return mainSplit;
     }
 
-    /** п.4: вертикальный тулбар справа от журнала. Настройки — только ADMIN. */
     private void buildJournalTools() {
         journalSettingsBtn.addThemeVariants(ButtonVariant.LUMO_SMALL, ButtonVariant.LUMO_TERTIARY);
         journalSettingsBtn.setTooltipText("Настройка обновления и фильтрации журнала");
@@ -540,14 +523,6 @@ public class ScadaView extends VerticalLayout {
         return b;
     }
 
-    /**
-     * Кнопка-глиф: SVG рисует сам примитив — точнее любой шрифтовой иконки.
-     *
-     * <p>Vaadin 25: {@code Button.add(Component...)} объявлен private — Button
-     * ограничивает содержимое слотами text/icon. Компонент-глиф ставится через
-     * {@code setIcon(Component)}: публичный API того же назначения, кнопка
-     * остаётся icon-only и наследует компактные метрики тулбара.
-     */
     private Button glyphBtn(String glyph, String tip, Runnable action) {
         Span s = new Span();
         s.getElement().setProperty("innerHTML", glyph);
@@ -585,8 +560,9 @@ public class ScadaView extends VerticalLayout {
     }
 
     // ------------------------------------------------------------------
-    // ПКМ-меню: обработчики (RBAC проверяется здесь)
+    // ПКМ-меню
     // ------------------------------------------------------------------
+
     private void onShapeAction(ScadaCanvasComponent.ShapeAction a) {
         Optional<ScadaShapeDto> opt = shapeById(a.id());
         if (opt.isEmpty()) {
@@ -608,13 +584,12 @@ public class ScadaView extends VerticalLayout {
                 pushUndo();
                 replaceShape(s.withLocked("locked".equals(a.action())));
                 updateUndoButtons();
-                // Клиент уже применил режим (_setMode). Полная перерисовка
-                // здесь сбрасывала масштаб и рвала следующий жест.
+                canvas.setShapeMode(a.id(), a.action());
                 Notification.show(switch (a.action()) {
                     case "move" -> "Переместить: курсор-рука, тяните объект левой кнопкой";
                     case "resize" -> "Растянуть: курсоры-стрелки на восьми границах объекта";
-                    default -> "Зафиксировано: размер и положение закреплены";
-                }, 2200, Notification.Position.BOTTOM_END);
+                    default -> "Зафиксировано: объект привязан к подложке и едет вместе с ней";
+                }, 2400, Notification.Position.BOTTOM_END);
             }
             case "duplicate" -> {
                 if (canEdit && editorOn) {
@@ -630,7 +605,6 @@ public class ScadaView extends VerticalLayout {
         }
     }
 
-
     private void onBgAction(String action) {
         if (!canEdit || !editorOn || screen == null) {
             return;
@@ -643,12 +617,12 @@ public class ScadaView extends VerticalLayout {
                 pushUndo();
                 screen = screen.withBackgroundLocked("locked".equals(action));
                 updateUndoButtons();
-                // Режим уже применён клиентом; pushScreen() сбросил бы zoom/pan.
+                canvas.setBgMode(action);
                 Notification.show(switch (action) {
-                    case "move" -> "Подложка: курсор-рука, тяните — фигуры едут вместе с ней";
-                    case "resize" -> "Подложка: тяните угловой маркер для масштаба";
-                    default -> "Подложка зафиксирована";
-                }, 2400, Notification.Position.BOTTOM_END);
+                    case "move" -> "Подложка: курсор-рука. Привязанные (🔒) фигуры едут вместе с ней";
+                    case "resize" -> "Подложка: тяните угловой маркер — масштаб меняется пропорционально";
+                    default -> "Подложка зафиксирована: перенос и масштаб запрещены";
+                }, 2600, Notification.Position.BOTTOM_END);
             }
             case "paste" -> pasteClipboard();
             default -> log.debug("SCADA: неизвестное действие подложки {}", action);
@@ -738,7 +712,15 @@ public class ScadaView extends VerticalLayout {
         canvas.setScreen(screen.withShapes(shapes), bg);
         canvas.setEditorMode(editorOn && canEdit);
         canvas.setCanPaste(clipboard() != null);
+        updateStateLine();
+    }
+
+    private void updateStateLine() {
+        if (screen == null) {
+            return;
+        }
         state.setText(screen.code() + " · фигур " + shapes.size()
+                + " · привязано " + shapes.stream().filter(ScadaShapeDto::locked).count()
                 + " · тегов " + boundTags.size() + " · v" + screen.version());
     }
 
@@ -885,7 +867,6 @@ public class ScadaView extends VerticalLayout {
             canvas.select(null);
         }
         canvas.setEditorMode(editorOn);
-        pushScreen();
     }
 
     private void loadCatalog() {
@@ -899,9 +880,16 @@ public class ScadaView extends VerticalLayout {
         Thread.ofVirtual().name("scada-catalog").start(() -> {
             List<Tag> all = tags.findAll();
             List<HierarchyNodeDto> nodes = hierarchy.findAllDtos();
+            Map<Long, Long> links = new HashMap<>();
+            for (TagRepository.TagNode r : tags.findAllTagNodes()) {
+                if (r.getId() != null && r.getNodeId() != null) {
+                    links.put(r.getId(), r.getNodeId());
+                }
+            }
             ui.access(() -> {
                 catalog = all;
                 nodeList = nodes;
+                tagNodeIds = Map.copyOf(links);
                 Notification.show("Каталог тегов загружен: " + all.size(),
                         2000, Notification.Position.BOTTOM_END);
             });
@@ -916,18 +904,16 @@ public class ScadaView extends VerticalLayout {
             return;
         }
         shapeById(shapeId).ifPresent(s -> new ScadaShapeEditorDialog(
-                s, catalog, nodeList, categories.knownCategories(), updated -> {
-            pushUndo();
-            replaceShape(updated);
-            afterStructureChange();
-        }).open());
+                s, catalog, nodeList, categories.knownCategories(), tagNodeIds,
+                updated -> {
+                    pushUndo();
+                    replaceShape(updated);
+                    afterStructureChange();
+                },
+                canvas::previewSound).open());
     }
 
-    /**
-     * Геометрия уже применена на клиенте (local-first): сервер только
-     * запоминает её в модели. Никакого pushScreen() — он сбрасывал
-     * zoom/pan и пересоздавал SVG сразу после жеста.
-     */
+    /** Геометрия уже применена клиентом — сервер только запоминает. */
     private void applyMove(ScadaCanvasComponent.Move m) {
         if (!canEdit || !editorOn || Double.isNaN(m.x()) || Double.isNaN(m.y())) {
             return;
@@ -960,8 +946,9 @@ public class ScadaView extends VerticalLayout {
                 "#263238", 3, nextZ(), null, List.of(), false));
         afterStructureChange();
         canvas.select(id);
+        canvas.setShapeMode(id, "move");
         explication.pick(id);
-        Notification.show("Фигура добавлена. ПКМ → «Переместить» или «Растянуть»",
+        Notification.show("Фигура добавлена. ПКМ → «Растянуть» или «Фиксировать»",
                 2600, Notification.Position.BOTTOM_END);
     }
 
@@ -981,6 +968,7 @@ public class ScadaView extends VerticalLayout {
             shapes.add(s.duplicated(nid, nextZ()));
             afterStructureChange();
             canvas.select(nid);
+            canvas.setShapeMode(nid, "move");
             explication.pick(nid);
         });
     }
@@ -1205,6 +1193,8 @@ public class ScadaView extends VerticalLayout {
         }
         Dialog d = new Dialog();
         d.setHeaderTitle("Подложка экрана (SVG/PNG/JPG, ≤2 МБ)");
+        d.setDraggable(true);
+        ScadaTagSearchDialog.compact(d);
         Upload up = new Upload();
         up.setAcceptedFileExtensions(".svg", ".png", ".jpg", ".jpeg");
         up.setMaxFileSize(2 * 1024 * 1024);
@@ -1261,7 +1251,9 @@ public class ScadaView extends VerticalLayout {
     private void pickBackgroundColor() {
         Dialog d = new Dialog();
         d.setHeaderTitle("Цвет фона мнемосхемы");
-        NativeColorField color = new NativeColorField("Цвет", screen.backgroundColor());
+        d.setDraggable(true);
+        ScadaTagSearchDialog.compact(d);
+        ScadaColorField color = new ScadaColorField("Цвет", screen.backgroundColor());
         d.add(color);
         Button ok = new Button("Применить", e -> {
             try {
@@ -1293,11 +1285,6 @@ public class ScadaView extends VerticalLayout {
         return "light".equals(VaadinSession.getCurrent().getAttribute(THEME_KEY));
     }
 
-    /**
-     * Тема меняет хром ВСЕГО экрана, включая встроенный журнал: токены Lumo
-     * выставляются на корне и наследуются потомками. Цвета фигур и тревог
-     * не меняются — ISA-101 закрепляет насыщенный цвет за отклонениями.
-     */
     private void applyTheme(boolean light) {
         lightTheme = light;
         VaadinSession.getCurrent().setAttribute(THEME_KEY, light ? "light" : "dark");

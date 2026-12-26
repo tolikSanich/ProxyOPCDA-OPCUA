@@ -18,13 +18,14 @@ import java.util.function.Consumer;
 /**
  * Экспликация объекта: позиция + наименование, как ведомость iFIX.
  *
- * <p>Строка раскрашивается ТЕМ ЖЕ {@link ShapeVisualState}, что и фигура:
- * в iFIX это те же анимированные тексты на той же картинке, поэтому
- * рассинхрон невозможен by design.
+ * <p>Строка раскрашивается ТЕМ ЖЕ {@link ShapeVisualState}, что и фигура.
+ * При сработке правила подсвечиваются ОБА текста — «Позиция» и
+ * «Наименование»: цвет + жирность + маркер тревоги, чтобы отклонение
+ * читалось и при дальтонизме, и на монохромном снимке.
  *
- * <p>Двусторонняя связь в режиме выполнения: клик по позиции шлёт id на холст
- * (рамка быстрого поиска), выбор фигуры на холсте подсвечивает и прокручивает
- * строку. Флаг guard разрывает обратный вызов, иначе выбор зацикливается.
+ * <p>Двусторонняя связь: клик по позиции шлёт id на холст (рамка поиска),
+ * выбор фигуры подсвечивает и прокручивает строку. Флаг guard разрывает
+ * обратный вызов, иначе выбор зацикливается.
  */
 public class ScadaExplicationPanel extends Div {
 
@@ -34,8 +35,12 @@ public class ScadaExplicationPanel extends Div {
         private final String position;
         private final String name;
         private String color = "#78909c";
+        private String nameColor = "var(--lumo-body-text-color)";
         private boolean blink;
         private boolean orphan;
+        private boolean fired;
+        private String weight = "600";
+        private String mark = "";
         private String hint = "";
 
         Row(String shapeId, String position, String name) {
@@ -48,8 +53,12 @@ public class ScadaExplicationPanel extends Div {
         public String getPosition() { return position; }
         public String getName() { return name; }
         public String getColor() { return color; }
+        public String getNameColor() { return nameColor; }
         public boolean isBlink() { return blink; }
         public boolean isOrphan() { return orphan; }
+        public boolean isFired() { return fired; }
+        public String getWeight() { return weight; }
+        public String getMark() { return mark; }
         public String getHint() { return hint; }
     }
 
@@ -100,13 +109,25 @@ public class ScadaExplicationPanel extends Div {
         grid.setSelectionMode(Grid.SelectionMode.SINGLE);
 
         grid.addColumn(LitRenderer.<Row>of(
-                                "<span style=\"font:700 12px var(--lumo-font-family-mono,monospace);"
-                                        + "color:${item.c}\" title=\"${item.tip}\">${item.p}</span>")
+                                "<span style=\"font:" + "${item.w}" + " 12px var(--lumo-font-family-mono,monospace);"
+                                        + "color:${item.c};white-space:nowrap\" title=\"${item.tip}\">"
+                                        + "${item.mk}${item.p}</span>")
                         .withProperty("p", Row::getPosition)
                         .withProperty("c", Row::getColor)
+                        .withProperty("w", Row::getWeight)
+                        .withProperty("mk", Row::getMark)
                         .withProperty("tip", Row::getHint))
-                .setHeader("Позиция").setWidth("110px").setFlexGrow(0).setResizable(true);
-        grid.addColumn(Row::getName).setHeader("Наименование").setFlexGrow(1).setResizable(true);
+                .setHeader("Позиция").setWidth("120px").setFlexGrow(0).setResizable(true);
+
+        grid.addColumn(LitRenderer.<Row>of(
+                                "<span style=\"font-weight:${item.w};color:${item.c}\" "
+                                        + "title=\"${item.tip}\">${item.n}</span>")
+                        .withProperty("n", Row::getName)
+                        .withProperty("c", Row::getNameColor)
+                        .withProperty("w", Row::getWeight)
+                        .withProperty("tip", Row::getHint))
+                .setHeader("Наименование").setFlexGrow(1).setResizable(true);
+
         grid.setPartNameGenerator(this::part);
         grid.setEmptyStateText("Нет позиций: задайте фигурам подпись (позицию) и подсказку (наименование)");
         grid.setDataProvider(provider);
@@ -157,16 +178,28 @@ public class ScadaExplicationPanel extends Div {
         pick(picked);
     }
 
-    /** Точечное обновление строки тем же состоянием, что и фигуры. */
+    /**
+     * Точечное обновление строки тем же состоянием, что и фигуры.
+     * Оба текста окрашиваются и утолщаются при сработке правила.
+     */
     public void applyState(ShapeVisualState st) {
         Row r = byId.get(st.id());
         if (r == null) {
             return;
         }
-        r.color = st.orphan() ? "#78909c" : st.fillColor();
-        r.blink = st.fillBlink() || st.strokeBlink();
+        boolean fired = !st.orphan() && (st.fillBlink() || st.strokeBlink()
+                || (st.activeSound() != null
+                && st.activeSound() != com.opcproxy.scada.model.SoundType.NONE));
         r.orphan = st.orphan();
-        r.hint = st.orphan() ? (st.orphanReason() == null ? "нет данных" : st.orphanReason())
+        r.blink = st.fillBlink() || st.strokeBlink();
+        r.fired = fired || r.blink;
+        r.color = st.orphan() ? "#90a4ae" : st.fillColor();
+        r.nameColor = st.orphan() ? "var(--lumo-tertiary-text-color)"
+                : fired ? st.fillColor() : "var(--lumo-body-text-color)";
+        r.weight = r.fired ? "800" : "600";
+        r.mark = st.orphan() ? "⚠ " : r.fired ? "▲ " : "";
+        r.hint = st.orphan()
+                ? (st.orphanReason() == null ? "нет данных" : st.orphanReason())
                 : (st.liveText() == null ? r.getName() : r.getName() + " · " + st.liveText());
         provider.refreshItem(r);
     }
@@ -205,9 +238,9 @@ public class ScadaExplicationPanel extends Div {
             return "exp-orphan";
         }
         String c = r.getColor() == null ? "" : r.getColor().toLowerCase();
-        if (c.startsWith("#fdd8") || c.startsWith("#fb8c")) {
+        if (c.startsWith("#fdd8") || c.startsWith("#ffff") || c.startsWith("#fb8c")) {
             return "exp-warn";
         }
-        return r.isBlink() ? "exp-alarm" : null;
+        return r.isFired() ? "exp-alarm" : null;
     }
 }

@@ -60,9 +60,17 @@ public record ScadaScreenDto(
                 backgroundX, backgroundY, Math.max(0.2, Math.min(6, scale)), backgroundLocked);
     }
 
-    /** Перенос подложки ВМЕСТЕ со всеми фигурами на один dx/dy. */
+    /**
+     * Перенос подложки вместе с ПРИВЯЗАННЫМИ к ней фигурами.
+     *
+     * <p>«Фиксировать» = привязать объект к подложке/контейнеру: только
+     * locked-фигуры едут за чертежом. Незакреплённые остаются на рабочих
+     * координатах — их положение относительно экрана не меняется.
+     */
     public ScadaScreenDto shifted(double dx, double dy) {
-        List<ScadaShapeDto> moved = shapes.stream().map(s -> s.shifted(dx, dy)).toList();
+        List<ScadaShapeDto> moved = shapes.stream()
+                .map(s -> s.locked() ? s.shifted(dx, dy) : s)
+                .toList();
         return new ScadaScreenDto(id, code, title, sortOrder, width, height,
                 backgroundColor, backgroundImage, version, moved,
                 backgroundX + dx, backgroundY + dy, backgroundScale, backgroundLocked);
