@@ -1,0 +1,32 @@
+## Проверка
+
+| # | Действие | Ожидаемо |
+|---|---|---|
+1 | `mvn clean package "-Dtest=!AssetStatsServiceTest"` | BUILD SUCCESS |
+2 | Старт как есть (`enabled: false`) | лог `HTTPS выключен … веб-интерфейс по HTTP`, UI на 8080 как раньше |
+3 | Settings → HTTPS → «Создать self-signed» | файл `pki/https/keystore.pfx`, в форме Subject/Срок/SAN DNS+IP, audit-строка `HttpsKeystore/GENERATE` |
+4 | `APP_HTTPS_ENABLED=true` + `HTTPS_KEYSTORE_PASSWORD=<свой>` → Restart | лог `HTTPS включён: порт 8443 …`; `https://localhost:8443` открывается (предупреждение о self-signed) |
+5 | Войти под admin, открыть `/masterdetail` | живые значения идут — Push работает по `wss` (DevTools → Network → WS, схема `wss:`) |
+6 | `http://localhost:8080` | соединение отклонено — HTTP-порт больше не слушается |
+7 | Импорт `.pfx` от CA с паролем | Subject/Issuer меняются на CA, `self-signed` → «выдан внешним CA», audit `IMPORT` |
+8 | Сертификат добавить в «Доверенные корневые» Windows | предупреждение браузера исчезает, замок закрыт |
+
+**Доверие self-signed (Windows, от администратора):**
+```powershell
+# экспорт публичной части из PKCS12
+keytool -exportcert -rfc -alias https -keystore pki\https\keystore.pfx `
+        -storepass $env:HTTPS_KEYSTORE_PASSWORD -file pki\https\https.crt
+Import-Certificate -FilePath pki\https\https.crt -CertStoreLocation Cert:\LocalMachine\Root
+```
+
+---
+
+## Что осознанно не вошло
+
+| Пункт | Почему |
+|---|---|
+HTTP(8080) → HTTPS(8443) редирект | нужен дополнительный Tomcat-коннектор. В Boot 4.1 пакет переехал (в вашем логе `org.springframework.boot.tomcat.TomcatWebServer`), точное положение `TomcatServletWebServerFactory` не угадываю. Пришлите результат `Ctrl+N → TomcatServletWebServerFactory` из IDEA — выдам коннектор целиком |
+`mqtts://` (TLS MQTT) | отдельный слой: truststore брокера + `ssl://` в Paho. Следующий пакет после HTTPS UI |
+Пароль хранилища в `system_setting` как ENC | Tomcat читает его до подъёма контекста — расшифровка `PasswordCipher` там недоступна. Только env, отклонение зафиксировано в javadoc `HttpsBootstrap` |
+
+Дальше по плану — **этап B (перемещение тегов: строка «Расположение · Применить» + массовый диалог с предпросмотром)**. Скажите, что берём следующим: редирект, MQTT TLS или этап B.

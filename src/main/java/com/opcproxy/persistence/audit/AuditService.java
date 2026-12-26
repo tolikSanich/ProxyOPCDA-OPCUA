@@ -93,6 +93,7 @@ public class AuditService {
         List<AuditEvent> drained = new ArrayList<>(BATCH_MAX);
         buffer.drainTo(drained, BATCH_MAX);
         if (drained.isEmpty()) return 0;
+
         List<AuditLog> rows = new ArrayList<>(drained.size());
         for (AuditEvent e : drained) {
             AuditLog row = new AuditLog();
@@ -107,7 +108,10 @@ public class AuditService {
             // interceptor'ом; для прямых вызовов без контекста — SYSTEM.
             row.setEntityName(e.entityName());
             row.setSource(e.source() != null ? e.source() : "SYSTEM");
-            row.setCorrelationId(e.correlationId());
+            // Пустой/пробельный id не идентификатор операции: specOf и
+            // кнопка «Вся операция» отсекают blank, поэтому хранить его —
+            // недостижимая строка в частичном индексе idx_audit_correlation.
+            row.setCorrelationId(trimToNull(e.correlationId()));
             rows.add(row);
         }
         try {
@@ -117,6 +121,15 @@ public class AuditService {
             log.error("Failed to write audit batch ({} rows): {}", rows.size(), ex.getMessage());
         }
         return rows.size();
+    }
+
+    /** null/пусто/пробелы → null; иначе значение без краевых пробелов. */
+    private static String trimToNull(String s) {
+        if (s == null) {
+            return null;
+        }
+        String t = s.trim();
+        return t.isEmpty() ? null : t;
     }
 
 

@@ -86,8 +86,8 @@ public class ScadaScreenService {
         }
         return new ScadaScreenDto(e.getId(), e.getCode(), e.getTitle(), e.getSortOrder(),
                 e.getWidth(), e.getHeight(), e.getBackgroundColor(), e.getBackgroundImage(),
-                e.getVersion(), shapes,
-                e.getBackgroundX(), e.getBackgroundY(), e.isBackgroundLocked());
+                e.getVersion(), shapes, e.getBackgroundX(), e.getBackgroundY(),
+                e.getBackgroundScale(), e.isBackgroundLocked());
     }
 
     // ------------------------------------------------------------------
@@ -98,8 +98,7 @@ public class ScadaScreenService {
     @Transactional
     public ScadaScreenDto create(String code, String title, int width, int height) {
         ScadaScreenDto dto = new ScadaScreenDto(null, code, title, nextSortOrder(),
-                width, height, "#C0C0C0", null, 0L,
-                List.of(), 0, 0, true);
+                width, height, "#C0C0C0", null, 0L, List.of(), 0, 0, 1, true);
         return save(dto);
     }
 
@@ -153,6 +152,7 @@ public class ScadaScreenService {
             entity.setBackgroundImage(dto.backgroundImage());
             entity.setBackgroundX(dto.backgroundX());
             entity.setBackgroundY(dto.backgroundY());
+            entity.setBackgroundScale(dto.backgroundScale());
             entity.setBackgroundLocked(dto.backgroundLocked());
             entity.setShapesJson(writeShapes(dto.shapes()));
 
@@ -210,7 +210,12 @@ public class ScadaScreenService {
     // Валидация (A8) и отчёт битых привязок (A9)
     // ------------------------------------------------------------------
 
-    /** Пустой список = экран можно сохранять. */
+    /**
+     * Пустой список = экран можно сохранять.
+     *
+     * <p>LINE и ARC описываются габаритом, а не points — требование непустых
+     * точек относится только к POLYGON/POLYLINE.
+     */
     public List<String> validate(ScadaScreenDto dto) {
         List<String> errors = new ArrayList<>();
         if (dto == null) {
@@ -228,6 +233,9 @@ public class ScadaScreenService {
         if (dto.backgroundColor() != null && !HEX.matcher(dto.backgroundColor()).matches()) {
             errors.add("Цвет фона — формат #RRGGBB");
         }
+        if (dto.backgroundScale() < 0.2 || dto.backgroundScale() > 6) {
+            errors.add("Масштаб подложки — от 0.2 до 6");
+        }
         if (dto.shapes().size() > MAX_SHAPES) {
             errors.add("Фигур больше " + MAX_SHAPES);
         }
@@ -241,8 +249,7 @@ public class ScadaScreenService {
             } else if (!ids.add(s.id())) {
                 errors.add("Дубликат id фигуры: " + s.id());
             }
-            if (s.type() == ShapeType.POLYGON || s.type() == ShapeType.POLYLINE
-                    || s.type() == ShapeType.LINE) {
+            if (s.type() == ShapeType.POLYGON || s.type() == ShapeType.POLYLINE) {
                 if (s.points() == null || s.points().isBlank()) {
                     errors.add("Фигура «" + label + "»: не заданы точки");
                 }

@@ -67,8 +67,12 @@ class ScadaStateEvaluatorTest {
     }
 
     private static ScadaShapeDto shape(Long primary, List<ShapeBindingRuleDto> rules) {
+        // locked=false: evaluator не читает признак фиксации (это флаг
+        // прямого манипулирования на клиенте), но канонический конструктор
+        // record позиционный — компонент обязан быть передан.
         return new ScadaShapeDto("s1", ShapeType.RECT, 0, 0, 100, 100, null,
-                "T-1", "Тест", true, primary, "#00A000", "#101010", 2, 10, null, rules);
+                "T-1", "Тест", true, primary, "#00A000", "#101010", 2, 10, null, rules,
+                false);
     }
 
     // ------------------------------------------------------------------
@@ -280,9 +284,13 @@ class ScadaStateEvaluatorTest {
                 st(TagLiveStateStore.RANK_GOOD, "Good", "норма", "42.5"), 42.5);
 
         assertEquals("42.5", ScadaStateEvaluator.evaluate(shape(FIRE, List.of()), tags, Set.of()).liveText());
+        // List.<ShapeBindingRuleDto>of() явно: при пустом List.of() javac
+        // в сообщении об ошибке показывал List<Object> — типизируем сразу,
+        // чтобы вывод не зависел от целевого типа конструктора.
         assertNull(ScadaStateEvaluator.evaluate(
                 new ScadaShapeDto("s2", ShapeType.TEXT, 0, 0, 10, 10, null, "L", null,
-                        false, null, "#000", "#000", 1, 1, null, List.of()),
+                        false, null, "#000", "#000", 1, 1, null,
+                        List.<ShapeBindingRuleDto>of(), false),
                 tags, Set.of()).liveText());
     }
 }

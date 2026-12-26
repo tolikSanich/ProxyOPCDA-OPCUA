@@ -240,3 +240,60 @@ ScadaExplicationPanel:184 cannot find symbol indexOf(Row) | ListDataProvider.get
 (clear/addAll/iterator/size). Индексные операции — либо проход, либо
 собственный упорядоченный List в панели.
 
+Краткая справка
+Одна ошибка компиляции: indexOf вызывался на Collection. Заменён проходом по коллекции с счётчиком — индекс нужен только для прокрутки к выбранной строке. Сравнение по идентичности (row == r) корректно: Row не переопределяет equals, и из byId приходит тот же экземпляр, что лежит в провайдере.
+
+## Пакет 4 — v0.4.0-scada · «Режимы правки, тема, журнал» — ВЫДАН
+
+Корень дефекта «объект не двигается и не меняет размер»: ЛКМ по фигуре
+в конструкторе открывал МОДАЛЬНЫЙ инспектор на pointerdown — диалог
+перехватывал указатель, pointermove до холста не доходил. Свойства переведены
+в ПКМ → «Свойство», перенос/растягивание — явные режимы из меню.
+
+Файлы: V10__scada_transform.sql; ShapeType (+ARC); ScadaShapeDto (+locked,
+withBounds/withLocked/withZ/duplicated/shifted/inExplication);
+ScadaScreenDto (+backgroundX/Y/Scale/Locked, with*); ScadaScreen (4 колонки);
+ScadaScreenService (toDto/create/save/validate); ScadaCanvas.js (полностью);
+ScadaCanvasComponent (полностью); ScadaExplicationPanel (новый);
+ScadaScreenNavBar (новый); ScadaLegendPanel (полностью);
+AlarmJournalView (поля + конструктор + toolbar() + body() + 8 методов);
+ScadaShapeEditorDialog.apply(); ScadaView (полностью).
+
+Решения:
+- Режимы per-object: locked | move | resize. Клиент держит карту режимов,
+  сервер персистит locked. Курсоры: grab/grabbing (перенос), *-resize
+  (8 хэндлов), default (фиксировано). setPointerCapture — перетаскивание
+  не срывается при выходе за элемент.
+- Подложка получает те же три режима; «Растянуть» = пропорциональный
+  масштаб (background_scale), «Переместить» = сдвиг вместе со всеми фигурами.
+- Тёмная тема: токены Lumo/opc выставляются на КОРНЕ экрана и наследуются
+  встроенным журналом. Hardcoded светлые фоны AlarmJournalView переведены
+  на токены — иначе панель фильтров оставалась светлой, а контролы сливались.
+- Тулбар сворачивается стрелкой в navbar. Настройка журнала — только ADMIN;
+  квитирование — ADMIN/OPERATOR; просмотр и выгрузка — всем.
+- Журнал = штатный AlarmJournalView (setEmbeddedMode), не копия. Панель
+  фильтров скрыта по умолчанию и открывается кнопкой ⚙ внешнего тулбара.
+- Легенда — панель СПРАВА ОТ ЖУРНАЛА (сжимает его), не оверлей на холсте.
+- Экспликация ↔ схема: canvas.highlight(id) рисует пульсирующую рамку;
+  guard в панели разрывает обратный вызов, иначе выбор зацикливается.
+- LINE и ARC описываются габаритом, а не points — получают те же 8 хэндлов.
+  validate() требует points только для POLYGON/POLYLINE.
+- Иконки фигур — inline-SVG глифы (сам примитив), без зависимости от имён
+  VaadinIcon; надписи убраны, смысл в tooltip.
+
+## Пакет 4.2 — v0.4.2-scada · «Тесты под новый контракт фигуры» — ВЫДАН
+
+| Ошибка | Причина | Правка |
+|---|---|---|
+ScadaStateEvaluatorTest:70 и :284 — constructor cannot be applied, actual/formal differ in length | ScadaShapeDto получил 18-й компонент boolean locked (пакет 4); продуктовые места обновлены, тестовые — нет | в shape(...) и liveTextFromState() добавлен locked=false; List.<ShapeBindingRuleDto>of() типизирован явно |
+
+ПРАВИЛО (добавлено к своду API-правил): record — позиционный контракт.
+Добавление компонента требует правки ВСЕХ вызовов канонического конструктора,
+включая src/test. Проверка одним поиском: "new ScadaShapeDto(" по src/.
+Предпочитать with*-методы самой record (withBounds/withZ/withLocked/duplicated) —
+они переживают расширение контракта без правок потребителей.
+
+Примечание: locked не влияет на evaluator (это флаг прямого манипулирования
+на клиенте), поэтому отдельных тестов на него в ScadaStateEvaluatorTest нет —
+проверяется в клиентском движке (курсоры/хэндлы).
+

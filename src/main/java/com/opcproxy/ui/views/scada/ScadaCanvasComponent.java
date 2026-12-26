@@ -21,14 +21,11 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 /**
- * Vaadin-обёртка над scada-canvas.
+ * Vaadin-обёртка над scada-canvas. Скрипт читается С CLASSPATH
+ * (META-INF/resources/ScadaCanvas.js) и исполняется через executeJs.
  *
- * <p>Скрипт читается С CLASSPATH (META-INF/resources/ScadaCanvas.js) и
- * исполняется через executeJs: HTTP-путь закрыт Spring Security, из-за чего
- * прежняя загрузка давала пустой холст без единой ошибки.
- *
- * <p>Снимок/дельта кэшируются и переотправляются в onAttach — порядок
- * executeJs из конструктора относительно инъекции не гарантирован.
+ * <p>Снимок/дельта кэшируются и переотправляются в onAttach; сторожевой
+ * таймер показывает причину, если элемент не определился.
  *
  * <p>Event data читается как Object → toString → parse (Vaadin 25 = JsonNode).
  */
@@ -50,13 +47,13 @@ public class ScadaCanvasComponent extends Component {
     private boolean canPaste;
     private String theme = "dark";
     private String selectedId;
+    private String highlightedId;
 
     public record Move(String id, double x, double y, double width, double height) {}
 
-    /** Действие ПКМ-меню фигуры: edit|lock|duplicate|cut|properties|trend|history. */
+    /** Действие ПКМ-меню фигуры: move|resize|locked|duplicate|cut|properties|trend|history. */
     public record ShapeAction(String id, String action) {}
 
-    /** Смещение подложки вместе со всеми фигурами. */
     public record BgMove(double dx, double dy) {}
 
     public ScadaCanvasComponent() {
@@ -91,6 +88,9 @@ public class ScadaCanvasComponent extends Component {
         call("this.setCanPaste($0)", canPaste);
         if (selectedId != null) {
             call("this.select($0)", selectedId);
+        }
+        if (highlightedId != null) {
+            call("this.highlight($0)", highlightedId);
         }
         if (lastDeltaJson != null) {
             call("this.applyDelta($0)", lastDeltaJson);
@@ -140,6 +140,7 @@ public class ScadaCanvasComponent extends Component {
         m.put("backgroundImageUri", backgroundDataUri);
         m.put("backgroundX", dto.backgroundX());
         m.put("backgroundY", dto.backgroundY());
+        m.put("backgroundScale", dto.backgroundScale());
         m.put("backgroundLocked", dto.backgroundLocked());
         m.put("version", dto.version());
         m.put("shapes", dto.shapes());
@@ -167,13 +168,12 @@ public class ScadaCanvasComponent extends Component {
         call("this.setMuted($0)", m);
     }
 
-    /** Доступность пункта «Вставить» в меню подложки. */
     public void setCanPaste(boolean v) {
         canPaste = v;
         call("this.setCanPaste($0)", v);
     }
 
-    /** Тема хрома холста: light | dark. Цвета тревог не меняются (ISA-101). */
+    /** Тема хрома холста и меню: light | dark. Цвета тревог не меняются. */
     public void setTheme(String t) {
         theme = "light".equalsIgnoreCase(t) ? "light" : "dark";
         call("this.setTheme($0)", theme);
@@ -182,6 +182,12 @@ public class ScadaCanvasComponent extends Component {
     public void select(String shapeId) {
         selectedId = shapeId == null || shapeId.isBlank() ? null : shapeId;
         call("this.select($0)", selectedId == null ? "" : selectedId);
+    }
+
+    /** Рамка быстрого поиска позиции (двусторонняя связь с экспликацией). */
+    public void highlight(String shapeId) {
+        highlightedId = shapeId == null || shapeId.isBlank() ? null : shapeId;
+        call("this.highlight($0)", highlightedId == null ? "" : highlightedId);
     }
 
     public String selectedId() {
@@ -213,8 +219,7 @@ public class ScadaCanvasComponent extends Component {
     }
 
     public Registration onShapeAction(Consumer<ShapeAction> c) {
-        return addListener(ShapeActionEvent.class,
-                e -> c.accept(new ShapeAction(e.id, e.action)));
+        return addListener(ShapeActionEvent.class, e -> c.accept(new ShapeAction(e.id, e.action)));
     }
 
     public Registration onBgAction(Consumer<String> c) {
@@ -223,6 +228,10 @@ public class ScadaCanvasComponent extends Component {
 
     public Registration onBgMoved(Consumer<BgMove> c) {
         return addListener(BgMovedEvent.class, e -> c.accept(new BgMove(e.dx, e.dy)));
+    }
+
+    public Registration onBgResized(Consumer<Double> c) {
+        return addListener(BgResizedEvent.class, e -> c.accept(e.scale));
     }
 
     private void call(String body, Object... args) {
@@ -342,6 +351,17 @@ public class ScadaCanvasComponent extends Component {
             super(source, fromClient);
             this.dx = num(dx);
             this.dy = num(dy);
+        }
+    }
+
+    @DomEvent("bg-resized")
+    public static class BgResizedEvent extends ComponentEvent<ScadaCanvasComponent> {
+        private final double scale;
+
+        public BgResizedEvent(ScadaCanvasComponent source, boolean fromClient,
+                              @EventData("event.detail.scale") Object scale) {
+            super(source, fromClient);
+            this.scale = num(scale);
         }
     }
 }

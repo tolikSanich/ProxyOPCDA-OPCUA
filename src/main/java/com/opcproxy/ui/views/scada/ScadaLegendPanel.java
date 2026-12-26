@@ -8,11 +8,11 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Легенда индикации. Категории приходят ИЗ ДАННЫХ (HierarchyNodeType.CATEGORY),
- * а не из фиксированного enum: новая категория не требует правки кода.
+ * Легенда индикации..Categories приходят ИЗ ДАННЫХ (HierarchyNodeType.CATEGORY).
  *
- * <p>Палитра по умолчанию — ISA-101/EEMUA 191: приглушённый фон, насыщенный
- * цвет только для отклонений. Legacy-цвета iFIX доступны в инспекторе фигуры.
+ * <p>Панель встраивается справа от журнала и сжимает его (не оверлей на холсте):
+ * так легенда не перекрывает мнемосхему. Цвета — токены темы, поэтому в светлой
+ * теме текст читаем, а не сливается с фоном.
  */
 public class ScadaLegendPanel extends Div {
 
@@ -28,12 +28,14 @@ public class ScadaLegendPanel extends Div {
     }
 
     public ScadaLegendPanel() {
-        getStyle().set("position", "absolute").set("top", "10px").set("right", "10px")
-                .set("z-index", "20").set("padding", "10px 12px")
-                .set("border-radius", "10px").set("background", "rgba(21,27,34,.94)")
-                .set("border", "1px solid #2b3540").set("min-width", "210px")
-                .set("box-shadow", "0 10px 26px rgba(0,0,0,.4)");
+        getElement().getClassList().add("scada-legend");
+        setWidth("236px");
+        getStyle().set("flex", "none").set("min-height", "0")
+                .set("overflow-y", "auto").set("padding", "8px 10px")
+                .set("background", "var(--lumo-contrast-5pct)")
+                .set("border-left", "1px solid var(--lumo-contrast-10pct)");
         setVisible(false);
+        rebuild(java.util.List.of(), java.util.List.of());
     }
 
     /** Пересборка по фактическим категориям структуры + активным из них. */
@@ -41,22 +43,24 @@ public class ScadaLegendPanel extends Div {
         removeAll();
         Span title = new Span("ЛЕГЕНДА");
         title.getStyle().set("font", "700 11px var(--lumo-font-family)")
-                .set("color", "#eceff1").set("letter-spacing", ".6px")
+                .set("letter-spacing", ".06em")
+                .set("color", "var(--lumo-secondary-text-color)")
                 .set("display", "block").set("margin-bottom", "6px");
         add(title);
 
         row("#43a047", "Норма", false, false);
         row("#fdd835", "Предупреждение (H / L)", false, false);
-        row("#e53935", "Авария (HH / LL)", true, true);
+        row("#e53935", "Авария (HH / LL)", true, false);
         row("#8e24aa", "Потеря качества", false, false);
         row("#1e88e5", "Автоматика отключена", true, false);
+        row("#90a4ae", "Ремонт / заморожен", true, false);
         row("#cfd8dc", "Нет данных / привязка не найдена", false, true);
 
         if (known != null && !known.isEmpty()) {
             Span cap = new Span("Категории объекта");
             cap.getStyle().set("font", "700 10px var(--lumo-font-family)")
-                    .set("color", "#90a4ae").set("display", "block")
-                    .set("margin", "8px 0 4px");
+                    .set("color", "var(--lumo-tertiary-text-color)")
+                    .set("display", "block").set("margin", "8px 0 4px");
             add(cap);
             for (String code : known) {
                 boolean on = active != null && active.contains(code);
@@ -73,10 +77,13 @@ public class ScadaLegendPanel extends Div {
                 .set("background", hatch
                         ? "repeating-linear-gradient(45deg,#cfd8dc 0 3px,#78909c 3px 6px)"
                         : color)
-                .set("border", blink ? "1px dashed #fff" : "1px solid #37474f")
+                .set("border", blink
+                        ? "1px dashed var(--lumo-body-text-color)"
+                        : "1px solid var(--lumo-contrast-30pct)")
                 .set("flex", "0 0 auto");
         Span text = new Span(label);
-        text.getStyle().set("font-size", "11px").set("color", "#cfd8dc");
+        text.getStyle().set("font-size", "11px")
+                .set("color", "var(--lumo-body-text-color)");
         Div r = new Div(box, text);
         r.getStyle().set("display", "flex").set("align-items", "center")
                 .set("gap", "8px").set("padding", "2px 0");

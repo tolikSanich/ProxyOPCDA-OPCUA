@@ -92,8 +92,10 @@ public class AlarmJournalView extends VerticalLayout {
     private final IntegerFieldHolder liveSec = new IntegerFieldHolder();
 
     private final Grid<Event> grid = new Grid<>();
-    /** Шапка экрана: скрывается при встраивании в мнемосхему. */
+    /** Шапка и панель фильтров: скрываются/переключаются при встраивании. */
     private Component headerBar;
+    private Component toolBar;
+    private boolean embedded;
 
     private final Span stats = new Span();
     private List<Event> rows = List.of();
@@ -122,7 +124,8 @@ public class AlarmJournalView extends VerticalLayout {
         Component content = body();
         decorateGrid();
         headerBar = header();
-        add(headerBar, toolbar(), content);
+        toolBar = toolbar();
+        add(headerBar, toolBar, content);
         expand(content);
     }
     /** Компактная тема экрана (п.1): метрики Lumo уменьшаются в пределах вью. */
@@ -139,19 +142,67 @@ public class AlarmJournalView extends VerticalLayout {
                 .set("--lumo-space-m", "10px");
     }
     /**
-     * Режим встраивания (мнемосхема SCADA): градиентная шапка скрыта,
-     * отступы убраны, фон нейтральный — журнал занимает выделенную область
-     * и не спорит с хромом мнемосхемы. Фильтры, квитирование и live-хвост
-     * работают ровно как на отдельном экране.
+     * Режим встраивания в мнемосхему: градиентная шапка скрыта, фоны переведены
+     * на токены темы. Без этого панель фильтров оставалась светлой в тёмной
+     * теме, а её контролы сливались с фоном (п.2 мини-ТЗ).
      */
-    public void setEmbeddedMode(boolean embedded) {
+    public void setEmbeddedMode(boolean value) {
+        this.embedded = value;
         if (headerBar != null) {
-            headerBar.setVisible(!embedded);
+            headerBar.setVisible(!value);
         }
-        getStyle().set("background", embedded ? "#f4f7fb" : "linear-gradient(180deg,#f7f9fc,#eef2f7)");
+        getStyle().set("background", value
+                ? "var(--lumo-base-color)"
+                : "linear-gradient(180deg,#f7f9fc,#eef2f7)");
+        getElement().getClassList().set("scada-journal", value);
         setPadding(false);
         setSpacing(false);
+        if (value) {
+            setSettingsVisible(false);
+        } else if (toolBar != null) {
+            toolBar.setVisible(true);
+        }
     }
+    /**
+     * Панель настройки обновления и фильтрации над журналом.
+     * Открывается кнопкой внешнего тулбара (право ADMIN, п.3 мини-ТЗ).
+     */
+    public void setSettingsVisible(boolean visible) {
+        if (toolBar != null) {
+            toolBar.setVisible(visible);
+        }
+    }
+
+    public boolean isSettingsVisible() {
+        return toolBar != null && toolBar.isVisible();
+    }
+
+    public boolean isEmbedded() {
+        return embedded;
+    }
+
+    /** Число показанных строк — для подписи внешнего тулбара. */
+    public int shownCount() {
+        return shown.size();
+    }
+
+    public void refreshNow() {
+        reload();
+    }
+
+    public void ackSelectedPublic() {
+        ackSelected();
+    }
+
+    public void ackAllVisiblePublic() {
+        ackVisible();
+    }
+
+    public void exportCsvPublic() {
+        exportCsv();
+    }
+
+
     /** Карты «узел → путь», «тег → узел» и список для фильтра иерархии. */
     private void reloadHierarchy() {
         List<HierarchyNodeDto> dtos = hierarchy.findAllDtos();
@@ -386,31 +437,31 @@ public class AlarmJournalView extends VerticalLayout {
         periodBox.setValue(Preset.H8);
         periodBox.setWidth("170px");
         periodBox.addValueChangeListener(e -> reload());
-
         tagBox.setWidth("300px");
         tagBox.setItemLabelGenerator(Tag::getName);
         tagBox.setPlaceholder("Все теги");
         tagBox.addValueChangeListener(e -> reload());
-
         levelBox.setItems("HH", "HIGH", "LOW", "LL");
         levelBox.setWidth("200px");
         levelBox.setPlaceholder("Все уровни");
         levelBox.addValueChangeListener(e -> reload());
-
         unackedCb.addValueChangeListener(e -> reload());
         liveCb.addValueChangeListener(e -> applyTail());
-
         Button refresh = new Button("Обновить", VaadinIcon.REFRESH.create(), e -> reload());
         refresh.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
-
-        stats.getStyle().set("font-size", "12px").set("color", "#455a64");
-        FlexLayout f = new FlexLayout(periodBox, tagBox,hierarchyBox, levelBox, unackedCb, onlyFiredCb, liveCb, liveSec, refresh, stats);
+        // Цвет — токен темы, а не hardcoded #455a64: в тёмной теме надпись
+        // иначе сливалась с фоном (п.2 мини-ТЗ).
+        stats.getStyle().set("font-size", "12px")
+                .set("color", "var(--lumo-secondary-text-color)");
+        FlexLayout f = new FlexLayout(periodBox, tagBox, hierarchyBox, levelBox,
+                unackedCb, onlyFiredCb, liveCb, liveSec, refresh, stats);
         onlyFiredCb.addValueChangeListener(e -> reload());
         f.setFlexWrap(FlexLayout.FlexWrap.WRAP);
         f.setAlignItems(FlexComponent.Alignment.BASELINE);
-        f.getStyle().set("gap", "12px").set("padding", "12px 20px").set("width", "100%")
-                .set("background", "rgba(255,255,255,.9)")
-                .set("border-bottom", "1px solid rgba(183,28,28,.12)");
+        f.getStyle().set("gap", "12px").set("padding", "10px 16px").set("width", "100%")
+                .set("background", "var(--lumo-contrast-5pct)")
+                .set("border-bottom", "1px solid var(--lumo-contrast-10pct)");
+        f.getElement().getClassList().add("scada-journal-filters");
         return f;
     }
 
@@ -418,21 +469,7 @@ public class AlarmJournalView extends VerticalLayout {
         grid.setSelectionMode(Grid.SelectionMode.MULTI);
         grid.addColumn(e -> TS.format(e.ts())).setHeader("Время").setWidth("180px").setFlexGrow(0);
         grid.addColumn(Event::tagName).setHeader("Тег").setFlexGrow(1);
-//        grid.addComponentColumn(e -> {
-//            Span chip = new Span(e.level());
-//            chip.getStyle().set("font-size", "11px").set("font-weight", "700")
-//                    .set("color", "#fff").set("padding", "2px 8px").set("border-radius", "999px")
-//                    .set("background", e.color() == null ? "#607d8b" : e.color());
-//            return chip;
-//        }).setHeader("Уровень").setWidth("100px").setFlexGrow(0).setAutoWidth(true);
-//        grid.addComponentColumn(e -> {
-//            Span s = new Span(e.stateLabel());
-//            s.getStyle().set("font-weight", "600")
-//                    .set("color", e.active() ? "#c62828" : "#2e7d32");
-//            return s;
-//        }).setHeader("Состояние").setWidth("120px").setFlexGrow(0).setAutoWidth(true);
-//        grid.addColumn(e -> num(e.value())).setHeader("Значение").setWidth("120px").setFlexGrow(0);
-        // «Уровень» → «Уставка»: это ИМЯ порога, а не серьёзность события
+        // «Уставка»: имя порога, а не серьёзность события
         grid.addComponentColumn(e -> {
             Span chip = new Span(e.level());
             String c = e.color() == null ? "#607d8b" : e.color();
@@ -442,44 +479,45 @@ public class AlarmJournalView extends VerticalLayout {
                 chip.getStyle().set("color", "#fff").set("background", c);
             } else {
                 chip.getStyle().set("color", c).set("background", "transparent")
-                        .set("border", "1px solid " + c).set("opacity", ".7");
+                        .set("border", "1px solid " + c).set("opacity", ".8");
             }
-            chip.getElement().setAttribute("title",
-                    "Порог" + num(e.preset()));
+            chip.getElement().setAttribute("title", "Порог" + num(e.preset()));
             return chip;
         }).setHeader("Уставка").setWidth("110px").setFlexGrow(0);
-
-//         «Состояние» → «Событие»: направление перехода видно сразу
+        // «Событие»: направление перехода. Цвета — токены темы (тёмная тема).
         grid.addComponentColumn(e -> {
             Span s = new Span(e.stateLabel());
             s.getStyle().set("font-weight", "600").set("white-space", "nowrap")
-                    .set("color", e.active() ? "#c62828" : "#2e7d32");
+                    .set("color", e.active()
+                            ? "var(--lumo-error-text-color)"
+                            : "var(--lumo-success-text-color)");
             s.getElement().setAttribute("title", e.eventHint());
             return s;
         }).setHeader("Событие").setWidth("150px").setFlexGrow(0);
-
-        grid.addColumn(e -> nz(e.quality())).setHeader("Качество").setWidth("150px").setFlexGrow(0).setAutoWidth(true);
+        grid.addColumn(e -> nz(e.quality())).setHeader("Качество")
+                .setWidth("150px").setFlexGrow(0).setAutoWidth(true);
         grid.addComponentColumn(e -> {
             Span s = new Span(e.ack() ? "✓" : "—");
             s.getStyle().set("font-weight", "700")
-                    .set("color", e.ack() ? "#2e7d32" : "#fb8c00");
+                    .set("color", e.ack()
+                            ? "var(--lumo-success-text-color)"
+                            : "var(--lumo-warning-text-color)");
             s.getElement().setAttribute("title", e.ack()
                     ? (nz(e.ackBy()) + " · " + (e.ackTs() == null ? "" : TS.format(e.ackTs()))
                     + (nz(e.note()).isEmpty() ? "" : "\n" + e.note()))
                     : "Не квитировано");
             return s;
         }).setHeader("Квит.").setWidth("80px").setFlexGrow(0).setAutoWidth(true);
-        grid.addColumn(e -> nz(e.ackBy())).setHeader("Кто").setWidth("130px").setFlexGrow(0).setAutoWidth(true);
-
+        grid.addColumn(e -> nz(e.ackBy())).setHeader("Кто")
+                .setWidth("130px").setFlexGrow(0).setAutoWidth(true);
         grid.setEmptyStateText("Нет событий за выбранный период — расширьте период или снимите фильтры");
         grid.setSizeFull();
         grid.setPartNameGenerator(e -> e.active() && !e.ack() ? "alarm-row-hot" : null);
-
         VerticalLayout wrap = new VerticalLayout(grid);
-        wrap.setPadding(true);
+        wrap.setPadding(false);
         wrap.setSpacing(false);
         wrap.setWidthFull();
-        wrap.getStyle().set("min-height", "0");
+        wrap.getStyle().set("min-height", "0").set("padding", "4px 6px");
         wrap.expand(grid);
         return wrap;
     }

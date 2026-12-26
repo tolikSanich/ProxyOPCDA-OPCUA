@@ -1,23 +1,20 @@
 /**
  * SVG-движок мнемосхем SCADA. Custom Element БЕЗ импортов: файл читается
- * с classpath и исполняется через executeJs (Vite его не видит).
+ * с classpath и исполняется через executeJs.
+ *
+ * РЕЖИМЫ ПРАВКИ (по ПКМ-меню, отдельно для каждой фигуры и для подложки):
+ *   locked  — фиксировано: курсор default, манипуляции запрещены;
+ *   move    — курсор grab / grabbing, ЛКМ-перетаскивание переносит объект;
+ *   resize  — восемь хэндлов с курсорами *-resize, ЛКМ растягивает.
+ * Свойства открываются ТОЛЬКО из меню: раньше ЛКМ открывал модальный
+ * инспектор на pointerdown, диалог перехватывал указатель — и объект
+ * физически нельзя было ни перенести, ни растянуть.
  *
  * Инварианты:
- *  F1  blink-класс на ГЕОМЕТРИИ, не на <g>: presentation-атрибут fill у потомка
- *      перекрывает наследование. fill задан CSS-правилом .geo.
- *  F2  звук — из payload.sound (агрегат сервера по всем фигурам).
- *  F5  подложка — <image href="data:...">: SVG внутри image не исполняет скрипты.
+ *  F1  blink-класс на ГЕОМЕТРИИ, fill задан CSS-правилом .geo;
+ *  F2  звук — из payload.sound (агрегат сервера по всем фигурам);
+ *  F5  подложка — <image href="data:...">, скрипты внутри не исполняются;
  *  D4  общая фаза мигания: --scada-phase от performance.now().
- *
- * Редактор:
- *  - locked-фигура: без хэндлов и переноса, курсор default;
- *  - unlocked: 8 хэндлов с *-resize, центр — move / crosshair при переносе;
- *  - подложка unlocked: тянется ВМЕСТЕ со всеми фигурами (группа #content);
- *  - ПКМ: меню фигуры (в т.ч. тренд/история — доступны и наблюдателю)
- *    и меню подложки (только в конструкторе).
- *
- * Тема меняет только хром (фон холста, меню). Цвета фигур и тревог НЕ трогает —
- * ISA-101: насыщенный цвет закреплён за отклонениями.
  */
 (function () {
     if (customElements.get('scada-canvas')) return;
@@ -25,15 +22,14 @@
     const CSS = `
     :host{display:block;width:100%;height:100%;overflow:hidden;position:relative;
           user-select:none;
-          --chrome:#20262e; --menu-bg:#2b333d; --menu-fg:#eceff1;
-          --menu-hover:#37424f; --menu-line:#3d4854; --sel:#00e5ff}
+          --chrome:#10151c; --menu-bg:#232c37; --menu-fg:#e6edf5;
+          --menu-hover:#31404f; --menu-line:#3a4756; --sel:#4aa3ff; --hl:#ffb020}
     :host([theme="light"]){--chrome:#dfe6ee; --menu-bg:#ffffff; --menu-fg:#16212c;
-          --menu-hover:#e8f0fa; --menu-line:#d4dde7; --sel:#0b6e99}
+          --menu-hover:#e8f0fa; --menu-line:#d4dde7; --sel:#0b6e99; --hl:#d97706}
     :host{background:var(--chrome)}
     #host{width:100%;height:100%}
-    svg{width:100%;height:100%;display:block;cursor:grab}
+    svg{width:100%;height:100%;display:block;cursor:default}
     svg.panning{cursor:grabbing}
-    :host(.dragging) svg{cursor:crosshair}
     .geo{fill:var(--fill,#90A4AE);stroke:var(--stroke,#263238);stroke-width:var(--sw,2)}
     .geo-line{fill:none}
     .geo-text{fill:var(--fill,#37474F);stroke:none;font:600 14px sans-serif}
@@ -52,25 +48,38 @@
                   animation-delay:var(--scada-phase,0ms)}
     .orphan{stroke-dasharray:6 4}
     .shape{cursor:pointer}
-    :host(.editor) .shape.free{cursor:move}
-    :host(.editor) .shape.locked{cursor:default}
+    :host(.editor) .shape.m-move{cursor:grab}
+    :host(.editor.dragging) .shape.m-move{cursor:grabbing}
+    :host(.editor) .shape.m-resize{cursor:default}
+    :host(.editor) .shape.m-locked{cursor:default}
     .sel{fill:none;stroke:var(--sel);stroke-width:1.5;stroke-dasharray:5 4;pointer-events:none}
     .preview{fill:none;stroke:var(--sel);stroke-width:1;stroke-dasharray:3 3;pointer-events:none}
-    .h{fill:var(--sel);stroke:#00363d;stroke-width:1}
+    .h{fill:var(--sel);stroke:#08202e;stroke-width:1}
     .h-nw,.h-se{cursor:nwse-resize}
     .h-ne,.h-sw{cursor:nesw-resize}
     .h-n,.h-s{cursor:ns-resize}
     .h-e,.h-w{cursor:ew-resize}
+    @keyframes scada-hl{0%,100%{stroke-opacity:1;stroke-width:3}
+                        50%{stroke-opacity:.35;stroke-width:5}}
+    .hl{fill:none;stroke:var(--hl);stroke-width:3;stroke-dasharray:9 5;
+        pointer-events:none;animation:scada-hl 1.1s ease-in-out infinite}
+    .bg-frame{fill:none;stroke:var(--sel);stroke-width:1.5;stroke-dasharray:7 5}
+    .bg-move{cursor:grab}
+    :host(.dragging) .bg-move{cursor:grabbing}
     .empty{fill:#90a4ae;font:14px sans-serif;text-anchor:middle}
-    .menu{position:absolute;z-index:50;min-width:210px;padding:4px;
+    .menu{position:absolute;z-index:60;min-width:216px;padding:4px;
           background:var(--menu-bg);color:var(--menu-fg);
-          border:1px solid var(--menu-line);border-radius:8px;
-          box-shadow:0 12px 30px rgba(0,0,0,.35);
+          border:1px solid var(--menu-line);border-radius:9px;
+          box-shadow:0 14px 34px rgba(0,0,0,.42);
           font:13px/1.4 system-ui,Segoe UI,Roboto,sans-serif}
-    .mi{padding:6px 10px;border-radius:5px;cursor:pointer;white-space:nowrap}
+    .mi{padding:6px 10px;border-radius:6px;cursor:pointer;white-space:nowrap;
+        display:flex;align-items:center;gap:8px}
     .mi:hover{background:var(--menu-hover)}
     .mi.off{opacity:.4;cursor:default}
     .mi.off:hover{background:transparent}
+    .mi .dot{width:6px;height:6px;border-radius:50%;background:var(--sel);
+             flex:none;opacity:0}
+    .mi.on .dot{opacity:1}
     .sep{height:1px;margin:4px 2px;background:var(--menu-line)}
   `;
 
@@ -87,17 +96,17 @@
             this.attachShadow({ mode: 'open' });
             this._screen = null;
             this._states = new Map();
+            this._modes = new Map();      // id → 'locked' | 'move' | 'resize'
+            this._bgMode = 'locked';
             this._editor = false;
             this._selected = null;
+            this._highlight = null;
             this._muted = false;
             this._canPaste = false;
             this._scale = 1; this._panX = 0; this._panY = 0;
             this._drag = null; this._pan = null; this._menu = null;
             this._audio = null; this._nodes = null; this._sound = 'NONE';
             this.shadowRoot.innerHTML = '<style>' + CSS + '</style><div id="host"></div>';
-            this.addEventListener('pointerdown', e => {
-                if (this._menu && !e.composedPath().includes(this._menu)) this._closeMenu();
-            });
             this.addEventListener('keydown', e => { if (e.key === 'Escape') this._closeMenu(); });
         }
 
@@ -123,6 +132,15 @@
             this._states.clear();
             this._scale = 1; this._panX = 0; this._panY = 0;
             this._closeMenu();
+            const alive = new Set((dto && dto.shapes || []).map(s => s.id));
+            for (const id of Array.from(this._modes.keys())) {
+                if (!alive.has(id)) this._modes.delete(id);
+            }
+            for (const s of (dto && dto.shapes || [])) {
+                if (!this._modes.has(s.id)) this._modes.set(s.id, s.locked ? 'locked' : 'move');
+            }
+            if (dto && dto.backgroundLocked !== false) this._bgMode = 'locked';
+            else if (this._bgMode === 'locked') this._bgMode = 'move';
             this._render();
             this._applyAll();
         }
@@ -141,15 +159,28 @@
         setEditorMode(on) {
             this._editor = !!on;
             this.classList.toggle('editor', this._editor);
+            if (!this._editor) this._highlight = this._highlight;
             this._closeMenu();
             this._render();
             this._applyAll();
         }
 
+        setTheme(t) { this.setAttribute('theme', t === 'light' ? 'light' : 'dark'); }
         setMuted(m) { this._muted = !!m; this._setSound(this._sound); }
         setCanPaste(v) { this._canPaste = !!v; }
-        setTheme(t) { this.setAttribute('theme', t === 'light' ? 'light' : 'dark'); }
-        select(id) { this._selected = id || null; this._render(); this._applyAll(); }
+
+        select(id) {
+            this._selected = id || null;
+            this._render();
+            this._applyAll();
+        }
+
+        /** Рамка быстрого поиска в режиме выполнения (из экспликации). */
+        highlight(id) {
+            this._highlight = id || null;
+            this._render();
+            this._applyAll();
+        }
 
         fit() { this._scale = 1; this._panX = 0; this._panY = 0; this._transform(); }
 
@@ -168,6 +199,17 @@
             return true;
         }
 
+        // ---------------- режимы ----------------
+
+        _mode(id) { return this._modes.get(id) || 'locked'; }
+
+        _setMode(id, mode) {
+            this._modes.set(id, mode);
+            this._selected = id;
+            this._render();
+            this._applyAll();
+        }
+
         // ---------------- рендер ----------------
 
         _render() {
@@ -182,7 +224,9 @@
             }
             const shapes = (d.shapes || []).slice()
                 .sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
+            const bs = d.backgroundScale || 1;
             const bx = d.backgroundX || 0, by = d.backgroundY || 0;
+            const bw = d.width * bs, bh = d.height * bs;
             host.innerHTML =
                 '<svg id="svg" viewBox="0 0 ' + d.width + ' ' + d.height + '"'
                 + ' preserveAspectRatio="xMidYMid meet">'
@@ -194,14 +238,16 @@
                 + '<g id="viewport">'
                 + '<rect id="canvas-bg" x="0" y="0" width="' + d.width + '" height="' + d.height + '"'
                 + ' fill="' + esc(d.backgroundColor || '#C0C0C0') + '"></rect>'
-                + '<g id="content" transform="translate(' + bx + ' ' + by + ')">'
+                + '<g id="content">'
                 + (d.backgroundImageUri
-                    ? '<image href="' + esc(d.backgroundImageUri) + '" x="0" y="0"'
-                    + ' width="' + d.width + '" height="' + d.height + '"'
-                    + ' preserveAspectRatio="none"></image>'
+                    ? '<image id="bg-image" class="' + (this._editor && this._bgMode === 'move' ? 'bg-move' : '')
+                    + '" href="' + esc(d.backgroundImageUri) + '" x="' + bx + '" y="' + by + '"'
+                    + ' width="' + bw + '" height="' + bh + '" preserveAspectRatio="none"></image>'
                     : '')
                 + shapes.map(s => this._shape(s)).join('')
                 + (this._editor && this._selected ? this._selection() : '')
+                + (this._editor && d.backgroundImageUri && this._bgMode !== 'locked' ? this._bgFrame(bx, by, bw, bh) : '')
+                + (this._highlight ? this._highlightFrame() : '')
                 + '</g></g></svg>';
             this._bindSvg();
             this._bindShapes();
@@ -209,70 +255,102 @@
         }
 
         _shape(s) {
+            const mode = this._mode(s.id);
             const style = '--fill:' + esc(s.defaultFill)
                 + ';--stroke:' + esc(s.defaultStroke) + ';--sw:' + (s.strokeWidth || 1);
             const label = s.type === 'GROUP_BOX'
                 ? (s.label ? '<text class="grp-lbl" x="' + (s.x + 8) + '" y="' + (s.y + 6) + '">'
                     + esc(s.label) + '</text>' : '')
-                : (s.label ? '<text class="lbl" x="' + (s.x + s.width / 2) + '" y="'
+                : (s.label && s.type !== 'TEXT'
+                    ? '<text class="lbl" x="' + (s.x + s.width / 2) + '" y="'
                     + (s.y + s.height / 2) + '">' + esc(s.label) + '</text>' : '');
             const live = s.showLiveValue
                 ? '<text class="live" data-live="1" x="' + (s.x + s.width / 2) + '" y="'
-                + (s.y + s.height + 14) + '"></text>'
+                + (s.y + Math.abs(s.height) + 14) + '"></text>'
                 : '';
-            const cls = 'shape ' + (s.locked ? 'locked' : 'free');
-            return '<g class="' + cls + '" data-sid="' + esc(s.id) + '" style="' + style + '">'
+            return '<g class="shape m-' + mode + '" data-sid="' + esc(s.id) + '" style="' + style + '">'
                 + this._geo(s) + label + live
                 + '<title>' + esc(s.tooltip || s.label || s.id) + '</title></g>';
         }
 
         _geo(s) {
+            const x = s.x, y = s.y, w = s.width, h = s.height;
             switch (s.type) {
                 case 'CIRCLE':
                 case 'ELLIPSE':
-                    return '<ellipse class="geo" cx="' + (s.x + s.width / 2) + '" cy="'
-                        + (s.y + s.height / 2) + '" rx="' + (s.width / 2) + '" ry="'
-                        + (s.height / 2) + '"></ellipse>';
+                    return '<ellipse class="geo" cx="' + (x + w / 2) + '" cy="' + (y + h / 2)
+                        + '" rx="' + Math.abs(w / 2) + '" ry="' + Math.abs(h / 2) + '"></ellipse>';
                 case 'POLYGON':
                     return '<polygon class="geo" points="' + esc(s.points || '') + '"></polygon>';
                 case 'POLYLINE':
-                case 'LINE':
                     return '<polyline class="geo geo-line" points="' + esc(s.points || '') + '"></polyline>';
+                case 'LINE':
+                    return '<line class="geo geo-line" x1="' + x + '" y1="' + y
+                        + '" x2="' + (x + w) + '" y2="' + (y + h) + '"></line>';
+                case 'ARC':
+                    return '<path class="geo geo-line" d="M ' + x + ' ' + (y + h)
+                        + ' A ' + Math.abs(w / 2) + ' ' + Math.abs(h) + ' 0 0 1 '
+                        + (x + w) + ' ' + (y + h) + '"></path>';
                 case 'TEXT':
-                    return '<text class="geo-text" x="' + s.x + '" y="' + (s.y + 14) + '">'
+                    return '<text class="geo-text" x="' + x + '" y="' + (y + 14) + '">'
                         + esc(s.label || '') + '</text>';
                 default:
-                    return '<rect class="geo" x="' + s.x + '" y="' + s.y + '" width="' + s.width
-                        + '" height="' + s.height + '" rx="' + (s.type === 'GROUP_BOX' ? 6 : 2) + '"></rect>';
+                    return '<rect class="geo" x="' + x + '" y="' + y + '" width="' + Math.abs(w)
+                        + '" height="' + Math.abs(h) + '" rx="' + (s.type === 'GROUP_BOX' ? 6 : 2) + '"></rect>';
             }
         }
 
-        /** Рамка выделения + 8 хэндлов (только для незафиксированной фигуры). */
+        /** Рамка выделения; хэндлы только в режиме «Растянуть». */
         _selection() {
             const s = this._shapeById(this._selected);
             if (!s) return '';
-            let out = '<rect class="sel" x="' + (s.x - 3) + '" y="' + (s.y - 3) + '" width="'
-                + (s.width + 6) + '" height="' + (s.height + 6) + '"></rect>';
-            if (s.locked) return out;
+            const b = this._bounds(s);
+            let out = '<rect class="sel" x="' + (b.x - 3) + '" y="' + (b.y - 3)
+                + '" width="' + (b.w + 6) + '" height="' + (b.h + 6) + '"></rect>';
+            if (this._mode(s.id) !== 'resize') return out;
             for (const dir of HANDLES) {
-                const p = this._handlePos(s, dir);
+                const p = this._handlePos(b, dir);
                 out += '<rect class="h h-' + dir + '" data-dir="' + dir + '" x="' + (p.x - 5)
                     + '" y="' + (p.y - 5) + '" width="10" height="10"></rect>';
             }
             return out;
         }
 
-        _handlePos(s, dir) {
-            const cx = s.x + s.width / 2, cy = s.y + s.height / 2;
-            const l = s.x, r = s.x + s.width, t = s.y, b = s.y + s.height;
+        _bgFrame(x, y, w, h) {
+            let out = '<rect class="bg-frame" x="' + x + '" y="' + y
+                + '" width="' + w + '" height="' + h + '"></rect>';
+            if (this._bgMode === 'resize') {
+                out += '<rect class="h h-se" data-bgdir="se" x="' + (x + w - 6)
+                    + '" y="' + (y + h - 6) + '" width="12" height="12"></rect>';
+            }
+            return out;
+        }
+
+        /** Рамка быстрого поиска: видна и в выполнении, и в конструкторе. */
+        _highlightFrame() {
+            const s = this._shapeById(this._highlight);
+            if (!s) return '';
+            const b = this._bounds(s);
+            return '<rect class="hl" x="' + (b.x - 10) + '" y="' + (b.y - 10)
+                + '" width="' + (b.w + 20) + '" height="' + (b.h + 20) + '" rx="6"></rect>';
+        }
+
+        _bounds(s) {
+            return { x: Math.min(s.x, s.x + s.width), y: Math.min(s.y, s.y + s.height),
+                w: Math.abs(s.width), h: Math.abs(s.height) };
+        }
+
+        _handlePos(b, dir) {
+            const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+            const l = b.x, r = b.x + b.w, t = b.y, bt = b.y + b.h;
             switch (dir) {
                 case 'nw': return { x: l, y: t };
                 case 'n':  return { x: cx, y: t };
                 case 'ne': return { x: r, y: t };
                 case 'e':  return { x: r, y: cy };
-                case 'se': return { x: r, y: b };
-                case 's':  return { x: cx, y: b };
-                case 'sw': return { x: l, y: b };
+                case 'se': return { x: r, y: bt };
+                case 's':  return { x: cx, y: bt };
+                case 'sw': return { x: l, y: bt };
                 default:   return { x: l, y: cy };
             }
         }
@@ -313,9 +391,8 @@
             if (!svg) return;
             svg.addEventListener('pointerdown', e => this._bgDown(e));
             svg.addEventListener('pointermove', e => this._move(e));
-            svg.addEventListener('pointerup', () => this._up());
-            svg.addEventListener('pointercancel', () => this._up());
-            svg.addEventListener('pointerleave', () => this._up());
+            svg.addEventListener('pointerup', e => this._up(e));
+            svg.addEventListener('pointercancel', e => this._up(e));
             svg.addEventListener('wheel', e => this._wheel(e), { passive: false });
             svg.addEventListener('contextmenu', e => this._context(e));
         }
@@ -332,6 +409,10 @@
                         e => this._handleDown(e, s, h.getAttribute('data-dir')));
                 }
             });
+            const bh = this.shadowRoot.querySelector('rect[data-bgdir]');
+            if (bh) bh.addEventListener('pointerdown', e => this._bgHandleDown(e));
+            const img = this.shadowRoot.getElementById('bg-image');
+            if (img) img.addEventListener('pointerdown', e => this._bgImageDown(e));
         }
 
         _units(e) {
@@ -354,24 +435,40 @@
         }
 
         _bgDown(e) {
-            if (e.button === 2) return;                 // ПКМ — только меню
+            if (e.button === 2) return;
             this._closeMenu();
-            if (e.target.closest('g.shape') || e.target.closest('rect[data-dir]')) return;
-            const d = this._screen;
-            if (this._editor && d && d.backgroundLocked === false) {
-                // Подложка свободна: тянем чертёж вместе со всеми фигурами
-                this._drag = { mode: 'bg', p: this._units(e) };
-                this.classList.add('dragging');
-                return;
-            }
+            if (e.target.closest('g.shape') || e.target.closest('rect[data-dir]')
+                || e.target.closest('rect[data-bgdir]') || e.target.id === 'bg-image') return;
             this._pan = { p: this._units(e), x: this._panX, y: this._panY };
             this.shadowRoot.getElementById('svg').classList.add('panning');
+        }
+
+        _bgImageDown(e) {
+            if (e.button === 2 || !this._editor || this._bgMode !== 'move') return;
+            e.stopPropagation();
+            this._closeMenu();
+            this._drag = { mode: 'bg-move', p: this._units(e) };
+            this.classList.add('dragging');
+            this._capture(e);
+        }
+
+        _bgHandleDown(e) {
+            if (e.button === 2) return;
+            e.stopPropagation();
+            this._closeMenu();
+            this._drag = { mode: 'bg-resize', p: this._units(e),
+                start: this._screen.backgroundScale || 1 };
+            this.classList.add('dragging');
+            this._capture(e);
         }
 
         _shapeDown(e, s) {
             if (e.button === 2) return;
             this._closeMenu();
             if (!this._editor) {
+                this._highlight = s.id;
+                this._render();
+                this._applyAll();
                 if (s.navigateToScreenCode) {
                     this._emit('screen-navigate', { code: s.navigateToScreenCode });
                 } else {
@@ -382,9 +479,10 @@
             e.stopPropagation();
             this._selected = s.id;
             this._emit('shape-selected', { id: s.id });
-            if (!s.locked) {
+            if (this._mode(s.id) === 'move') {
                 this._drag = { s: s, p: this._units(e), mode: 'move' };
                 this.classList.add('dragging');
+                this._capture(e);
             }
             this._render();
             this._applyAll();
@@ -396,6 +494,15 @@
             this._closeMenu();
             this._drag = { s: s, p: this._units(e), mode: 'resize', dir: dir };
             this.classList.add('dragging');
+            this._capture(e);
+        }
+
+        /** Захват указателя: перетаскивание не срывается при выходе за элемент. */
+        _capture(e) {
+            const svg = this.shadowRoot.getElementById('svg');
+            if (svg && e.pointerId != null) {
+                try { svg.setPointerCapture(e.pointerId); } catch (err) { /* не критично */ }
+            }
         }
 
         _move(e) {
@@ -410,13 +517,22 @@
             const p = this._units(e);
             const snap = v => Math.round(v / 10) * 10;
             const dx = snap(p.x - this._drag.p.x), dy = snap(p.y - this._drag.p.y);
+            const d = this._screen;
 
-            if (this._drag.mode === 'bg') {
+            if (this._drag.mode === 'bg-move') {
                 const c = this.shadowRoot.getElementById('content');
-                const d = this._screen;
-                if (c) c.setAttribute('transform',
-                    'translate(' + ((d.backgroundX || 0) + dx) + ' ' + ((d.backgroundY || 0) + dy) + ')');
+                if (c) c.setAttribute('transform', 'translate(' + dx + ' ' + dy + ')');
                 this._drag.result = { dx: dx, dy: dy };
+                return;
+            }
+            if (this._drag.mode === 'bg-resize') {
+                const next = Math.max(0.2, Math.min(6, this._drag.start + dx / d.width));
+                this._drag.result = { scale: Math.round(next * 100) / 100 };
+                const img = this.shadowRoot.getElementById('bg-image');
+                if (img) {
+                    img.setAttribute('width', d.width * next);
+                    img.setAttribute('height', d.height * next);
+                }
                 return;
             }
             const s = this._drag.s;
@@ -426,7 +542,6 @@
                 this._drag.result = { x: s.x + dx, y: s.y + dy, width: s.width, height: s.height };
                 return;
             }
-            // resize: превью новых границ
             const dir = this._drag.dir;
             let x = s.x, y = s.y, w = s.width, h = s.height;
             if (dir.indexOf('e') >= 0) w = Math.max(10, s.width + dx);
@@ -451,9 +566,14 @@
             el.setAttribute('width', r.width); el.setAttribute('height', r.height);
         }
 
-        _up() {
+        _up(e) {
             const svg = this.shadowRoot.getElementById('svg');
-            if (svg) svg.classList.remove('panning');
+            if (svg) {
+                svg.classList.remove('panning');
+                if (e && e.pointerId != null) {
+                    try { svg.releasePointerCapture(e.pointerId); } catch (err) { /* уже снят */ }
+                }
+            }
             this.classList.remove('dragging');
             this._pan = null;
             const pv = this.shadowRoot.getElementById('preview');
@@ -461,12 +581,14 @@
             const drag = this._drag;
             this._drag = null;
             if (!drag || !drag.result) return;
-            if (drag.mode === 'bg') {
-                if (drag.result.dx !== 0 || drag.result.dy !== 0) {
-                    this._emit('bg-moved', drag.result);
-                } else {
-                    this._render(); this._applyAll();
-                }
+
+            if (drag.mode === 'bg-move') {
+                if (drag.result.dx !== 0 || drag.result.dy !== 0) this._emit('bg-moved', drag.result);
+                else { this._render(); this._applyAll(); }
+                return;
+            }
+            if (drag.mode === 'bg-resize') {
+                this._emit('bg-resized', drag.result);
                 return;
             }
             const g = this._q(drag.s.id);
@@ -486,25 +608,37 @@
             this._bgMenu(e.clientX, e.clientY);
         }
 
+        _modeItems(current, emit) {
+            const mk = (mode, label) => ({
+                label: label, on: current === mode,
+                run: () => emit(mode)
+            });
+            return [mk('move', 'Переместить'), mk('resize', 'Растянуть'), mk('locked', 'Фиксировать')];
+        }
+
         _shapeMenu(s, x, y) {
             const items = [];
             if (this._editor) {
-                items.push({ label: s.locked ? 'Редактировать' : 'Зафиксировать',
-                    run: () => this._emit('shape-action',
-                        { id: s.id, action: s.locked ? 'edit' : 'lock' }) });
+                const cur = this._mode(s.id);
+                for (const it of this._modeItems(cur, mode => {
+                    this._setMode(s.id, mode);
+                    this._emit('shape-action', { id: s.id, action: mode });
+                })) items.push(it);
+                items.push({ sep: true });
                 items.push({ label: 'Дублировать (copy_)',
                     run: () => this._emit('shape-action', { id: s.id, action: 'duplicate' }) });
                 items.push({ label: 'Вырезать',
                     run: () => this._emit('shape-action', { id: s.id, action: 'cut' }) });
-                items.push({ label: 'Свойства…',
+                items.push({ label: 'Свойство…',
                     run: () => this._emit('shape-action', { id: s.id, action: 'properties' }) });
                 items.push({ sep: true });
             }
-            // Тренд/история доступны и наблюдателю: это просмотр, не правка
             items.push({ label: 'Тренд позиции (live)',
                 run: () => this._emit('shape-action', { id: s.id, action: 'trend' }) });
             items.push({ label: 'История позиции (архив)',
                 run: () => this._emit('shape-action', { id: s.id, action: 'history' }) });
+            items.push({ label: 'Найти на схеме',
+                run: () => { this.highlight(s.id); this._emit('shape-click', { id: s.id }); } });
             if (s.navigateToScreenCode) {
                 items.push({ sep: true });
                 items.push({ label: 'Перейти: ' + s.navigateToScreenCode,
@@ -516,21 +650,23 @@
         _bgMenu(x, y) {
             if (!this._editor) { this._closeMenu(); return; }
             const d = this._screen || {};
-            const items = [
-                { label: 'Установить подложку…',
-                    run: () => this._emit('bg-action', { action: 'set' }) },
-                { label: 'Удалить подложку', enabled: !!d.backgroundImageUri,
-                    run: () => this._emit('bg-action', { action: 'delete' }) },
-                { label: 'Цвет подложки…',
-                    run: () => this._emit('bg-action', { action: 'color' }) },
-                { sep: true },
-                { label: d.backgroundLocked === false ? 'Зафиксировать подложку' : 'Переместить подложку',
-                    run: () => this._emit('bg-action',
-                        { action: d.backgroundLocked === false ? 'lock' : 'move' }) },
-                { sep: true },
-                { label: 'Вставить фигуру', enabled: this._canPaste,
-                    run: () => this._emit('bg-action', { action: 'paste' }) }
-            ];
+            const items = [];
+            for (const it of this._modeItems(this._bgMode, mode => {
+                this._bgMode = mode;
+                this._render();
+                this._applyAll();
+                this._emit('bg-action', { action: mode });
+            })) items.push(it);
+            items.push({ sep: true });
+            items.push({ label: 'Установить подложку…',
+                run: () => this._emit('bg-action', { action: 'set' }) });
+            items.push({ label: 'Удалить подложку', enabled: !!d.backgroundImageUri,
+                run: () => this._emit('bg-action', { action: 'delete' }) });
+            items.push({ label: 'Цвет подложки…',
+                run: () => this._emit('bg-action', { action: 'color' }) });
+            items.push({ sep: true });
+            items.push({ label: 'Вставить фигуру', enabled: this._canPaste,
+                run: () => this._emit('bg-action', { action: 'paste' }) });
             this._showMenu(items, x, y);
         }
 
@@ -549,8 +685,13 @@
                     continue;
                 }
                 const b = document.createElement('div');
-                b.className = 'mi' + (it.enabled === false ? ' off' : '');
-                b.textContent = it.label;
+                b.className = 'mi' + (it.enabled === false ? ' off' : '') + (it.on ? ' on' : '');
+                const dot = document.createElement('span');
+                dot.className = 'dot';
+                const tx = document.createElement('span');
+                tx.textContent = it.label;
+                b.appendChild(dot);
+                b.appendChild(tx);
                 if (it.enabled !== false) {
                     b.addEventListener('click', ev => {
                         ev.stopPropagation();
@@ -575,7 +716,7 @@
             this.dispatchEvent(new CustomEvent(name, { detail: detail }));
         }
 
-        // ---------------- звук (Web Audio, без JS-таймеров) ----------------
+        // ---------------- звук ----------------
 
         _setSound(type) {
             this._sound = type || 'NONE';

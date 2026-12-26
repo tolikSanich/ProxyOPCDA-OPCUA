@@ -16,6 +16,7 @@ public record ScadaScreenDto(
         List<ScadaShapeDto> shapes,
         double backgroundX,
         double backgroundY,
+        double backgroundScale,
         boolean backgroundLocked
 ) {
     public ScadaScreenDto {
@@ -23,45 +24,47 @@ public record ScadaScreenDto(
         if (backgroundColor == null || backgroundColor.isBlank()) backgroundColor = "#C0C0C0";
         if (width <= 0) width = 1920;
         if (height <= 0) height = 1080;
+        if (backgroundScale <= 0) backgroundScale = 1;
     }
 
-    /** Копия с другим набором фигур. */
     public ScadaScreenDto withShapes(List<ScadaShapeDto> s) {
         return new ScadaScreenDto(id, code, title, sortOrder, width, height,
                 backgroundColor, backgroundImage, version, s,
-                backgroundX, backgroundY, backgroundLocked);
+                backgroundX, backgroundY, backgroundScale, backgroundLocked);
     }
 
-    /** Копия с другим цветом фона. */
     public ScadaScreenDto withBackgroundColor(String color) {
         return new ScadaScreenDto(id, code, title, sortOrder, width, height,
                 color, backgroundImage, version, shapes,
-                backgroundX, backgroundY, backgroundLocked);
+                backgroundX, backgroundY, backgroundScale, backgroundLocked);
     }
 
-    /** Копия с другой подложкой (имя файла или null). */
+    /** Новая подложка: смена файла сбрасывает трансформацию. */
     public ScadaScreenDto withBackgroundImage(String name) {
+        boolean reset = name == null || !name.equals(backgroundImage);
         return new ScadaScreenDto(id, code, title, sortOrder, width, height,
                 backgroundColor, name, version, shapes,
-                name == null ? 0 : backgroundX, name == null ? 0 : backgroundY,
-                backgroundLocked);
+                reset ? 0 : backgroundX, reset ? 0 : backgroundY,
+                reset ? 1 : backgroundScale, backgroundLocked);
     }
 
-    /** Копия с новым признаком фиксации подложки. */
     public ScadaScreenDto withBackgroundLocked(boolean value) {
         return new ScadaScreenDto(id, code, title, sortOrder, width, height,
                 backgroundColor, backgroundImage, version, shapes,
-                backgroundX, backgroundY, value);
+                backgroundX, backgroundY, backgroundScale, value);
     }
 
-    /**
-     * Перенос подложки ВМЕСТЕ со всеми фигурами на один dx/dy —
-     * «прикреплённые элементы» едут вместе с чертежом.
-     */
+    public ScadaScreenDto withBackgroundScale(double scale) {
+        return new ScadaScreenDto(id, code, title, sortOrder, width, height,
+                backgroundColor, backgroundImage, version, shapes,
+                backgroundX, backgroundY, Math.max(0.2, Math.min(6, scale)), backgroundLocked);
+    }
+
+    /** Перенос подложки ВМЕСТЕ со всеми фигурами на один dx/dy. */
     public ScadaScreenDto shifted(double dx, double dy) {
         List<ScadaShapeDto> moved = shapes.stream().map(s -> s.shifted(dx, dy)).toList();
         return new ScadaScreenDto(id, code, title, sortOrder, width, height,
                 backgroundColor, backgroundImage, version, moved,
-                backgroundX + dx, backgroundY + dy, backgroundLocked);
+                backgroundX + dx, backgroundY + dy, backgroundScale, backgroundLocked);
     }
 }

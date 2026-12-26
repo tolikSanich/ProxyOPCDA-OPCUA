@@ -1,0 +1,81 @@
+
+## 6. `application.yml` — дополнить
+
+В существующий блок `app.https` добавить два ключа:
+
+```yaml
+app:
+  https:
+    enabled: false
+    port: 8443
+    http-port: 8080          # порт plain-HTTP редиректора (301/308 → https)
+    redirect-http: true
+    redirect-bind: 0.0.0.0
+    hostname: ""             # пусто = Host из запроса / hostname машины
+    keystore: pki/https/keystore.pfx
+    keystore-password: ${HTTPS_KEYSTORE_PASSWORD:changeit}
+    key-alias: https
+    validity-days: 825
+    key-size: 2048
+```
+
+В блок `app.mqtt` добавить секцию `tls`:
+
+```yaml
+app:
+  mqtt:
+    # TLS активируется схемой адреса: ssl://host:8883 (или mqtts:// → нормализуется)
+    broker: ${MQTT_BROKER:tcp://localhost:1883}
+    tls:
+      protocol: TLS
+      trust-store: ${MQTT_TLS_TRUSTSTORE:}                 # pki/mqtt/ca.pfx; пусто = системные CA
+      trust-store-password: ${MQTT_TLS_TRUSTSTORE_PASSWORD:}
+      trust-store-type: PKCS12
+      key-store: ${MQTT_TLS_KEYSTORE:}                     # mTLS, опционально
+      key-store-password: ${MQTT_TLS_KEYSTORE_PASSWORD:}
+      key-store-type: PKCS12
+      verify-hostname: true
+      insecure-skip-verify: false                          # СТЕНД; прод = false
+```
+
+---
+
+## Проверка
+
+| # | Действие | Ожидаемо |
+|---|---|---|
+1 | `mvn clean package "-Dtest=!AssetStatsServiceTest"` | BUILD SUCCESS |
+2 | `APP_HTTPS_ENABLED=true` + `HTTPS_KEYSTORE_PASSWORD=…` → Restart | лог `HTTPS включён: порт 8443…` **и** `HTTP→HTTPS редирект запущен: http://0.0.0.0:8080 → https://<host>:8443` |
+3 | `curl -I http://localhost:8080/masterdetail` | `HTTP/1.1 301`, `Location: https://localhost:8443/masterdetail` |
+4 | `curl -I -X POST http://localhost:8080/api/v1/tags/1/enabled` | `308`, Location с тем же путём (метод сохраняется) |
+5 | `curl -I -H "Host: evil.tld" http://localhost:8080/` | Location содержит `evil.tld` **только** если это допустимое имя; CRLF/слэши в Host → подставлен настроенный hostname |
+6 | Занять 8080 сторонним процессом, стартовать шлюз | WARN `редирект НЕ запущен`, HTTPS на 8443 работает |
+7 | `app.mqtt.broker=ssl://broker:8883` + `tls.trust-store` с CA брокера | лог `MQTT TLS: protocol=TLS, truststore=…, hostnameVerification=включена` + `publisher connected … (TLS=true)` |
+8 | Тот же адрес **без** truststore, брокер с self-signed | `MQTT TLS: коннект … не удался`, ERROR с подсказкой; **plaintext-подключения нет** |
+9 | Сертификат брокера выдан на другое имя | коннект отклонён (hostname verification), в логе причина |
+10 | `tls.insecure-skip-verify=true` | WARN при каждом коннекте, соединение устанавливается |
+11 | `mqtts://broker:8883` в настройке | в логе адрес `ssl://broker:8883`, соединение работает |
+
+Подготовка truststore из PEM-сертификата CA брокера:
+
+```powershell
+keytool -importcert -alias broker-ca -file broker-ca.crt `
+        -keystore pki\mqtt\ca.pfx -storetype PKCS12 `
+        -storepass $env:MQTT_TLS_TRUSTSTORE_PASSWORD -noprompt
+```
+
+Проверка порта брокера независимо от шлюза:
+
+```powershell
+openssl s_client -connect broker:8883 -servername broker -CAfile broker-ca.crt
+```
+
+---
+
+## Что осознанно не вошло
+
+| Пункт | Почему / следующий шаг |
+|---|---|
+UI-поля TLS в Settings → MQTT | ключи уже читаются из `system_setting` (`tlsTrustStore`, `tlsKeyStore`, `tlsVerifyHostname`, …) и задаются через REST `PUT /api/v1/settings/mqtt` (ADMIN). UI-панель — отдельный патч `MqttSettingsView.createForm()` + новые поля; выдам следующим сообщением |
+TLS встроенного Moquette (`ssl_port`) | требует keystore брокера и `IConfig.SSL_PORT`/`SSL_CTX_CREATOR` — сигнатуры `SslContextCreator` в 0.17 не подтверждены снимком. Для прода по ТЗ используется внешний брокер; при необходимости пришлите `io.moquette.broker.config.IConfig` из вашей сборки |
+Редирект коннектором Tomcat | заменяется на `addAdditionalTomcatConnectors` + security-constraint, если подтвердите пакет фабрики (`Ctrl+N → TomcatServletWebServerFactory`). Текущий вариант от Boot-пакетов не зависит |

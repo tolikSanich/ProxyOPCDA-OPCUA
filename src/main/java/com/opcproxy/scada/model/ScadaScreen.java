@@ -12,8 +12,7 @@ import java.time.LocalDateTime;
 /**
  * Мнемосхема. Auditable ⇒ CREATE/UPDATE/DELETE попадают в audit_log;
  * auditName() = title, поэтому журнал переживает переименование экрана (AU-02).
- *
- * <p>equals/hashCode только по id — как у Tag/UserOpc.
+ * equals/hashCode только по id — как у Tag/UserOpc.
  */
 @AllArgsConstructor
 @NoArgsConstructor
@@ -46,16 +45,18 @@ public class ScadaScreen implements Auditable {
     @Column(name = "background_color", nullable = false, length = 32)
     private String backgroundColor = "#C0C0C0";
 
-    /** Имя файла в data/scada/bg; null — подложки нет. */
     @Column(name = "background_image", length = 255)
     private String backgroundImage;
 
-    /** V10: смещение подложки; фигуры сдвигаются вместе с ней. */
+    /** V10: трансформация подложки; фигуры сдвигаются вместе с ней. */
     @Column(name = "background_x", nullable = false)
     private double backgroundX = 0;
 
     @Column(name = "background_y", nullable = false)
     private double backgroundY = 0;
+
+    @Column(name = "background_scale", nullable = false)
+    private double backgroundScale = 1;
 
     @Column(name = "background_locked", nullable = false)
     private boolean backgroundLocked = true;

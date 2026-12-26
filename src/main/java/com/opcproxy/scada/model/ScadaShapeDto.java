@@ -11,12 +11,14 @@ import java.util.List;
  * <p>primaryTagId задаёт ОДНОЗНАЧНО, чьё значение показывается в live-подписи
  * и кто считается «осиротевшим» при удалении тега.
  *
- * <p>locked=true — фигура зафиксирована: без переноса и растягивания,
- * ПКМ предлагает «Редактировать». Свойства доступны всегда (как в Figma/Inkscape).
+ * <p>locked=true — фигура зафиксирована: без переноса и растягивания.
+ * Режимы «Переместить»/«Растянуть» из ПКМ-меню снимают фиксацию; «Фиксировать»
+ * возвращает её. Свойства доступны всегда — блокируется только прямое
+ * манипулирование (паттерн Figma/Inkscape).
  *
- * <p>Позиция в экспликации = label, название = tooltip. В экспликацию попадают
- * фигуры с непустым label и «объёмным» типом (не TEXT/LINE/POLYLINE) —
- * отдельный флаг не нужен, дорог и подписей в ведомости быть не должно.
+ * <p>Позиция в экспликации = label, наименование = tooltip. В экспликацию
+ * попадают фигуры с непустым label и «объёмным» типом — дорог и подписей
+ * в ведомости быть не должно.
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -66,7 +68,8 @@ public record ScadaShapeDto(
         if (label == null || label.isBlank()) {
             return false;
         }
-        return type != ShapeType.TEXT && type != ShapeType.LINE && type != ShapeType.POLYLINE;
+        return type != ShapeType.TEXT && type != ShapeType.LINE
+                && type != ShapeType.ARC && type != ShapeType.POLYLINE;
     }
 
     /** Копия с новой геометрией (перенос/растягивание). */
@@ -86,5 +89,20 @@ public record ScadaShapeDto(
     /** Копия со сдвигом (перенос подложки вместе с фигурами). */
     public ScadaShapeDto shifted(double dx, double dy) {
         return withBounds(x + dx, y + dy, width, height);
+    }
+
+    /** Копия с другим слоем. */
+    public ScadaShapeDto withZ(int z) {
+        return new ScadaShapeDto(id, type, x, y, width, height, points, label, tooltip,
+                showLiveValue, primaryTagId, defaultFill, defaultStroke, strokeWidth,
+                z, navigateToScreenCode, rules, locked);
+    }
+
+    /** Дубликат: новый id, приставка copy_ к позиции, смещение, снятая фиксация. */
+    public ScadaShapeDto duplicated(String newId, int z) {
+        String base = label == null || label.isBlank() ? id : label;
+        return new ScadaShapeDto(newId, type, x + 20, y + 20, width, height, points,
+                "copy_" + base, tooltip, showLiveValue, primaryTagId, defaultFill,
+                defaultStroke, strokeWidth, z, navigateToScreenCode, rules, false);
     }
 }

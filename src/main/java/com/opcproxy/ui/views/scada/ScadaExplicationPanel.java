@@ -16,18 +16,15 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 /**
- * Экспликация объекта: позиция + название, как в ведомости iFIX.
+ * Экспликация объекта: позиция + наименование, как ведомость iFIX.
  *
- * <p>Ключевая идея: строка раскрашивается Тем ЖЕ {@link ShapeVisualState},
- * что и фигура на мнемосхеме. В iFIX экспликация — это те же анимированные
- * текстовые объекты на той же картинке; у нас один evaluator на фигуру и
- * на строку, поэтому рассинхрон невозможен by design.
+ * <p>Строка раскрашивается ТЕМ ЖЕ {@link ShapeVisualState}, что и фигура:
+ * в iFIX это те же анимированные тексты на той же картинке, поэтому
+ * рассинхрон невозможен by design.
  *
- * <p>Состав: фигуры с непустым label и «объёмным» типом
- * ({@link ScadaShapeDto#inExplication()}) — дорог и подписей в ведомости нет.
- *
- * <p>Обновление точечное: строка мутируется и refreshItem отправляет только её.
- * Клик по строке выделяет фигуру (двусторонняя связь с холстом).
+ * <p>Двусторонняя связь в режиме выполнения: клик по позиции шлёт id на холст
+ * (рамка быстрого поиска), выбор фигуры на холсте подсвечивает и прокручивает
+ * строку. Флаг guard разрывает обратный вызов, иначе выбор зацикливается.
  */
 public class ScadaExplicationPanel extends Div {
 
@@ -58,13 +55,14 @@ public class ScadaExplicationPanel extends Div {
 
     private static final String CSS = """
             vaadin-grid.scada-exp::part(exp-alarm){
-              background:rgba(229,57,53,.16);box-shadow:inset 3px 0 0 #e53935}
+              background:rgba(229,57,53,.18);box-shadow:inset 3px 0 0 #e53935}
             vaadin-grid.scada-exp::part(exp-warn){
-              background:rgba(253,216,53,.18);box-shadow:inset 3px 0 0 #fdd835}
+              background:rgba(253,216,53,.20);box-shadow:inset 3px 0 0 #fdd835}
             vaadin-grid.scada-exp::part(exp-orphan){
-              background:repeating-linear-gradient(135deg,#eceff1 0 6px,#cfd8dc 6px 12px)}
+              background:repeating-linear-gradient(135deg,
+                rgba(120,144,156,.18) 0 6px,rgba(120,144,156,.06) 6px 12px)}
             vaadin-grid.scada-exp::part(exp-picked){
-              outline:2px solid #0b6e99;outline-offset:-2px}
+              outline:2px solid var(--lumo-primary-color);outline-offset:-2px}
             """;
 
     private final Grid<Row> grid = new Grid<>();
@@ -80,17 +78,20 @@ public class ScadaExplicationPanel extends Div {
         getElement().getClassList().add("scada-exp-panel");
         setSizeFull();
         getStyle().set("display", "flex").set("flex-direction", "column")
-                .set("min-height", "0").set("background", "#fbfcfe")
-                .set("border-left", "1px solid #d6dee8");
+                .set("min-height", "0").set("min-width", "0")
+                .set("background", "var(--lumo-base-color)")
+                .set("border-left", "1px solid var(--lumo-contrast-10pct)");
 
         caption.getStyle().set("font", "700 11px var(--lumo-font-family)")
-                .set("letter-spacing", ".06em").set("color", "#37474f");
-        counter.getStyle().set("font-size", "10px").set("color", "#78909c")
+                .set("letter-spacing", ".06em")
+                .set("color", "var(--lumo-secondary-text-color)");
+        counter.getStyle().set("font-size", "10px")
+                .set("color", "var(--lumo-tertiary-text-color)")
                 .set("margin-left", "auto");
         Div head = new Div(caption, counter);
         head.getStyle().set("display", "flex").set("align-items", "center")
                 .set("gap", "8px").set("padding", "6px 8px").set("flex", "none")
-                .set("border-bottom", "1px solid #e3e9f0");
+                .set("border-bottom", "1px solid var(--lumo-contrast-10pct)");
 
         grid.addClassName("scada-exp");
         grid.addThemeVariants(GridVariant.LUMO_COMPACT, GridVariant.LUMO_NO_BORDER);
@@ -98,7 +99,6 @@ public class ScadaExplicationPanel extends Div {
         grid.getStyle().set("flex", "1 1 auto").set("min-height", "0");
         grid.setSelectionMode(Grid.SelectionMode.SINGLE);
 
-        // LitRenderer: ноль серверных компонентов на строку при обновлении цвета
         grid.addColumn(LitRenderer.<Row>of(
                                 "<span style=\"font:700 12px var(--lumo-font-family-mono,monospace);"
                                         + "color:${item.c}\" title=\"${item.tip}\">${item.p}</span>")
@@ -108,7 +108,7 @@ public class ScadaExplicationPanel extends Div {
                 .setHeader("Позиция").setWidth("110px").setFlexGrow(0).setResizable(true);
         grid.addColumn(Row::getName).setHeader("Наименование").setFlexGrow(1).setResizable(true);
         grid.setPartNameGenerator(this::part);
-        grid.setEmptyStateText("Нет позиций: задайте фигурам подпись (позицию) и подсказку (название)");
+        grid.setEmptyStateText("Нет позиций: задайте фигурам подпись (позицию) и подсказку (наименование)");
         grid.setDataProvider(provider);
         grid.asSingleSelect().addValueChangeListener(e -> {
             if (guard) {
@@ -171,8 +171,7 @@ public class ScadaExplicationPanel extends Div {
         provider.refreshItem(r);
     }
 
-    /** Подсветка выбранной фигуры (со стороны холста). */
-    /** Подсветка выбранной фигуры (со стороны холста). */
+    /** Подсветка и прокрутка к позиции (со стороны холста). */
     public void pick(String shapeId) {
         picked = shapeId;
         Row r = shapeId == null ? null : byId.get(shapeId);
@@ -184,10 +183,7 @@ public class ScadaExplicationPanel extends Div {
             }
             grid.select(r);
             // ListDataProvider.getItems() отдаёт Collection, а не List —
-            // indexOf недоступен. Порядок итерации совпадает с порядком строк
-            // (backing-коллекция — ArrayList), поэтому индекс считаем проходом.
-            // Сравнение по идентичности: Row не переопределяет equals,
-            // а из byId приходит тот же экземпляр, что лежит в провайдере.
+            // индекс считаем проходом; порядок итерации = порядок строк.
             int index = 0;
             for (Row row : provider.getItems()) {
                 if (row == r) {
@@ -202,17 +198,14 @@ public class ScadaExplicationPanel extends Div {
     }
 
     private String part(Row r) {
-        if (r.isOrphan()) {
-            return "exp-orphan";
-        }
         if (r.getShapeId().equals(picked)) {
             return "exp-picked";
         }
-        if (!r.isBlink() && "#78909c".equals(r.getColor())) {
-            return null;
+        if (r.isOrphan()) {
+            return "exp-orphan";
         }
-        // Мигание/насыщенный цвет = отклонение; жёлтый = предупреждение
-        if (r.getColor() != null && r.getColor().toLowerCase().startsWith("#fdd8")) {
+        String c = r.getColor() == null ? "" : r.getColor().toLowerCase();
+        if (c.startsWith("#fdd8") || c.startsWith("#fb8c")) {
             return "exp-warn";
         }
         return r.isBlink() ? "exp-alarm" : null;
